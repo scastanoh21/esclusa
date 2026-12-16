@@ -1,0 +1,13 @@
+# Implementation ledger
+
+Start each round from the previous accepted milestone. Record tests, platform, evidence and unresolved limitations for each. Check off only verified behavior.
+
+- [ ] **R0 · Contracts and simulation.** Bootstrap Rust 2024, reproducible toolchain, lockfile, Linux and macOS CI. Define typed policy input, decisions and reasons. Reproduce three competing builds against synthetic traces. Document a repeatable comparison with ATS and aq. No benchmarks on shared hosts.
+- [ ] **R1 · Local execution on both platforms.** FIFO policy, single host daemon per user, IPC versioning, durable grants, run, doctor, plan, status, why, wait, drain, cancel. Implement native Linux and macOS measurements in separate tasks after agreeing the interface. Check 100 concurrent lightweight requests with zero overlap for exclusive grants. Two isolated daemons must make independent progress.
+- [ ] **R2 · Failure containment.** Descendants, nested execution, signal handling, stale permissions, recovery and idempotence. Linux systemd user scopes with verified limits, macOS process identity and explicit advisory limits. Docker external reservation. Simulate lost clients and daemon restarts. No OOM tests outside disposable environments.
+- [ ] **R3 · Agent integrations.** Shared skill, Herdr Core attribution on both machines, optional Herdr TUI adapter when detected, Orca workspace resolution, read-only MCP over stdio including SSH examples. Exercise missing tools, stale handles, host mismatches, redaction and event deduplication.
+- [ ] **R4 · Calibration.** Per-host profiles, dry-run estimates, bounded history, cold/incremental separation. Compare to fixed FIFO on identical traces and document errors before enabling adaptive admission.
+- [ ] **R5 · Operator experience.** Ratatui view, diagnostics and opt-in command adapters with nested execution tests. Preserve shell semantics and mise. Measure overhead.
+- [ ] **R6 · Release readiness.** Linux and macOS end-to-end gates, compatibility matrix, install/uninstall and rollback docs, CLI examples, threat model, packaged artifacts and validation of reproducible checks. Prepare release locally without publishing or deploying.
+
+For each Rust milestone run formatting, Clippy with warnings denied and the workspace tests. Use platform CI for native coverage. Distinguish skipped tests and pending CI from passing results.
