@@ -20,6 +20,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Exercise bounded CLI queue with synthetic readings
+        run: cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
       - name: Build and verify native archive without publishing
         run: |
           python3 scripts/package.py

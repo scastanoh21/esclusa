@@ -15,8 +15,8 @@ pub struct Reading {
     /// None when admission cannot be evaluated safely.
     pub sample: Option<Sample>,
     pub degraded: bool,
-    /// Static diagnostic codes only.
-    pub diagnostics: Vec<&'static str>,
+    /// Diagnostic codes and aggregate host measurements only.
+    pub diagnostics: Vec<String>,
 }
 
 pub trait Sampler {

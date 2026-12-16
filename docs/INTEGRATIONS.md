@@ -17,7 +17,7 @@ ssh -T build-example 'esclusa status --json'
 ssh -T build-example 'esclusa mcp --host 0123456789abcdef0123456789abcdef'
 ```
 
-Replace the example alias and synthetic host ID. A remote MCP connection makes no local reservation. All four tools require a matching host argument. Status returns active and queued tickets, plan accepts cargo, rustc or docker, and why accepts a positive ticket. Events accepts after (default 0) and limit (1–100). Save the returned host and next sequence together. Advance only after consuming the page and deduplicate by host and sequence. A replaced database requires reselecting the host. Results omit command lines, environment, paths, request names and terminal handles.
+Replace the example alias and synthetic host ID. A remote MCP connection makes no local reservation. All four tools require a matching host argument. Status returns active and queued tickets, plan accepts cargo, rustc, docker, tsc, vite, vitest or build, and why accepts a positive ticket. Events accepts after (default 0) and limit (1–100). Save the returned host and next sequence together. Advance only after consuming the page and deduplicate by host and sequence. A replaced database requires reselecting the host. Results omit command lines, environment, paths, request names and terminal handles.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"events","arguments":{"host":"0123456789abcdef0123456789abcdef","after":0,"limit":20}}}
@@ -47,3 +47,23 @@ On macOS arm64 both Bash and Zsh scheduled two of two heavy outer calls (Cargo b
 | Zsh | 6.36 ms | 9.94 ms | 3.58 ms | 550 ms |
 
 These are individual wall-clock observations from the debug integration test. The version paths each had one warm-up. Timings include shell startup, function loading where applicable and synthetic executable startup. The scheduled path also includes context discovery, durable writes and a second invocation. No real compilation or Docker workload ran in the fixture. The timings are unsuitable as production latency targets.
+
+## R7 command coverage
+
+Classification uses argv and known path suffixes. It never evaluates scripts or reads package manifests. Both explicit run and plan and the shell functions use the same new classifications.
+
+| Command family | Examples admitted | Profile | Examples left alone |
+| --- | --- | --- | --- |
+| TypeScript | `tsc`, `tsc -b`, `pnpm exec tsc -b`, `pnpm typecheck`, `pnpm run typecheck` | tsc | `tsc --showConfig`, `tsc -w` |
+| Build scripts | `pnpm build`, `pnpm -w run build`, `pnpm --filter app build`, `node scripts/build.mjs` | build | `pnpm install`, `pnpm dev`, `node server.js` |
+| Vite | `vite build`, `pnpm exec vite build` | vite | dev, preview, build --watch |
+| Vitest | `vitest run`, `vitest --run` | vitest | bare vitest, watch, list |
+| Docker | `docker --context local compose -f compose.yml build`, `docker compose --profile web up -d --build`, `docker-compose build` | docker | up without build, watch, config, dry runs |
+
+Node accepts runtime options before known entries such as `node_modules/typescript/bin/tsc`, `typescript/lib/tsc.js`, `vite/bin/vite.js build`, `vitest/vitest.mjs run` and matching .bin paths. Named scripts/build entries accept js, mjs or cjs. Named scripts/typecheck entries also accept ts, mts or cts. Unknown entry points require explicit sizing. A script called build can still start a server internally. Review the project before opting in.
+
+Local profiles reserve 5120 MiB and Docker reserves 6144 MiB by default. Labeled local observations are segregated by profile and mode. A launcher peak can underestimate a tree. Docker uses fixed external reservations even for Compose. Attached `up --build` retains its grant through CLI exit. Detached services continue consuming host capacity after release. Builders outside the process group cannot be constrained by the CLI scope. A nested local job must fit its verified parent. Nested external builds are refused.
+
+`export ESCLUSA_ADAPTER_MIB=512` changes the size for all heavy adapter calls in that test shell and its inheriting children. Use a known safe size and unset it afterwards. Explicit `plan` and `run` take `--mib` independently. Bash 3.2 requires the [private-file example](OPERATIONS.md#cli-examples). Confirm installation with `declare -F pnpm` before relying on it.
+
+Run `cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture` for the isolated 100-client test. It runs up to eight real CLI clients at once, each reserving 32 MiB for a 30 ms sleep against a temporary daemon with synthetic readings. The test checks completed tickets and exclusive FIFO transitions with a 90-second deadline. The regular suite separately exercises 100 outstanding sockets.

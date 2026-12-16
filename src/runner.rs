@@ -16,6 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 const GATE_MARKER: &str = "__gate";
+const GATE_READY: u8 = b'R';
 const GATE_RELEASE: u8 = b'1';
 const FORWARDED_SIGNALS: [libc::c_int; 4] =
     [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
@@ -195,7 +196,7 @@ pub fn prepare(argv: &[OsString]) -> io::Result<Gated> {
         ));
     }
     let executable = std::env::current_exe()?;
-    let (parent_gate, child_gate) = UnixStream::pair()?;
+    let (mut parent_gate, child_gate) = UnixStream::pair()?;
     let gate_fd = child_gate.as_raw_fd();
     let mut command = Command::new(executable);
     command
@@ -216,14 +217,39 @@ pub fn prepare(argv: &[OsString]) -> io::Result<Gated> {
             Ok(())
         });
     }
-    let child = command.spawn()?;
+    let mut child = command.spawn()?;
     let pid = child.id();
     drop(child_gate);
+    // macOS may discard peer credentials as soon as the other endpoint closes.
+    // Wait for the authenticated helper before binding or writing any release.
+    if let Err(error) = await_ready(&mut parent_gate) {
+        drop(parent_gate);
+        // Only our unreleased helper can exist at this point.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(
+            error.kind(),
+            format!("gate readiness failed: {error}"),
+        ));
+    }
     Ok(Gated {
         child: Some(child),
         pid,
         gate: Some(parent_gate),
     })
+}
+
+fn await_ready(stream: &mut UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    let mut byte = [0];
+    stream.read_exact(&mut byte)?;
+    if byte[0] != GATE_READY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid gate readiness",
+        ));
+    }
+    Ok(())
 }
 
 /// Hidden helper invoked before clap with the `__gate FD argv...` arguments.
@@ -238,6 +264,7 @@ pub fn helper(mut gate: UnixStream, argv: &[OsString]) -> io::Result<()> {
         ));
     }
     validate_gate_fd(gate.as_raw_fd())?;
+    gate.write_all(&[GATE_READY])?;
     await_gate(&mut gate)?;
     drop(gate);
     exec_argv(argv)
@@ -667,6 +694,18 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
+
+    #[test]
+    fn readiness_precedes_release_and_rejects_bad_peers() {
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        child.write_all(&[GATE_RELEASE]).unwrap();
+        assert_eq!(
+            super::await_ready(&mut parent).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(child);
+        assert!(super::await_ready(&mut parent).is_err());
+    }
 
     #[test]
     fn gate_requires_explicit_release_byte() {

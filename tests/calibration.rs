@@ -12,7 +12,12 @@ const MAX_ACTIVE: usize = 2;
 
 fn expected_fixed_bytes(profile: Profile) -> u64 {
     match profile {
-        Profile::Cargo | Profile::Rustc => 5_120 * MIB,
+        Profile::Cargo
+        | Profile::Rustc
+        | Profile::Tsc
+        | Profile::Vite
+        | Profile::Vitest
+        | Profile::Build => 5_120 * MIB,
         Profile::Docker => 6_144 * MIB,
     }
 }

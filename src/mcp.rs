@@ -266,7 +266,7 @@ fn tool_definitions() -> Vec<Value> {
                     "host": host_schema(),
                     "profile": {
                         "type": "string",
-                        "enum": ["cargo", "rustc", "docker"],
+                        "enum": ["cargo", "rustc", "docker", "tsc", "vite", "vitest", "build"],
                         "description": "Known heavy operation profile."
                     }
                 },
@@ -389,7 +389,7 @@ fn parse_tool_arguments(
             let Some(Value::String(profile)) = arguments.get("profile") else {
                 return Err(INVALID_PARAMS);
             };
-            if !matches!(profile.as_str(), "cargo" | "rustc" | "docker") {
+            if <crate::calibration::Profile as clap::ValueEnum>::from_str(profile, false).is_err() {
                 return Err(INVALID_PARAMS);
             }
             Ok(Query::Plan {
@@ -668,7 +668,7 @@ mod tests {
         }
         assert_eq!(
             tools[1]["inputSchema"]["properties"]["profile"]["enum"],
-            json!(["cargo", "rustc", "docker"])
+            json!(["cargo", "rustc", "docker", "tsc", "vite", "vitest", "build"])
         );
         assert_eq!(
             tools[2]["inputSchema"]["properties"]["ticket"]["minimum"],
@@ -697,7 +697,10 @@ mod tests {
 
     #[test]
     fn plan_accepts_only_known_profiles() {
-        for (index, profile) in ["cargo", "rustc", "docker"].into_iter().enumerate() {
+        for (index, profile) in ["cargo", "rustc", "docker", "tsc", "vite", "vitest", "build"]
+            .into_iter()
+            .enumerate()
+        {
             let line = call(
                 index as u64 + 1,
                 "plan",

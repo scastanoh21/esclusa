@@ -137,7 +137,7 @@ impl Monitor {
         Reading {
             sample: None,
             degraded: true,
-            diagnostics: vec![code],
+            diagnostics: vec![code.to_owned()],
         }
     }
 

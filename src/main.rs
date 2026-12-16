@@ -88,7 +88,11 @@ fn run() -> io::Result<i32> {
             Ok(0)
         }
         Action::Adapters { shell } => {
-            print!("{}", esclusa::adapters::script(&shell)?);
+            use std::io::Write;
+            let text = esclusa::adapters::script(&shell)?;
+            let mut output = io::stdout().lock();
+            output.write_all(text.as_bytes())?;
+            output.flush()?;
             Ok(0)
         }
         Action::Adapt { tool, args } => esclusa::adapters::execute(&tool, args),

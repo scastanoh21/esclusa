@@ -75,11 +75,8 @@ impl Queue {
             }
             Query::Plan { profile } => {
                 use crate::calibration::{Mode, Profile};
-                let key = match profile.as_str() {
-                    "cargo" => Profile::Cargo,
-                    "rustc" => Profile::Rustc,
-                    "docker" => Profile::Docker,
-                    _ => return Reply::Error("unknown profile".into()),
+                let Ok(key) = <Profile as clap::ValueEnum>::from_str(&profile, false) else {
+                    return Reply::Error("unknown profile".into());
                 };
                 let cold = self.state.history.estimate(key, Mode::Cold);
                 let incremental = self.state.history.estimate(key, Mode::Incremental);
@@ -259,7 +256,7 @@ impl Queue {
                     .reading
                     .diagnostics
                     .iter()
-                    .map(|s| s.to_string())
+                    .cloned()
                     .chain([format!("protected={} MiB", self.margin >> 20)])
                     .chain(self.reading.sample.into_iter().flat_map(|sample| {
                         let age = (self.start.elapsed().as_millis() as u64)

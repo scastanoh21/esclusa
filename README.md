@@ -41,15 +41,29 @@ Use `run --mib N -- command ...` for explicit reservations. Ordinary commands by
 
 Open `esclusa dashboard` in an interactive terminal. Use ↑ and ↓ to select a job, Page Up and Page Down to scroll diagnostics, and q or Esc to leave. The view pins the host on first refresh and only reads status, doctor and why. For scripts use `esclusa status --json`.
 
-To opt in for the current session, activate mise first, ensure Esclusa is on PATH and review the generated functions with `esclusa adapters bash` or `esclusa adapters zsh`. In Bash use `source <(esclusa adapters bash)`. In Zsh use `source <(esclusa adapters zsh)`. Run `esclusa_adapters_cleanup` to remove the installed wrappers. No startup files are modified.
+To opt in for the current session, activate mise first, ensure Esclusa is on PATH and review the generated functions with `esclusa adapters bash` or `esclusa adapters zsh`. In Bash, including macOS Bash 3.2, use a private regular file. Process substitution can return success without installing the functions.
 
-The functions schedule common Cargo builds, tests, checks, Clippy, run, bench, doc and rustc subcommands, compiler inputs and Docker build or buildx build. Informational commands go directly to the PATH executable. Existing functions and aliases take precedence. Calls from subprocesses, absolute paths, custom aliases, `command cargo` and other unrecognized forms can bypass the functions. Use explicit `esclusa run` where coverage matters. The [adapter checks](docs/INTEGRATIONS.md#adapter-coverage) describe the measured scope.
+```bash
+if esclusa_tmp=$(mktemp "${TMPDIR:-/tmp}/esclusa.XXXXXXXX"); then
+  if esclusa adapters bash > "$esclusa_tmp" && source "$esclusa_tmp"; then
+    declare -F pnpm
+  fi
+  rm -f -- "$esclusa_tmp"
+  unset esclusa_tmp
+fi
+```
+
+In Zsh use `source <(esclusa adapters zsh)`. Run `esclusa_adapters_cleanup` to remove installed functions. No startup files are modified.
+
+For a **small measured test project only**, use `export ESCLUSA_ADAPTER_MIB=512` in the test shell. This sets the reservation for every recognized heavy adapter call in that environment, including Docker. Use `unset ESCLUSA_ADAPTER_MIB` afterwards. Invalid or zero values reject heavy calls. The setting leaves the host margin, pressure policy and explicit CLI defaults intact. To limit an override to one job, use `esclusa run --mib 512 -- pnpm exec tsc -b`.
+
+The functions schedule common Cargo builds, tests, checks, Clippy, run, bench, doc and rustc subcommands, compiler inputs, pnpm typecheck and build scripts, tsc, known Node build entries, Vite builds, Vitest runs and Docker builds including Compose. Watchers, development servers and ordinary Compose startup bypass automatic admission. See the [classification matrix](docs/INTEGRATIONS.md#r7-command-coverage). Informational commands go directly to the PATH executable. Existing functions and aliases take precedence. Calls from subprocesses, absolute paths, custom aliases, `command cargo` and other unrecognized forms can bypass the functions. Use explicit `esclusa run` where coverage matters. The [adapter checks](docs/INTEGRATIONS.md#adapter-coverage) describe the measured scope.
 
 ## Dry-run calibration
 
 Label a scheduled build with `esclusa run --mode cold -- cargo build` or `esclusa run --mode incremental -- cargo build`. Choose the mode from the actual cache state. Unlabelled runs leave calibration unchanged. Use `esclusa estimate cargo --mode cold --json` to see the fixed and predicted decisions on the same host. MCP plan returns both sets of estimates alongside the fixed decision.
 
-The daemon retains the latest 32 successful measurements per tool and mode. Cargo and rustc use the kernel's peak RSS from waiting on the main child. This can miss concurrent memory across descendants. Docker stays on its fixed estimate because the CLI footprint excludes the external builder. With fewer than three observations the estimate uses the fixed baseline. Afterwards it uses the 90th percentile plus 20% and the median duration. Predictions never authorize execution.
+The daemon retains the latest 32 successful measurements per tool and mode. The local profiles cargo, rustc, tsc, vite, vitest and build use the kernel's peak RSS from waiting on the main child. This can miss concurrent memory across descendants. Docker stays on its fixed estimate because the CLI footprint excludes the external builder. With fewer than three observations the estimate uses the fixed baseline. Afterwards it uses the 90th percentile plus 20% and the median duration. Predictions never authorize execution.
 
 ## Containment and recovery
 

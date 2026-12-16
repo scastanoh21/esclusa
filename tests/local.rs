@@ -112,6 +112,106 @@ impl Host {
     }
 }
 #[test]
+fn adapter_generation_reports_a_closed_pipe_without_panicking() {
+    use std::{os::fd::OwnedFd, process::Stdio};
+    let (writer, reader) = UnixStream::pair().unwrap();
+    drop(reader);
+    let dir = tempfile::tempdir().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+        .current_dir(dir.path())
+        .env_clear()
+        .args(["adapters", "bash"])
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        message.contains("esclusa:") && !message.contains("panicked"),
+        "{message}"
+    );
+}
+
+#[test]
+fn web_profiles_are_isolated_and_docker_remains_external() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Host::new();
+    for (tool, args, profile) in [
+        ("pnpm", vec!["run", "build"], "build"),
+        ("tsc", vec!["-b"], "tsc"),
+        ("vite", vec!["build"], "vite"),
+        ("vitest", vec!["run"], "vitest"),
+        ("docker", vec!["compose", "build"], "docker"),
+    ] {
+        let file = h.dir.path().join(tool);
+        std::fs::write(&file, "#!/bin/sh\n/bin/sleep 0.02\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let executable = format!("./{tool}");
+        let mut argv = vec!["run", "--mode", "cold", "--", executable.as_str()];
+        argv.extend(args);
+        let out = h.cli(&argv);
+        assert!(out.status.success(), "{out:?}");
+        let out = h.cli(&["estimate", profile, "--mode", "cold", "--json"]);
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let estimate = &result["result"]["Read"]["estimate"];
+        assert_eq!(estimate["samples"], u64::from(profile != "docker"));
+        assert_eq!(
+            estimate["fixed_bytes"],
+            if profile == "docker" {
+                6144_u64 << 20
+            } else {
+                5120_u64 << 20
+            }
+        );
+    }
+}
+
+#[test]
+fn delayed_helper_authenticates_before_release() {
+    use std::{
+        io::{Read, Write},
+        os::{fd::AsRawFd, unix::process::CommandExt},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    let fd = child.as_raw_fd();
+    let mut command = Command::new("/bin/sh");
+    command.current_dir(dir.path()).env_clear().args([
+        "-c",
+        r#"/bin/sleep 0.05; exec "$@""#,
+        "fixture",
+        env!("CARGO_BIN_EXE_esclusa"),
+        "__gate",
+        &fd.to_string(),
+        "/bin/sh",
+        "-c",
+        "printf x >> ran",
+    ]);
+    // SAFETY: fcntl is async-signal-safe and acts on the child's inherited endpoint only.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut process = command.spawn().unwrap();
+    drop(child);
+    parent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut ack = [0];
+    parent.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"R");
+    assert!(!dir.path().join("ran").exists());
+    parent.write_all(b"1").unwrap();
+    drop(parent);
+    assert!(process.wait().unwrap().success());
+    assert_eq!(std::fs::read(dir.path().join("ran")).unwrap(), b"x");
+}
+
+#[test]
 fn noninteractive_dashboard_and_recursive_heavy_shim_fail_closed() {
     let h = Host::new();
     let out = h.cli(&["dashboard"]);
@@ -152,7 +252,17 @@ fn shell_adapters_preserve_shims_arguments_and_nested_ownership() {
         let shims = root.join("mise shims");
         fs::create_dir(&shims).unwrap();
         symlink(env!("CARGO_BIN_EXE_esclusa"), shims.join("esclusa")).unwrap();
-        for tool in ["cargo", "rustc", "docker"] {
+        for tool in [
+            "cargo",
+            "rustc",
+            "docker",
+            "docker-compose",
+            "pnpm",
+            "tsc",
+            "node",
+            "vite",
+            "vitest",
+        ] {
             let file = shims.join(tool);
             fs::write(
                 &file,
@@ -160,7 +270,9 @@ fn shell_adapters_preserve_shims_arguments_and_nested_ownership() {
 test "$MISE_FIXTURE" = active || exit 91
 test -f ./wrappers || exit 92
 case "$1" in
-  build) esclusa adapt rustc -- nested.rs || exit 93 ;;
+  typecheck) esclusa adapt tsc -- -b || exit 94
+    if esclusa adapt docker -- compose up --build; then exit 95; fi ;;
+  build) case "$0" in */cargo) esclusa adapt rustc -- nested.rs || exit 93 ;; esac ;;
   metadata) printf 'fixture-error' >&2; exit 27 ;;
 esac
 printf '<%s>' "$@"
@@ -188,6 +300,18 @@ printf '<%s>' "$@"
                 .unwrap();
             (result, now.elapsed())
         };
+        if shell == "bash" {
+            let (check, _) = run(r#"set -e
+file=$(/usr/bin/mktemp "$HOME/esclusa.XXXXXXXX")
+trap '/bin/rm -f "$file"' EXIT
+esclusa adapters bash > "$file"
+source "$file"
+declare -F pnpm >/dev/null
+declare -F docker-compose >/dev/null
+esclusa_adapters_cleanup
+! declare -F pnpm >/dev/null"#);
+            assert!(check.status.success(), "{check:?}");
+        }
         assert!(run("cargo --version").0.status.success());
         assert!(run(". ./wrappers && cargo --version").0.status.success());
         let (direct, baseline) = run("cargo --version");
@@ -224,6 +348,48 @@ printf '<%s>' "$@"
             serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
         assert_eq!(state["nested"].as_object().unwrap().len(), 1);
         assert_eq!(state["launches"]["2"]["external"], true);
+        let (web, _) = run(r#"
+set -e
+. ./wrappers
+. ./wrappers
+export ESCLUSA_ADAPTER_MIB=32
+pnpm typecheck
+pnpm exec tsc -b
+pnpm run build
+node --max-old-space-size=256 node_modules/typescript/bin/tsc -b
+tsc --noEmit
+vite build
+vitest run
+docker --context fixture compose -f 'test file.yml' up --build -d
+docker-compose -p fixture build
+export ESCLUSA_ADAPTER_MIB=0
+if pnpm build; then exit 96; fi
+tsc --watch
+vite dev
+vitest
+pnpm exec tsc -b --watch
+node server.js
+docker compose up -d
+function node { printf user; }
+esclusa_adapters_cleanup
+node
+pnpm build
+"#);
+        assert!(web.status.success(), "{shell}: {web:?}");
+        assert!(web.stdout.ends_with(b"user<build>"));
+        assert!(String::from_utf8_lossy(&web.stderr).contains("ESCLUSA_ADAPTER_MIB"));
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
+        let jobs = state["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 11, "{shell}: {web:?}");
+        for job in &jobs[2..] {
+            let ticket = job["ticket"].as_u64().unwrap();
+            assert_eq!(job["bytes"], 32 << 20);
+            assert_eq!(
+                state["launches"][ticket.to_string()]["external"],
+                ticket >= 10
+            );
+        }
         eprintln!(
             "{shell} direct={baseline:?} adapter={bypass:?} scheduled_with_nested={scheduled:?}"
         );
@@ -556,6 +722,63 @@ fn hundred_outstanding_requests_are_exclusive_and_fifo() {
         grant(&mut socket, ticket);
         finish(&mut socket, ticket);
     }
+    verify_hundred(&h);
+}
+
+#[test]
+#[ignore = "bounded real CLI stress, run explicitly with --ignored"]
+fn bounded_cli_flow() {
+    let h = Host::new();
+    let start = Instant::now();
+    for base in (0..100).step_by(8) {
+        let mut batch = Vec::new();
+        for n in base..(base + 8).min(100) {
+            let child = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+                .current_dir(h.dir.path())
+                .env_clear()
+                .env("HOME", h.dir.path())
+                .env("ESCLUSA_HOME", h.dir.path())
+                .env("PATH", h.dir.path())
+                .args([
+                    "run",
+                    "--id",
+                    &format!("flow-{n}"),
+                    "--mib",
+                    "32",
+                    "--",
+                    "/bin/sleep",
+                    "0.03",
+                ])
+                .spawn()
+                .unwrap();
+            batch.push(child);
+        }
+        while !batch.is_empty() {
+            if start.elapsed() > Duration::from_secs(90) {
+                for mut child in batch {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                panic!("bounded flow timed out");
+            }
+            batch.retain_mut(|child| match child.try_wait().unwrap() {
+                Some(status) => {
+                    assert!(status.success(), "{status}");
+                    false
+                }
+                None => true,
+            });
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    verify_hundred(&h);
+    eprintln!(
+        "100 CLI completions, 8 clients maximum, elapsed {:?}",
+        start.elapsed()
+    );
+}
+
+fn verify_hundred(h: &Host) {
     let data: serde_json::Value =
         serde_json::from_slice(&std::fs::read(h.dir.path().join("state.json")).unwrap()).unwrap();
     let mut active = None;

@@ -32,7 +32,7 @@ Calibration persists only successful observations and retains a bounded history.
 
 ## Docker
 
-Docker build and buildx build invocations are treated as external operations even when the CLI runs inside a scope. Esclusa reserves the outer operation but cannot constrain or inspect the separate builder. It does not mutate existing Docker state. A failed external build, lost client or incomplete lifecycle record remains uncertain. Recovery records an operator assertion and requires the tracked process group to be absent. It cannot prove that an external builder or escaped process stopped and it cannot stop processes.
+Docker build, buildx build and recognized Compose builds are treated as external operations even when the CLI runs inside a scope. Esclusa reserves the outer operation but cannot constrain or inspect the separate builder. It does not mutate existing Docker state. A failed external build, lost client or incomplete lifecycle record remains uncertain. Recovery records an operator assertion and requires the tracked process group to be absent. It cannot prove that an external builder or escaped process stopped and it cannot stop processes.
 
 ## Identity and host pinning
 
@@ -50,7 +50,7 @@ Herdr, Orca and Git integrations provide attribution hints only. Stale handles c
 
 ## Shell adapters
 
-Bash and Zsh adapters are opt-in, generate functions for named Cargo, rustc and Docker forms, leave existing aliases and functions in place and modify no startup files. They resolve the PATH executable and refuse recursive execution through Esclusa. Nested reuse requires a verified member of an active parent group that fits the parent reservation. It rejects external Docker reuse, scope upgrades and incompatible requests.
+Bash and Zsh adapters are opt-in, generate functions for named Rust, JavaScript, TypeScript and Docker forms, leave existing aliases and functions in place and modify no startup files. They resolve the PATH executable and refuse recursive execution through Esclusa. Nested reuse requires a verified member of an active parent group that fits the parent reservation. It rejects external Docker reuse, scope upgrades and incompatible requests.
 
 Coverage is incomplete by design. Absolute paths, `command cargo`, custom aliases, unsupported subcommand forms, scripts and subprocesses can bypass the functions. Shell startup files and PATH are user-controlled. Adapters are convenience wrappers, not a security enforcement layer.
 
@@ -64,4 +64,4 @@ A waiter disconnected before a grant is cancelled. A granted command is never bl
 
 Automated tests use temporary isolated state and synthetic readings. Protocol checks cover malformed or oversized frames, peer UID logic, version rejection, host mismatch, redaction and event deduplication. Identity and containment tests cover synthetic PID reuse, boot changes, process groups and Linux scope control-file readback.
 
-The implementation ledger records that real systemd scopes, Docker builders, OOM conditions, interactive PTY behavior, live Herdr sessions and remote SSH sessions were not exercised. macOS limits remain advisory. Processes that leave the tracked group can escape containment. Same-UID processes and external services are outside enforcement. Shell adapter tests skip absent interpreters and measure named forms only. These gaps are residual risks to carry into release validation.
+The automated suite uses fixtures. Operator QA separately exercised Compose, Herdr Core, Orca and the dashboard in a PTY. Live systemd limits, OOM and remote SSH remain unverified. macOS limits remain advisory. Processes that leave the tracked group can escape containment. Same-UID processes and external services are outside enforcement. Shell adapter tests skip absent interpreters and measure named forms only. These gaps are residual risks to carry into release validation.

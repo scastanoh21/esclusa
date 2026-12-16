@@ -97,9 +97,14 @@ impl History {
     }
 }
 
-fn fixed_bytes(profile: Profile) -> u64 {
+pub(crate) fn fixed_bytes(profile: Profile) -> u64 {
     match profile {
-        Profile::Cargo | Profile::Rustc => CARGO_FIXED_BYTES,
+        Profile::Cargo
+        | Profile::Rustc
+        | Profile::Tsc
+        | Profile::Vite
+        | Profile::Vitest
+        | Profile::Build => CARGO_FIXED_BYTES,
         Profile::Docker => DOCKER_FIXED_BYTES,
     }
 }

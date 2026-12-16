@@ -10,7 +10,7 @@ use crate::identity::Identity;
 use crate::ipc;
 use crate::protocol::{Job, Phase, Reply, Request, Response};
 use clap::Subcommand;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,9 @@ use std::thread;
 use std::time::Duration;
 
 const MIB: u64 = 1024 * 1024;
+#[cfg(test)]
 const COMMAND_MIB: u64 = 5120;
+#[cfg(test)]
 const BUILD_MIB: u64 = 6144;
 const SPAWN_FAILURE_CODE: i32 = 127;
 const MAX_ID_BYTES: usize = 64;
@@ -275,33 +277,22 @@ fn random_job_id() -> io::Result<String> {
     Ok(id)
 }
 
-fn is_external_build(argv: &[OsString]) -> bool {
-    let Some(executable) = argv.first() else {
-        return false;
-    };
-    let Some(name) = Path::new(executable.as_os_str()).file_name() else {
-        return false;
-    };
-    if name != OsStr::new("docker") {
-        return false;
+fn command_profile(argv: &[OsString]) -> Option<Profile> {
+    let name = Path::new(argv.first()?).file_name()?.to_str()?;
+    // Preserve explicit R6 run/plan reservations for custom Rust subcommands.
+    match name {
+        "cargo" => Some(Profile::Cargo),
+        "rustc" => Some(Profile::Rustc),
+        _ => crate::adapters::profile(name, &argv[1..]),
     }
-    crate::adapters::docker_is_expensive(&argv[1..])
+}
+
+fn is_external_build(argv: &[OsString]) -> bool {
+    command_profile(argv) == Some(Profile::Docker)
 }
 
 fn estimate_bytes(argv: &[OsString]) -> u64 {
-    let Some(executable) = argv.first() else {
-        return 0;
-    };
-    let Some(name) = Path::new(executable.as_os_str()).file_name() else {
-        return 0;
-    };
-    if name == OsStr::new("cargo") || name == OsStr::new("rustc") {
-        return COMMAND_MIB * MIB;
-    }
-    if is_external_build(argv) {
-        return BUILD_MIB * MIB;
-    }
-    0
+    command_profile(argv).map_or(0, crate::calibration::fixed_bytes)
 }
 
 fn requested_bytes(mib: Option<u64>, argv: &[OsString]) -> io::Result<u64> {
@@ -681,11 +672,7 @@ where
     let mut running = gated.start()?;
     let code = running.wait_main()?;
     let observation = env.mode().and_then(|mode| {
-        let profile = match Path::new(argv.first()?).file_name()?.to_str()? {
-            "cargo" => Profile::Cargo,
-            "rustc" => Profile::Rustc,
-            _ => return None,
-        };
+        let profile = command_profile(argv).filter(|p| *p != Profile::Docker)?;
         Some(Observation {
             profile,
             mode,

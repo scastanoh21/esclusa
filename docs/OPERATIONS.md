@@ -6,10 +6,10 @@ This guide covers a private, user-local native install on macOS or Linux. It doe
 
 The local packaging script `python3 scripts/package.py` writes these files to `target/dist`.
 
-- `esclusa-0.1.0-<rust-host-triple>.tar.gz`
-- `esclusa-0.1.0-<rust-host-triple>.tar.gz.sha256`
+- `esclusa-0.2.0-<rust-host-triple>.tar.gz`
+- `esclusa-0.2.0-<rust-host-triple>.tar.gz.sha256`
 
-The checksum file uses `sha256sum` format. The archive contains one root directory named `esclusa-0.1.0-<rust-host-triple>` with `bin/esclusa`, `README.md`, `docs/*.md` and `skills/esclusa/SKILL.md`. The archive is native to the host triple and architecture. Do not install an archive built for another host.
+The checksum file uses `sha256sum` format. The archive contains one root directory named `esclusa-0.2.0-<rust-host-triple>` with `bin/esclusa`, `README.md`, `docs/*.md` and `skills/esclusa/SKILL.md`. The archive is native to the host triple and architecture. Do not install an archive built for another host.
 
 Rust 1.94.0 is required only to build from source. A packaged binary needs no Rust toolchain.
 
@@ -27,7 +27,7 @@ Rust 1.94.0 is required only to build from source. A packaged binary needs no Ru
 | Docker external reservation | Supported | Supported | Builder runs outside the scope and failed builds can remain uncertain |
 | Install, uninstall and rollback | User-local files and symlink | User-local files and symlink | No service manager or package manager changes |
 
-The ledger records local macOS arm64 verification and hosted Ubuntu and macOS CI. Real systemd scopes, live Docker builders, OOM behavior and interactive terminal sessions were not exercised in the recorded milestone evidence.
+The ledger records local macOS arm64 verification and hosted Ubuntu and macOS CI. R7 operator QA includes an interactive dashboard and an external Docker Compose build. Automated fixtures simulate external tools and memory readings. Real systemd scopes and OOM behavior remain unverified.
 
 ## Verify and install
 
@@ -38,7 +38,7 @@ Linux checksum check.
 ```sh
 set -eu
 triple=x86_64-unknown-linux-gnu
-release="esclusa-0.1.0-$triple"
+release="esclusa-0.2.0-$triple"
 (cd target/dist && sha256sum -c "$release.tar.gz.sha256")
 ```
 
@@ -47,7 +47,7 @@ macOS checksum check.
 ```sh
 set -eu
 triple=aarch64-apple-darwin
-release="esclusa-0.1.0-$triple"
+release="esclusa-0.2.0-$triple"
 (cd target/dist && shasum -a 256 -c "$release.tar.gz.sha256")
 ```
 
@@ -56,7 +56,7 @@ Extract into a private version directory and place a symlink in `$HOME/.local/bi
 ```sh
 set -eu
 : "${triple:?Select the verified native triple first}"
-release="esclusa-0.1.0-$triple"
+release="esclusa-0.2.0-$triple"
 archive="target/dist/$release.tar.gz"
 prefix="$HOME/.local/opt/esclusa"
 version_dir="$prefix/$release"
@@ -126,7 +126,7 @@ esclusa run --id E44 --mode cold -- cargo build
 esclusa run --id E45 --mib 5120 -- ./heavy-build
 ```
 
-Use `--mib N` for a heavy command that is not recognized from argv. Ordinary commands with a zero estimate bypass the scheduler, so wrap only the expensive operation. Label Cargo or rustc calibration only with the actual cache state.
+Use `--mib N` for a heavy command that is not recognized from argv. Ordinary commands with a zero estimate bypass the scheduler, so wrap only the expensive operation. Label local build calibration only with the actual cache state.
 
 Linux only. Request verified systemd user scope limits and fail closed if unavailable.
 
@@ -153,12 +153,31 @@ Operator interfaces.
 esclusa dashboard
 esclusa adapters bash
 esclusa adapters zsh
-source <(esclusa adapters bash)  # Bash only
 source <(esclusa adapters zsh)   # Zsh only
 esclusa mcp --host 0123456789abcdef0123456789abcdef
 ```
 
+In Bash 3.2 use a private regular file. Process substitution can silently fail to load the functions.
+
+```bash
+if esclusa_tmp=$(mktemp "${TMPDIR:-/tmp}/esclusa.XXXXXXXX"); then
+  if esclusa adapters bash > "$esclusa_tmp" && source "$esclusa_tmp"; then
+    declare -F pnpm
+  fi
+  rm -f -- "$esclusa_tmp"
+  unset esclusa_tmp
+fi
+```
+
+Use `export ESCLUSA_ADAPTER_MIB=512` only for a small test session with known requirements. Unset the variable before returning to larger builds. See [R7 coverage](INTEGRATIONS.md#r7-command-coverage).
+
 `dashboard` requires an interactive terminal. Shell adapters change only the current shell and provide `esclusa_adapters_cleanup`. For a local MCP server use executable `esclusa` with `mcp --host HOST`, where `HOST` is the 32-character hex value from `status --json`. Keep stdout reserved for JSON-RPC.
+
+## macOS diagnostics
+
+Inspect `esclusa doctor --json` on the execution host. Compare `notification_level`, `sysctl_pressure_level`, `swapout_bytes_per_sec` and `recovery_state` over time. A retained dispatch warning may outlast current kernel pressure. Fresh warnings and critical alerts reset recovery. Reopening requires 30 seconds of normal kernel samples and measured swap-out below 1 MiB/s. Missing inputs and sampling gaps over 1.5 seconds interrupt recovery. Lowering a reservation cannot override pressure. Avoid starting another daemon to bypass a closure.
+
+The launch helper authenticates the parent before acknowledging readiness. It receives permission only after the parent registers the group. Investigate a gate error using the original request ID. Never automatically repeat a command whose launch outcome is unclear. R7 reads the boot session UUID. An old macOS timestamp alone cannot establish that a previous group exited.
 
 ## Safe drain and queue handling
 
@@ -212,7 +231,7 @@ Stop the daemon cleanly after the drain and queue steps. Remove the user-local s
 ```sh
 set -eu
 : "${triple:?Select the verified native triple first}"
-release="esclusa-0.1.0-$triple"
+release="esclusa-0.2.0-$triple"
 prefix="$HOME/.local/opt/esclusa"
 link="$HOME/.local/bin/esclusa"
 test -L "$link"

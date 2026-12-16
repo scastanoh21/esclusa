@@ -3,7 +3,7 @@
 //! An [`Identity`] combines a per-boot identifier with a per-process start
 //! token so a recycled PID is never confused with the process that originally
 //! held it. Linux reads `/proc/<pid>/stat` and the kernel boot id; macOS uses
-//! libproc `proc_pidinfo(PROC_PIDTBSDINFO)` and the `kern.boottime` sysctl. No
+//! libproc `proc_pidinfo(PROC_PIDTBSDINFO)` and the `kern.bootsessionuuid` sysctl. No
 //! shell commands are executed.
 
 use std::io;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub pid: u32,
-    /// Per-boot identifier: Linux boot id or macOS boot timestamp.
+    /// Per-boot identifier: Linux boot id or macOS boot session UUID.
     pub boot: String,
     /// Process start token: Linux start ticks or macOS start microseconds.
     pub started: u64,
@@ -173,6 +173,14 @@ fn member_with<P: Probe>(probe: &P, leader: &Identity, candidate: u32) -> io::Re
 fn group_alive_with<P: Probe>(probe: &P, leader: &Identity) -> io::Result<bool> {
     let current_boot = probe.boot_id()?;
     if current_boot != leader.boot {
+        // Old macOS snapshots used a wall clock timestamp. A change of
+        // representation alone cannot prove that the process group is gone.
+        if leader.boot.starts_with("macos:") {
+            if probe.inspect(leader.pid)?.is_some() || !probe.pids(leader.group)?.is_empty() {
+                return Err(uncertainty("legacy macOS process group may still exist"));
+            }
+            return Ok(false);
+        }
         // A reboot clears every process and process group from the old boot.
         return Ok(false);
     }
@@ -262,18 +270,23 @@ fn mac_identity_from_bsd(boot: String, process: MacProcess) -> io::Result<Identi
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn macos_boot_identity(
-    seconds: libc::time_t,
-    microseconds: libc::suseconds_t,
-) -> io::Result<String> {
-    let seconds =
-        u64::try_from(seconds).map_err(|_| invalid_data("negative kern.boottime seconds"))?;
-    let microseconds = u64::try_from(microseconds)
-        .map_err(|_| invalid_data("negative kern.boottime microseconds"))?;
-    if microseconds >= 1_000_000 {
-        return Err(invalid_data("invalid kern.boottime microseconds"));
+fn macos_boot_identity(bytes: &[u8]) -> io::Result<String> {
+    let uuid = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    if uuid.len() != 36
+        || !uuid.iter().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Err(invalid_data("invalid kern.bootsessionuuid"));
     }
-    Ok(format!("macos:{seconds}.{microseconds:06}"))
+    Ok(format!(
+        "macos-uuid:{}",
+        String::from_utf8_lossy(uuid).to_ascii_lowercase()
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +430,7 @@ mod linux {
 }
 
 // ---------------------------------------------------------------------------
-// macOS (libproc and kern.boottime)
+// macOS (libproc and kern.bootsessionuuid)
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
@@ -478,15 +491,13 @@ mod macos {
     }
 
     pub(super) fn boot_id() -> io::Result<String> {
-        let mut value: libc::timeval = unsafe { zeroed() };
-        let mut length = size_of::<libc::timeval>();
-        // SAFETY: The sysctl name is a NUL-terminated C string literal,
-        // `value` is a writable timeval of matching length, and no new value
-        // is supplied. The sysctl is read-only.
+        let mut value = [0u8; 64];
+        let mut length = value.len();
+        // SAFETY: name is NUL terminated, length describes writable value, no input.
         let result = unsafe {
             libc::sysctlbyname(
-                c"kern.boottime".as_ptr(),
-                from_mut(&mut value).cast::<c_void>(),
+                c"kern.bootsessionuuid".as_ptr(),
+                value.as_mut_ptr().cast(),
                 &mut length,
                 null_mut(),
                 0,
@@ -495,10 +506,11 @@ mod macos {
         if result != 0 {
             return Err(io::Error::last_os_error());
         }
-        if length != size_of::<libc::timeval>() {
-            return Err(invalid_data("unexpected kern.boottime size"));
-        }
-        macos_boot_identity(value.tv_sec, value.tv_usec)
+        macos_boot_identity(
+            value
+                .get(..length)
+                .ok_or_else(|| invalid_data("invalid UUID length"))?,
+        )
     }
 
     fn clear_errno() {
@@ -727,6 +739,16 @@ mod tests {
                 None => self.processes.keys().copied().collect(),
             })
         }
+    }
+
+    #[test]
+    fn legacy_timestamp_change_does_not_prove_a_reboot() {
+        let mut leader = identity(100, 1_000, 100, 1);
+        leader.boot = "macos:1700000000.000042".into();
+        let mut probe = FixtureProbe::new("macos-uuid:fixture");
+        assert!(!group_alive_with(&probe, &leader).unwrap());
+        probe.insert(identity(101, 1_010, 100, 1));
+        assert!(group_alive_with(&probe, &leader).is_err());
     }
 
     #[test]
@@ -971,14 +993,10 @@ mod tests {
 
     #[test]
     fn macos_boot_and_process_identity_conversion() {
-        assert_eq!(
-            macos_boot_identity(1_700_000_000, 42).unwrap(),
-            "macos:1700000000.000042"
-        );
-        assert!(macos_boot_identity(-1, 0).is_err());
-        assert!(macos_boot_identity(1, 1_000_000).is_err());
-
-        let boot = macos_boot_identity(1_700_000_000, 7).unwrap();
+        let boot = macos_boot_identity(b"ABCDEF00-1234-5678-9876-123456789abc\0").unwrap();
+        assert_eq!(boot, "macos-uuid:abcdef00-1234-5678-9876-123456789abc");
+        assert!(macos_boot_identity(b"").is_err());
+        assert!(macos_boot_identity(&[b'a'; 36]).is_err());
         let process = MacProcess {
             pid: 77,
             parent: 5,

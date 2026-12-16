@@ -28,7 +28,8 @@ const MAX_HANDLE_BYTES: usize = 16;
 const MAX_PANE_BYTES: usize = 128;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-const TERMINAL_IDENTITY_KEYS: [&str; 8] = [
+const TERMINAL_IDENTITY_KEYS: [&str; 9] = [
+    "address",
     "id",
     "handle",
     "terminal_id",
@@ -284,11 +285,22 @@ fn object_not_stale(object: &Map<String, Value>) -> bool {
     if object.get("active") == Some(&Value::Bool(false)) {
         return false;
     }
-    if let Some(Value::String(status)) = object.get("status") {
+    for status in ["status", "state"]
+        .iter()
+        .filter_map(|k| object.get(*k)?.as_str())
+    {
         let status = status.to_ascii_lowercase();
         if matches!(
             status.as_str(),
-            "stale" | "exited" | "closed" | "expired" | "deleted" | "inactive"
+            "stale"
+                | "exited"
+                | "closed"
+                | "expired"
+                | "deleted"
+                | "inactive"
+                | "dead"
+                | "terminated"
+                | "archived"
         ) {
             return false;
         }
@@ -316,16 +328,19 @@ fn object_chain(root: &Map<String, Value>) -> Vec<&Map<String, Value>> {
     objects
 }
 
-fn object_identity_matches(object: &Map<String, Value>, expected: &str) -> bool {
-    let mut found = false;
+fn terminal_identity(object: &Map<String, Value>) -> Result<Option<&str>, ()> {
+    let mut found = None;
     for key in TERMINAL_IDENTITY_KEYS {
         match object.get(key) {
-            Some(Value::String(value)) if value.as_str() != expected => return false,
-            Some(Value::String(_)) => found = true,
-            _ => {}
+            None | Some(Value::Null) => continue,
+            Some(Value::Object(_)) if matches!(key, "terminal" | "pane") => continue,
+            Some(Value::String(value)) if found.is_none() || found == Some(value.as_str()) => {
+                found = Some(value.as_str());
+            }
+            _ => return Err(()),
         }
     }
-    found
+    Ok(found)
 }
 
 fn objects_host_local(objects: &[&Map<String, Value>], local: &str) -> bool {
@@ -340,51 +355,32 @@ fn objects_not_stale(objects: &[&Map<String, Value>]) -> bool {
 
 fn parent_from_objects(
     objects: &[&Map<String, Value>],
-    preferred: usize,
     valid_parent: fn(&str) -> bool,
+    host: &str,
 ) -> Result<Option<String>, ()> {
-    let mut order = Vec::with_capacity(objects.len());
-    order.push(objects[preferred]);
-    for (index, object) in objects.iter().enumerate() {
-        if index != preferred {
-            order.push(*object);
-        }
-    }
-    for object in order {
+    let mut found = None;
+    for object in objects {
         for key in PARENT_KEYS {
-            let Some(value) = object.get(key) else {
-                continue;
-            };
-            match value {
-                Value::Null => continue,
-                Value::String(parent) => {
-                    if parent.is_empty() {
-                        continue;
-                    }
-                    if !valid_parent(parent) {
-                        return Err(());
-                    }
-                    return Ok(Some(parent.clone()));
-                }
-                Value::Object(nested) => {
-                    let Some(Value::String(parent)) =
-                        nested.get("id").or_else(|| nested.get("handle"))
-                    else {
-                        return Err(());
-                    };
-                    if parent.is_empty() {
-                        continue;
-                    }
-                    if !valid_parent(parent) {
-                        return Err(());
-                    }
-                    return Ok(Some(parent.clone()));
+            let parent = match object.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(value)) => value.as_str(),
+                Some(Value::Object(nested))
+                    if object_not_stale(nested) && object_host_is_local(nested, host) =>
+                {
+                    terminal_identity(nested)?.ok_or(())?
                 }
                 _ => return Err(()),
+            };
+            if parent.is_empty() {
+                continue;
             }
+            if !valid_parent(parent) || found.is_some_and(|p| p != parent) {
+                return Err(());
+            }
+            found = Some(parent);
         }
     }
-    Ok(None)
+    Ok(found.map(str::to_owned))
 }
 
 fn parse_terminal_json(
@@ -399,11 +395,20 @@ fn parse_terminal_json(
     if !objects_host_local(&objects, host) || !objects_not_stale(&objects) {
         return None;
     }
-    let index = objects
-        .iter()
-        .rposition(|object| object_identity_matches(object, expected))?;
-    let parent = parent_from_objects(&objects, index, valid_parent).ok()?;
-    Some(parent)
+    let mut matched = false;
+    for object in &objects {
+        if let Some(id) = terminal_identity(object).ok()? {
+            if id != expected {
+                return None;
+            }
+            matched = true;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let parent = parent_from_objects(&objects, valid_parent, host).ok()?;
+    (parent.as_deref() != Some(expected)).then_some(parent)
 }
 
 fn parse_hc_enrichment(bytes: &[u8], expected: &str, host: &str) -> Option<Option<String>> {
@@ -912,6 +917,31 @@ mod tests {
                 .all(|(program, _)| program != "hc" && program != "herdr")
         );
         assert_no_shell(&calls);
+    }
+
+    #[test]
+    fn core_address_live_and_conflicting_handles() {
+        let parse = |text: &str| parse_hc_enrichment(text.as_bytes(), "t12", "synthetic-host");
+        assert_eq!(
+            parse(r#"{"address":"t12","state":"live","parent":null}"#),
+            Some(None)
+        );
+        for value in [
+            r#"{"address":"t12","parent":"t10"}"#,
+            r#"{"address":"t12","parent":{"address":"t10","state":"live"}}"#,
+        ] {
+            assert_eq!(parse(value), Some(Some("t10".into())));
+        }
+        for value in [
+            r#"{"address":"t12","state":"dead"}"#,
+            r#"{"address":"t12","id":"t13"}"#,
+            r#"{"address":"t13","result":{"id":"t12"}}"#,
+            r#"{"address":"t12","parent":{"address":"t10","handle":"t11"}}"#,
+            r#"{"address":"t12","parent":"t10","parent_id":"t11"}"#,
+            r#"{"address":"t12","parent":"t12"}"#,
+        ] {
+            assert_eq!(parse(value), None, "{value}");
+        }
     }
 
     #[test]

@@ -1,9 +1,12 @@
 //! Native macOS sampler.
 //!
 //! Physical memory comes from `hw.memsize`, page counts and swap-out counters
-//! come from `host_statistics64(HOST_VM_INFO64)`, and kernel memory-pressure
-//! transitions arrive through a libdispatch memory-pressure source. No shell
-//! commands are used and no Linux swap floor or synthetic PSI is applied.
+//! come from `host_statistics64(HOST_VM_INFO64)`, kernel pressure notifications
+//! arrive through a libdispatch memory-pressure source, and the current
+//! `kern.memorystatus_vm_pressure_level` sysctl is sampled every read. Stale
+//! retained notifications are reconciled conservatively only after a full
+//! calm window with continuously normal sysctl pressure. No shell commands are
+//! used and no Linux swap floor or synthetic PSI is applied.
 //!
 //! Reclaimable accounting is deliberately conservative. `free_count` already
 //! includes speculative pages according to the kernel header, so speculative
@@ -16,7 +19,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 use std::ptr::{addr_of, from_mut, null_mut};
-use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use super::{Reading, Sampler};
 use crate::policy::Sample;
@@ -77,7 +80,7 @@ impl Sampler for Monitor {
     }
 
     fn read(&mut self, now_ms: u64) -> Reading {
-        let mut diagnostics: Vec<&'static str> = Vec::new();
+        let mut diagnostics: Vec<String> = Vec::new();
         let mut degraded = false;
         let mut missing_required = false;
 
@@ -85,7 +88,7 @@ impl Sampler for Monitor {
             Some(size) => size,
             None => {
                 missing_required = true;
-                diagnostics.push("page_size_unavailable");
+                diagnostics.push("page_size_unavailable".to_owned());
                 0
             }
         };
@@ -93,7 +96,7 @@ impl Sampler for Monitor {
             Some(bytes) => bytes,
             None => {
                 missing_required = true;
-                diagnostics.push("physical_memory_unavailable");
+                diagnostics.push("physical_memory_unavailable".to_owned());
                 0
             }
         };
@@ -101,28 +104,30 @@ impl Sampler for Monitor {
             Some(counters) => counters,
             None => {
                 missing_required = true;
-                diagnostics.push("vm_statistics_unavailable");
+                diagnostics.push("vm_statistics_unavailable".to_owned());
                 VmCounters::default()
             }
         };
 
-        let notified = self.pressure.as_ref().map(PressureHandle::level);
-        let sysctl_level = if notified == Some(LEVEL_UNKNOWN) {
-            query_sysctl_pressure_level()
-        } else {
-            None
-        };
-        let (notified_level, pressure_error) = match resolve_pressure_level(notified, sysctl_level)
-        {
-            Ok(level) => (level, None),
-            Err(code) => (LEVEL_UNKNOWN, Some(code)),
-        };
-        if let Some(code) = pressure_error {
+        let notification = self.pressure.as_ref().map(PressureHandle::snapshot);
+        // Always sample the kernel's current pressure state. Dispatch
+        // notifications can remain retained at WARN/CRITICAL after pressure
+        // has returned to normal, so they cannot be the sole authority.
+        let sysctl_level = query_sysctl_pressure_level();
+        if let Some(code) = pressure_input_error(notification, sysctl_level) {
             degraded = true;
-            diagnostics.push(code);
+            diagnostics.push(code.to_owned());
         }
 
         if missing_required {
+            self.tracker.mark_missing();
+            diagnostics.extend(pressure_detail_lines(
+                notification,
+                sysctl_level,
+                None,
+                &self.tracker,
+                now_ms,
+            ));
             return Reading {
                 sample: None,
                 degraded: true,
@@ -133,7 +138,15 @@ impl Sampler for Monitor {
         let accounting = match account_memory(counters, page_size, total) {
             Some(accounting) => accounting,
             None => {
-                diagnostics.push("memory_accounting_invalid");
+                diagnostics.push("memory_accounting_invalid".to_owned());
+                self.tracker.mark_missing();
+                diagnostics.extend(pressure_detail_lines(
+                    notification,
+                    sysctl_level,
+                    None,
+                    &self.tracker,
+                    now_ms,
+                ));
                 return Reading {
                     sample: None,
                     degraded: true,
@@ -142,21 +155,33 @@ impl Sampler for Monitor {
             }
         };
 
-        let observation =
-            self.tracker
-                .observe(now_ms, counters.swapouts_pages, page_size, notified_level);
+        self.tracker.check_sampling_gap(now_ms);
+        let observation = self.tracker.observe(
+            now_ms,
+            counters.swapouts_pages,
+            page_size,
+            notification,
+            sysctl_level,
+        );
         if observation.clock_regressed {
             degraded = true;
-            diagnostics.push("clock_regression");
+            diagnostics.push("clock_regression".to_owned());
         }
         if observation.counter_regressed {
             degraded = true;
-            diagnostics.push("swap_counter_regressed");
+            diagnostics.push("swap_counter_regressed".to_owned());
         }
 
-        // `observation.closed` is already fail-closed for warning, critical and
-        // uninitialized notification levels.
+        // `observation.closed` is already fail-closed for warning, critical,
+        // unknown, unavailable, and uninitialized pressure evidence.
         let pressure_closed = observation.closed;
+        diagnostics.extend(pressure_detail_lines(
+            notification,
+            sysctl_level,
+            observation.swap_bytes_per_sec,
+            &self.tracker,
+            now_ms,
+        ));
 
         Reading {
             sample: Some(Sample {
@@ -251,7 +276,7 @@ const LEVEL_UNKNOWN: u8 = u8::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PressureObservation {
     closed: bool,
-    swap_bytes_per_sec: u64,
+    swap_bytes_per_sec: Option<u64>,
     clock_regressed: bool,
     counter_regressed: bool,
 }
@@ -263,28 +288,44 @@ struct PressureTracker {
     last_swapouts_pages: Option<u64>,
     high_since_ms: Option<u64>,
     calm_since_ms: Option<u64>,
+    last_alert_generation: Option<u64>,
 }
 
 impl PressureTracker {
+    // The daemon normally samples every 500 ms. A stale sample can no
+    // longer attest to normal kernel pressure during the intervening gap.
+    fn check_sampling_gap(&mut self, now_ms: u64) {
+        if self
+            .last_sample_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) > 1500)
+        {
+            self.calm_since_ms = None;
+        }
+    }
+
     /// Advance pressure state using the caller's monotonic clock.
     ///
-    /// Notification warning, critical, or unknown closes pressure immediately.
-    /// Even after notifications return to normal, swap-out activity must stay
-    /// strictly below 1 MiB/s for 30 seconds before pressure reopens. Reading
-    /// gaps preserve an already running window because the swap-out counter is
-    /// cumulative and the measured delta covers the full gap. A regressed
-    /// clock or counter breaks open sustain windows and never opens a closed
-    /// state.
+    /// A fresh or repeated notification alert closes immediately and resets
+    /// the calm window, even when the notification level is unchanged. A
+    /// retained notification alert is reconciled only after 30 seconds of
+    /// continuously normal sysctl pressure and swap-out activity strictly
+    /// below 1 MiB/s. Active sysctl warning or critical pressure always closes
+    /// and clears recovery windows regardless of the notification level.
+    /// Missing or invalid pressure inputs, regressed clocks, and regressed
+    /// counters never reopen a closed state. Reading gaps between valid
+    /// samples preserve an already running window because the swap-out counter
+    /// is cumulative and the measured delta covers the full gap.
     fn observe(
         &mut self,
         now_ms: u64,
         swapouts_pages: u64,
         page_size: u64,
-        notified_level: u8,
+        notification: Option<NotificationSnapshot>,
+        sysctl_level: Option<u8>,
     ) -> PressureObservation {
         let mut clock_regressed = false;
         let mut counter_regressed = false;
-        let mut swap_bytes_per_sec = 0u64;
+        let mut swap_bytes_per_sec: Option<u64> = None;
         let mut skip_thresholds = false;
 
         if let (Some(last_ms), Some(last_pages)) = (self.last_sample_ms, self.last_swapouts_pages) {
@@ -302,54 +343,88 @@ impl PressureTracker {
                     .saturating_mul(1_000)
                     .checked_div(u128::from(elapsed_ms))
                     .unwrap_or(0);
-                swap_bytes_per_sec = u64::try_from(rate).unwrap_or(u64::MAX);
+                swap_bytes_per_sec = Some(u64::try_from(rate).unwrap_or(u64::MAX));
             }
         }
 
         self.last_sample_ms = Some(now_ms);
         self.last_swapouts_pages = Some(swapouts_pages);
 
-        let notified_closed = notified_level != LEVEL_NORMAL;
+        let alert_level = notification
+            .is_some_and(|snapshot| matches!(snapshot.level, LEVEL_WARNING | LEVEL_CRITICAL));
+        // Alert generations only advance for warning/critical events. Track
+        // unseen generations even if a later normal event already overwrote
+        // the level byte before this sample.
+        let alert_generation = notification.map_or(0, |snapshot| snapshot.alert_generation);
+        let mut fresh_alert = false;
+        if alert_generation != 0 && self.last_alert_generation != Some(alert_generation) {
+            fresh_alert = true;
+            self.last_alert_generation = Some(alert_generation);
+        }
+
+        let notifications_unavailable = notification.is_none();
+        let sysctl_known = matches!(
+            sysctl_level,
+            Some(LEVEL_NORMAL | LEVEL_WARNING | LEVEL_CRITICAL)
+        );
+        let sysctl_active = matches!(sysctl_level, Some(LEVEL_WARNING | LEVEL_CRITICAL));
+        let pressure_unavailable = notifications_unavailable || !sysctl_known;
 
         if skip_thresholds {
             // The interval is unusable for sustain evidence. Never recover on
-            // uncertainty; a warning, critical, or unknown notification still
-            // closes immediately and retain `closed` otherwise.
-            if notified_closed {
+            // uncertainty; a fresh or retained alert, active sysctl pressure,
+            // or unavailable evidence still closes immediately, and an
+            // already closed state is otherwise preserved.
+            if fresh_alert || alert_level || sysctl_active || pressure_unavailable {
                 self.closed = true;
             }
             self.high_since_ms = None;
             self.calm_since_ms = None;
-        } else if notified_closed {
-            // Kernel notification is authoritative and closes immediately.
+        } else if fresh_alert || sysctl_active || pressure_unavailable {
+            // Fresh alerts, active kernel pressure, and missing evidence are
+            // authoritative. Do not start a calm window on this observation.
             self.closed = true;
             self.high_since_ms = None;
             self.calm_since_ms = None;
-        } else if swap_bytes_per_sec >= SWAP_CLOSE_BYTES_PER_SEC {
-            self.calm_since_ms = None;
-            if self.closed {
-                self.high_since_ms = None;
-            } else {
-                let since = *self.high_since_ms.get_or_insert(now_ms);
-                if now_ms.saturating_sub(since) >= SWAP_CLOSE_SUSTAIN_MS {
-                    self.closed = true;
-                    self.high_since_ms = None;
+        } else {
+            match swap_bytes_per_sec {
+                Some(rate) if rate >= SWAP_CLOSE_BYTES_PER_SEC => {
+                    self.calm_since_ms = None;
+                    if self.closed {
+                        self.high_since_ms = None;
+                    } else {
+                        let since = *self.high_since_ms.get_or_insert(now_ms);
+                        if now_ms.saturating_sub(since) >= SWAP_CLOSE_SUSTAIN_MS {
+                            self.closed = true;
+                            self.high_since_ms = None;
+                        }
+                    }
                 }
-            }
-        } else if swap_bytes_per_sec < SWAP_RECOVER_BYTES_PER_SEC {
-            self.high_since_ms = None;
-            if self.closed {
-                let since = *self.calm_since_ms.get_or_insert(now_ms);
-                if now_ms.saturating_sub(since) >= SWAP_RECOVER_SUSTAIN_MS {
-                    self.closed = false;
+                Some(rate) if rate < SWAP_RECOVER_BYTES_PER_SEC => {
+                    self.high_since_ms = None;
+                    if self.closed {
+                        let since = *self.calm_since_ms.get_or_insert(now_ms);
+                        if now_ms.saturating_sub(since) >= SWAP_RECOVER_SUSTAIN_MS {
+                            self.closed = false;
+                            self.calm_since_ms = None;
+                        }
+                    } else {
+                        self.calm_since_ms = None;
+                    }
+                }
+                Some(_) => {
+                    // Between recovery and closure thresholds: hold current
+                    // state and break both sustain windows.
+                    self.high_since_ms = None;
+                    self.calm_since_ms = None;
+                }
+                None => {
+                    // Warmup or otherwise unknown rate cannot establish calm
+                    // recovery or sustained closure.
+                    self.high_since_ms = None;
                     self.calm_since_ms = None;
                 }
             }
-        } else {
-            // Between recovery and closure thresholds: hold current state and
-            // break both sustain windows.
-            self.high_since_ms = None;
-            self.calm_since_ms = None;
         }
 
         PressureObservation {
@@ -359,6 +434,84 @@ impl PressureTracker {
             counter_regressed,
         }
     }
+
+    /// A required measurement was missing or invalid. Preserve the current
+    /// open/closed state, but break sustain windows and discard the swap
+    /// baseline so the next valid observation cannot reopen from the gap.
+    fn mark_missing(&mut self) {
+        self.last_sample_ms = None;
+        self.last_swapouts_pages = None;
+        self.high_since_ms = None;
+        self.calm_since_ms = None;
+    }
+
+    fn recovery_diagnostic(&self, now_ms: u64) -> String {
+        if self.closed {
+            match self.calm_since_ms {
+                Some(since) => {
+                    let elapsed = now_ms.saturating_sub(since);
+                    format!(
+                        "recovery_state=closed_calm_pending({elapsed}/{SWAP_RECOVER_SUSTAIN_MS}ms)"
+                    )
+                }
+                None => "recovery_state=closed".to_owned(),
+            }
+        } else {
+            match self.high_since_ms {
+                Some(since) => {
+                    let elapsed = now_ms.saturating_sub(since);
+                    format!(
+                        "recovery_state=open_high_swap_pending({elapsed}/{SWAP_CLOSE_SUSTAIN_MS}ms)"
+                    )
+                }
+                None => "recovery_state=open".to_owned(),
+            }
+        }
+    }
+}
+
+fn notification_level_name(notification: Option<NotificationSnapshot>) -> &'static str {
+    match notification {
+        None => "unavailable",
+        Some(snapshot) => pressure_level_name(snapshot.level),
+    }
+}
+
+fn pressure_level_name(level: u8) -> &'static str {
+    match level {
+        LEVEL_NORMAL => "normal",
+        LEVEL_WARNING => "warning",
+        LEVEL_CRITICAL => "critical",
+        _ => "unknown",
+    }
+}
+
+fn sysctl_level_name(level: Option<u8>) -> &'static str {
+    match level {
+        None => "unavailable",
+        Some(level) => pressure_level_name(level),
+    }
+}
+
+fn pressure_detail_lines(
+    notification: Option<NotificationSnapshot>,
+    sysctl_level: Option<u8>,
+    swap_bytes_per_sec: Option<u64>,
+    tracker: &PressureTracker,
+    now_ms: u64,
+) -> Vec<String> {
+    vec![
+        format!(
+            "notification_level={}",
+            notification_level_name(notification)
+        ),
+        format!("sysctl_pressure_level={}", sysctl_level_name(sysctl_level)),
+        match swap_bytes_per_sec {
+            Some(rate) => format!("swapout_bytes_per_sec={rate}"),
+            None => "swapout_bytes_per_sec=unknown".to_owned(),
+        },
+        tracker.recovery_diagnostic(now_ms),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -373,8 +526,42 @@ const MEMORY_PRESSURE_MASK: usize =
 
 const DISPATCH_QUEUE_PRIORITY_DEFAULT: isize = 0;
 
+/// Pack the notification level in the low byte and the alert generation in
+/// the upper 56 bits. A single atomic word keeps both consistent for readers.
+const PRESSURE_LEVEL_MASK: u64 = 0xff;
+const PRESSURE_GENERATION_MASK: u64 = (1 << 56) - 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NotificationSnapshot {
+    level: u8,
+    alert_generation: u64,
+}
+
+fn pack_pressure_state(level: u8, alert_generation: u64) -> u64 {
+    ((alert_generation & PRESSURE_GENERATION_MASK) << 8) | u64::from(level)
+}
+
+fn unpack_pressure_state(state: u64) -> NotificationSnapshot {
+    NotificationSnapshot {
+        level: (state & PRESSURE_LEVEL_MASK) as u8,
+        alert_generation: state >> 8,
+    }
+}
+
+/// Compute the next packed notification state. Every warning or critical
+/// event advances the generation, including repeated alerts at the same level.
+fn advance_pressure_state(current: u64, level: u8) -> u64 {
+    let generation = (current >> 8) & PRESSURE_GENERATION_MASK;
+    let next_generation = if matches!(level, LEVEL_WARNING | LEVEL_CRITICAL) {
+        generation.wrapping_add(1) & PRESSURE_GENERATION_MASK
+    } else {
+        generation
+    };
+    pack_pressure_state(level, next_generation)
+}
+
 struct PressureContext {
-    level: AtomicU8,
+    state: AtomicU64,
     source: AtomicPtr<c_void>,
 }
 
@@ -390,7 +577,7 @@ impl PressureHandle {
         // `pressure_cancel_handler`, which libdispatch runs after cancellation
         // and after any in-flight event handler has finished.
         let context = Box::into_raw(Box::new(PressureContext {
-            level: AtomicU8::new(LEVEL_UNKNOWN),
+            state: AtomicU64::new(pack_pressure_state(LEVEL_UNKNOWN, 0)),
             source: AtomicPtr::new(null_mut()),
         }));
 
@@ -433,11 +620,11 @@ impl PressureHandle {
         Some(Self { source, context })
     }
 
-    fn level(&self) -> u8 {
+    fn snapshot(&self) -> NotificationSnapshot {
         // SAFETY: `context` remains allocated until `PressureHandle::drop`
         // cancels the source and libdispatch invokes the cancel handler. This
         // method takes `&self`, so it cannot be called after drop begins.
-        unsafe { (*self.context).level.load(Ordering::Acquire) }
+        unsafe { unpack_pressure_state((*self.context).state.load(Ordering::Acquire)) }
     }
 }
 
@@ -481,7 +668,19 @@ extern "C" fn pressure_event_handler(context: *mut c_void) {
     } else {
         return;
     };
-    context.level.store(level, Ordering::Release);
+    let mut current = context.state.load(Ordering::Acquire);
+    loop {
+        let next = advance_pressure_state(current, level);
+        match context.state.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 extern "C" fn pressure_cancel_handler(context: *mut c_void) {
@@ -593,20 +792,21 @@ fn map_sysctl_pressure_level(raw: c_int) -> u8 {
     }
 }
 
-/// Resolve the effective pressure level. A known dispatch notification wins.
-/// An unknown notification level falls back to the read-only kernel sysctl; an
-/// unavailable or unrecognized sysctl value fails closed as unknown.
-fn resolve_pressure_level(
-    notified: Option<u8>,
+/// Validate pressure inputs for diagnostics. Missing notification support or
+/// an unavailable/unrecognized sysctl reading marks the sample degraded and
+/// closes pressure in the tracker. The sysctl reading is required alongside
+/// every dispatch notification so retained alerts can be reconciled safely.
+fn pressure_input_error(
+    notification: Option<NotificationSnapshot>,
     sysctl_level: Option<u8>,
-) -> Result<u8, &'static str> {
-    match notified {
-        None => Err("pressure_notifications_unavailable"),
-        Some(LEVEL_UNKNOWN) => match sysctl_level {
-            Some(level) if level != LEVEL_UNKNOWN => Ok(level),
-            _ => Err("memory_pressure_unavailable"),
-        },
-        Some(level) => Ok(level),
+) -> Option<&'static str> {
+    if notification.is_none() {
+        Some("pressure_notifications_unavailable")
+    } else {
+        match sysctl_level {
+            Some(level) if level != LEVEL_UNKNOWN => None,
+            _ => Some("memory_pressure_unavailable"),
+        }
     }
 }
 
@@ -714,6 +914,27 @@ mod tests {
         }
     }
 
+    fn notification(level: u8, alert_generation: u64) -> Option<NotificationSnapshot> {
+        Some(NotificationSnapshot {
+            level,
+            alert_generation,
+        })
+    }
+
+    fn normal_notification() -> Option<NotificationSnapshot> {
+        notification(LEVEL_NORMAL, 0)
+    }
+
+    fn observe(
+        tracker: &mut PressureTracker,
+        now_ms: u64,
+        swapouts_pages: u64,
+        notification: Option<NotificationSnapshot>,
+        sysctl_level: Option<u8>,
+    ) -> PressureObservation {
+        tracker.observe(now_ms, swapouts_pages, PAGE, notification, sysctl_level)
+    }
+
     #[test]
     fn accounting_counts_only_free_and_inactive() {
         let page = 16 * 1024;
@@ -747,134 +968,421 @@ mod tests {
     #[test]
     fn high_swap_rate_closes_after_five_seconds() {
         let mut tracker = PressureTracker::default();
-        let baseline = tracker.observe(0, 0, PAGE, LEVEL_NORMAL);
+        let baseline = observe(
+            &mut tracker,
+            0,
+            0,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(!baseline.closed);
-        assert_eq!(baseline.swap_bytes_per_sec, 0);
+        // Warmup has no measured interval.
+        assert_eq!(baseline.swap_bytes_per_sec, None);
 
         // 4096 pages over 1 s = 16 MiB/s.
-        let first = tracker.observe(1_000, 4_096, PAGE, LEVEL_NORMAL);
-        assert_eq!(first.swap_bytes_per_sec, 16 * MIB);
+        let first = observe(
+            &mut tracker,
+            1_000,
+            4_096,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert_eq!(first.swap_bytes_per_sec, Some(16 * MIB));
         assert!(!first.closed);
 
         // Same 16 MiB/s average across the next 5 s; sustain reaches 5 s.
-        let closed = tracker.observe(6_000, 4_096 + 5 * 4_096, PAGE, LEVEL_NORMAL);
-        assert_eq!(closed.swap_bytes_per_sec, 16 * MIB);
+        let closed = observe(
+            &mut tracker,
+            6_000,
+            4_096 + 5 * 4_096,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert_eq!(closed.swap_bytes_per_sec, Some(16 * MIB));
         assert!(closed.closed);
     }
 
     #[test]
     fn brief_swap_burst_does_not_close() {
         let mut tracker = PressureTracker::default();
-        tracker.observe(0, 0, PAGE, LEVEL_NORMAL);
-        let burst = tracker.observe(1_000, 4_096, PAGE, LEVEL_NORMAL);
+        assert!(
+            !observe(
+                &mut tracker,
+                0,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        let burst = observe(
+            &mut tracker,
+            1_000,
+            4_096,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(!burst.closed);
-        let calm = tracker.observe(2_000, 4_096, PAGE, LEVEL_NORMAL);
+        let calm = observe(
+            &mut tracker,
+            2_000,
+            4_096,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(!calm.closed);
         // New burst starts a fresh window rather than extending the old one.
-        let restart = tracker.observe(3_000, 8_192, PAGE, LEVEL_NORMAL);
+        let restart = observe(
+            &mut tracker,
+            3_000,
+            8_192,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(!restart.closed);
-        let still_short = tracker.observe(5_000, 8_192 + 2 * 4_096, PAGE, LEVEL_NORMAL);
-        assert_eq!(still_short.swap_bytes_per_sec, 16 * MIB);
+        let still_short = observe(
+            &mut tracker,
+            5_000,
+            8_192 + 2 * 4_096,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert_eq!(still_short.swap_bytes_per_sec, Some(16 * MIB));
         assert!(!still_short.closed);
     }
 
     #[test]
     fn recovery_requires_thirty_calm_seconds() {
         let mut tracker = PressureTracker::default();
-        let warned = tracker.observe(0, 0, PAGE, LEVEL_WARNING);
+        let warned = observe(
+            &mut tracker,
+            0,
+            0,
+            notification(LEVEL_WARNING, 1),
+            Some(LEVEL_NORMAL),
+        );
         assert!(warned.closed);
-        let normal = tracker.observe(1_000, 0, PAGE, LEVEL_NORMAL);
+        let normal = observe(
+            &mut tracker,
+            1_000,
+            0,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(normal.closed);
-        let almost = tracker.observe(30_999, 0, PAGE, LEVEL_NORMAL);
+        let almost = observe(
+            &mut tracker,
+            30_999,
+            0,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(almost.closed);
-        let recovered = tracker.observe(31_000, 0, PAGE, LEVEL_NORMAL);
+        let recovered = observe(
+            &mut tracker,
+            31_000,
+            0,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(!recovered.closed);
     }
 
     #[test]
     fn mid_band_swap_breaks_recovery_window() {
         let mut tracker = PressureTracker::default();
-        assert!(tracker.observe(0, 0, PAGE, LEVEL_WARNING).closed);
-        assert!(tracker.observe(1_000, 0, PAGE, LEVEL_NORMAL).closed);
-
-        // 76 MiB over 19 s = 4 MiB/s, between recovery and closure thresholds.
-        let mid = tracker.observe(20_000, 19 * 4 * 256, PAGE, LEVEL_NORMAL);
-        assert_eq!(mid.swap_bytes_per_sec, 4 * MIB);
-        assert!(mid.closed);
-
-        let restart = tracker.observe(21_000, 19 * 4 * 256, PAGE, LEVEL_NORMAL);
-        assert!(restart.closed);
         assert!(
-            tracker
-                .observe(50_999, 19 * 4 * 256, PAGE, LEVEL_NORMAL)
-                .closed
+            observe(
+                &mut tracker,
+                0,
+                0,
+                notification(LEVEL_WARNING, 1),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
         );
         assert!(
-            !tracker
-                .observe(51_000, 19 * 4 * 256, PAGE, LEVEL_NORMAL)
-                .closed
+            observe(
+                &mut tracker,
+                1_000,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+
+        // 76 MiB over 19 s = 4 MiB/s, between recovery and closure thresholds.
+        let mid = observe(
+            &mut tracker,
+            20_000,
+            19 * 4 * 256,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert_eq!(mid.swap_bytes_per_sec, Some(4 * MIB));
+        assert!(mid.closed);
+
+        let restart = observe(
+            &mut tracker,
+            21_000,
+            19 * 4 * 256,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert!(restart.closed);
+        assert!(
+            observe(
+                &mut tracker,
+                50_999,
+                19 * 4 * 256,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut tracker,
+                51_000,
+                19 * 4 * 256,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
         );
     }
 
     #[test]
     fn recovery_threshold_is_strict() {
         let mut tracker = PressureTracker::default();
-        assert!(tracker.observe(0, 0, PAGE, LEVEL_WARNING).closed);
+        assert!(
+            observe(
+                &mut tracker,
+                0,
+                0,
+                notification(LEVEL_WARNING, 1),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
         // Exactly 1 MiB/s over the interval is not calm.
-        let boundary = tracker.observe(1_000, 256, PAGE, LEVEL_NORMAL);
-        assert_eq!(boundary.swap_bytes_per_sec, MIB);
+        let boundary = observe(
+            &mut tracker,
+            1_000,
+            256,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert_eq!(boundary.swap_bytes_per_sec, Some(MIB));
         assert!(boundary.closed);
         // Tracker must now observe a fresh 30 s calm window.
-        assert!(tracker.observe(2_000, 256, PAGE, LEVEL_NORMAL).closed);
-        assert!(tracker.observe(31_999, 256, PAGE, LEVEL_NORMAL).closed);
-        assert!(!tracker.observe(32_000, 256, PAGE, LEVEL_NORMAL).closed);
+        assert!(
+            observe(
+                &mut tracker,
+                2_000,
+                256,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut tracker,
+                31_999,
+                256,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut tracker,
+                32_000,
+                256,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
     }
 
     #[test]
     fn notifications_close_immediately_and_unknown_fails_closed() {
         let mut tracker = PressureTracker::default();
-        assert!(!tracker.observe(0, 0, PAGE, LEVEL_NORMAL).closed);
-        assert!(tracker.observe(100, 0, PAGE, LEVEL_CRITICAL).closed);
-        assert!(tracker.observe(200, 0, PAGE, LEVEL_WARNING).closed);
+        assert!(
+            !observe(
+                &mut tracker,
+                0,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut tracker,
+                100,
+                0,
+                notification(LEVEL_CRITICAL, 1),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut tracker,
+                200,
+                0,
+                notification(LEVEL_WARNING, 2),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
         // Returning to normal still waits out the calm window.
-        assert!(tracker.observe(300, 0, PAGE, LEVEL_NORMAL).closed);
-        assert!(tracker.observe(30_299, 0, PAGE, LEVEL_NORMAL).closed);
-        assert!(!tracker.observe(30_300, 0, PAGE, LEVEL_NORMAL).closed);
+        assert!(
+            observe(
+                &mut tracker,
+                300,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut tracker,
+                30_299,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut tracker,
+                30_300,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
 
         let mut unknown = PressureTracker::default();
-        assert!(unknown.observe(0, 0, PAGE, LEVEL_UNKNOWN).closed);
-        assert!(unknown.observe(60_000, 0, PAGE, LEVEL_UNKNOWN).closed);
+        assert!(
+            observe(
+                &mut unknown,
+                0,
+                0,
+                notification(LEVEL_UNKNOWN, 0),
+                Some(LEVEL_UNKNOWN)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut unknown,
+                60_000,
+                0,
+                notification(LEVEL_UNKNOWN, 0),
+                Some(LEVEL_UNKNOWN)
+            )
+            .closed
+        );
     }
 
     #[test]
     fn idle_gap_preserves_stable_windows() {
         let mut close = PressureTracker::default();
-        close.observe(0, 0, PAGE, LEVEL_NORMAL);
-        close.observe(1_000, 4_096, PAGE, LEVEL_NORMAL);
+        assert!(!observe(&mut close, 0, 0, normal_notification(), Some(LEVEL_NORMAL)).closed);
+        observe(
+            &mut close,
+            1_000,
+            4_096,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         // 16 MiB/s average over the 9 s idle gap = 144 MiB = 36_864 pages.
-        let across_gap = close.observe(10_000, 4_096 + 36_864, PAGE, LEVEL_NORMAL);
-        assert_eq!(across_gap.swap_bytes_per_sec, 16 * MIB);
+        let across_gap = observe(
+            &mut close,
+            10_000,
+            4_096 + 36_864,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert_eq!(across_gap.swap_bytes_per_sec, Some(16 * MIB));
         assert!(across_gap.closed);
 
         let mut recover = PressureTracker::default();
-        recover.observe(0, 0, PAGE, LEVEL_WARNING);
-        recover.observe(1_000, 0, PAGE, LEVEL_NORMAL);
-        let across_idle = recover.observe(40_000, 0, PAGE, LEVEL_NORMAL);
+        observe(
+            &mut recover,
+            0,
+            0,
+            notification(LEVEL_WARNING, 1),
+            Some(LEVEL_NORMAL),
+        );
+        observe(
+            &mut recover,
+            1_000,
+            0,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        let across_idle = observe(
+            &mut recover,
+            40_000,
+            0,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(!across_idle.closed);
     }
 
     #[test]
     fn clock_regression_never_recovers() {
         let mut open = PressureTracker::default();
-        open.observe(5_000, 0, PAGE, LEVEL_NORMAL);
-        let regressed = open.observe(4_000, 4_096, PAGE, LEVEL_NORMAL);
+        observe(
+            &mut open,
+            5_000,
+            0,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        let regressed = observe(
+            &mut open,
+            4_000,
+            4_096,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(regressed.clock_regressed);
-        assert_eq!(regressed.swap_bytes_per_sec, 0);
+        assert_eq!(regressed.swap_bytes_per_sec, None);
         assert!(!regressed.closed);
 
         let mut closed = PressureTracker::default();
-        assert!(closed.observe(5_000, 0, PAGE, LEVEL_WARNING).closed);
-        let regressed = closed.observe(4_000, 0, PAGE, LEVEL_NORMAL);
+        assert!(
+            observe(
+                &mut closed,
+                5_000,
+                0,
+                notification(LEVEL_WARNING, 1),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        let regressed = observe(
+            &mut closed,
+            4_000,
+            0,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(regressed.clock_regressed);
         assert!(regressed.closed);
     }
@@ -882,36 +1390,150 @@ mod tests {
     #[test]
     fn swap_counter_regression_breaks_recovery() {
         let mut tracker = PressureTracker::default();
-        assert!(tracker.observe(0, 1_000, PAGE, LEVEL_WARNING).closed);
-        let reset = tracker.observe(1_000, 500, PAGE, LEVEL_NORMAL);
+        assert!(
+            observe(
+                &mut tracker,
+                0,
+                1_000,
+                notification(LEVEL_WARNING, 1),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        let reset = observe(
+            &mut tracker,
+            1_000,
+            500,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
         assert!(reset.counter_regressed);
-        assert_eq!(reset.swap_bytes_per_sec, 0);
+        assert_eq!(reset.swap_bytes_per_sec, None);
         assert!(reset.closed);
         // Calm window begins only after the reset observation.
-        assert!(tracker.observe(2_000, 500, PAGE, LEVEL_NORMAL).closed);
-        assert!(tracker.observe(31_999, 500, PAGE, LEVEL_NORMAL).closed);
-        assert!(!tracker.observe(32_000, 500, PAGE, LEVEL_NORMAL).closed);
+        assert!(
+            observe(
+                &mut tracker,
+                2_000,
+                500,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut tracker,
+                31_999,
+                500,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut tracker,
+                32_000,
+                500,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
     }
 
     #[test]
     fn warning_and_unknown_stay_closed_across_regressions() {
-        for level in [LEVEL_WARNING, LEVEL_CRITICAL, LEVEL_UNKNOWN] {
+        for level in [LEVEL_WARNING, LEVEL_CRITICAL] {
             let mut clock = PressureTracker::default();
-            assert!(!clock.observe(5_000, 0, PAGE, LEVEL_NORMAL).closed);
-            let regressed = clock.observe(4_000, 4_096, PAGE, level);
+            assert!(
+                !observe(
+                    &mut clock,
+                    5_000,
+                    0,
+                    normal_notification(),
+                    Some(LEVEL_NORMAL)
+                )
+                .closed
+            );
+            let regressed = observe(
+                &mut clock,
+                4_000,
+                4_096,
+                notification(level, 1),
+                Some(LEVEL_NORMAL),
+            );
             assert!(regressed.clock_regressed);
             assert!(regressed.closed);
 
             let mut counter = PressureTracker::default();
-            assert!(!counter.observe(0, 1_000, PAGE, LEVEL_NORMAL).closed);
-            let reset = counter.observe(1_000, 500, PAGE, level);
+            assert!(
+                !observe(
+                    &mut counter,
+                    0,
+                    1_000,
+                    normal_notification(),
+                    Some(LEVEL_NORMAL)
+                )
+                .closed
+            );
+            let reset = observe(
+                &mut counter,
+                1_000,
+                500,
+                notification(level, 1),
+                Some(LEVEL_NORMAL),
+            );
             assert!(reset.counter_regressed);
             assert!(reset.closed);
         }
+
+        let mut unknown_clock = PressureTracker::default();
+        assert!(
+            !observe(
+                &mut unknown_clock,
+                5_000,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        let regressed = observe(
+            &mut unknown_clock,
+            4_000,
+            4_096,
+            notification(LEVEL_UNKNOWN, 0),
+            Some(LEVEL_UNKNOWN),
+        );
+        assert!(regressed.clock_regressed);
+        assert!(regressed.closed);
+
+        let mut unknown_counter = PressureTracker::default();
+        assert!(
+            !observe(
+                &mut unknown_counter,
+                0,
+                1_000,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        let reset = observe(
+            &mut unknown_counter,
+            1_000,
+            500,
+            notification(LEVEL_UNKNOWN, 0),
+            Some(LEVEL_UNKNOWN),
+        );
+        assert!(reset.counter_regressed);
+        assert!(reset.closed);
     }
 
     #[test]
-    fn sysctl_pressure_level_mapping_and_fallback() {
+    fn sysctl_pressure_level_mapping_and_input_errors() {
         assert_eq!(map_sysctl_pressure_level(1), LEVEL_NORMAL);
         assert_eq!(map_sysctl_pressure_level(2), LEVEL_WARNING);
         assert_eq!(map_sysctl_pressure_level(4), LEVEL_CRITICAL);
@@ -920,43 +1542,330 @@ mod tests {
         }
 
         assert_eq!(
-            resolve_pressure_level(Some(LEVEL_WARNING), Some(LEVEL_NORMAL)),
-            Ok(LEVEL_WARNING)
+            pressure_input_error(None, Some(LEVEL_NORMAL)),
+            Some("pressure_notifications_unavailable")
         );
         assert_eq!(
-            resolve_pressure_level(Some(LEVEL_UNKNOWN), Some(LEVEL_NORMAL)),
-            Ok(LEVEL_NORMAL)
+            pressure_input_error(normal_notification(), Some(LEVEL_NORMAL)),
+            None
         );
         assert_eq!(
-            resolve_pressure_level(Some(LEVEL_UNKNOWN), Some(LEVEL_WARNING)),
-            Ok(LEVEL_WARNING)
+            pressure_input_error(normal_notification(), Some(LEVEL_WARNING)),
+            None
         );
         assert_eq!(
-            resolve_pressure_level(Some(LEVEL_UNKNOWN), Some(LEVEL_CRITICAL)),
-            Ok(LEVEL_CRITICAL)
+            pressure_input_error(notification(LEVEL_UNKNOWN, 0), Some(LEVEL_NORMAL)),
+            None
         );
         assert_eq!(
-            resolve_pressure_level(Some(LEVEL_UNKNOWN), Some(LEVEL_UNKNOWN)),
-            Err("memory_pressure_unavailable")
+            pressure_input_error(normal_notification(), Some(LEVEL_UNKNOWN)),
+            Some("memory_pressure_unavailable")
         );
         assert_eq!(
-            resolve_pressure_level(Some(LEVEL_UNKNOWN), None),
-            Err("memory_pressure_unavailable")
+            pressure_input_error(normal_notification(), None),
+            Some("memory_pressure_unavailable")
         );
         assert_eq!(
-            resolve_pressure_level(None, Some(LEVEL_NORMAL)),
-            Err("pressure_notifications_unavailable")
+            pressure_input_error(notification(LEVEL_UNKNOWN, 0), Some(LEVEL_UNKNOWN)),
+            Some("memory_pressure_unavailable")
         );
     }
 
     #[test]
     fn startup_unknown_with_normal_sysctl_does_not_stay_closed() {
-        let resolved = resolve_pressure_level(Some(LEVEL_UNKNOWN), Some(LEVEL_NORMAL))
-            .expect("recognized sysctl level must resolve");
         let mut tracker = PressureTracker::default();
-        // Unknown notification alone closes, but the refreshed normal level
-        // must not keep a fresh monitor closed for a full recovery window.
-        assert!(!tracker.observe(0, 0, PAGE, resolved).closed);
+        // Unknown notification alone must not keep a fresh monitor closed
+        // while the current sysctl pressure is normal.
+        let first = observe(
+            &mut tracker,
+            0,
+            0,
+            notification(LEVEL_UNKNOWN, 0),
+            Some(LEVEL_NORMAL),
+        );
+        assert!(!first.closed);
+        assert_eq!(first.swap_bytes_per_sec, None);
+    }
+
+    #[test]
+    fn alert_generation_advances_for_repeated_alerts() {
+        let initial = pack_pressure_state(LEVEL_UNKNOWN, 0);
+        assert_eq!(unpack_pressure_state(initial).level, LEVEL_UNKNOWN);
+        assert_eq!(unpack_pressure_state(initial).alert_generation, 0);
+
+        let warning = advance_pressure_state(initial, LEVEL_WARNING);
+        let first = unpack_pressure_state(warning);
+        assert_eq!(first.level, LEVEL_WARNING);
+        assert_eq!(first.alert_generation, 1);
+
+        // Repeating the same level still advances the generation.
+        let warning_again = advance_pressure_state(warning, LEVEL_WARNING);
+        let second = unpack_pressure_state(warning_again);
+        assert_eq!(second.level, LEVEL_WARNING);
+        assert_eq!(second.alert_generation, 2);
+
+        let critical = advance_pressure_state(warning_again, LEVEL_CRITICAL);
+        let third = unpack_pressure_state(critical);
+        assert_eq!(third.level, LEVEL_CRITICAL);
+        assert_eq!(third.alert_generation, 3);
+
+        let normal = advance_pressure_state(critical, LEVEL_NORMAL);
+        let normal_snapshot = unpack_pressure_state(normal);
+        assert_eq!(normal_snapshot.level, LEVEL_NORMAL);
+        assert_eq!(normal_snapshot.alert_generation, 3);
+
+        let later_warning = advance_pressure_state(normal, LEVEL_WARNING);
+        assert_eq!(unpack_pressure_state(later_warning).alert_generation, 4);
+    }
+
+    #[test]
+    fn stalled_sampling_cannot_clear_a_retained_alert() {
+        let mut tracker = PressureTracker::default();
+        for now in [0, 500, 31_000] {
+            tracker.check_sampling_gap(now);
+            assert!(
+                observe(
+                    &mut tracker,
+                    now,
+                    0,
+                    notification(LEVEL_WARNING, 1),
+                    Some(LEVEL_NORMAL)
+                )
+                .closed
+            );
+        }
+        assert_eq!(tracker.calm_since_ms, Some(31_000));
+    }
+
+    #[test]
+    fn stale_warning_reconciles_after_full_calm_window() {
+        let mut tracker = PressureTracker::default();
+        let sticky_warning = notification(LEVEL_WARNING, 1);
+
+        // Fresh alert closes and does not start the calm window.
+        let first = observe(&mut tracker, 0, 0, sticky_warning, Some(LEVEL_NORMAL));
+        assert!(first.closed);
+        assert_eq!(first.swap_bytes_per_sec, None);
+
+        // Retained alert with normal sysctl and zero swap starts the window.
+        let calm_start = observe(&mut tracker, 1_000, 0, sticky_warning, Some(LEVEL_NORMAL));
+        assert!(calm_start.closed);
+        assert_eq!(calm_start.swap_bytes_per_sec, Some(0));
+        assert_eq!(
+            tracker.recovery_diagnostic(1_000),
+            "recovery_state=closed_calm_pending(0/30000ms)"
+        );
+
+        assert!(observe(&mut tracker, 30_999, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert!(!observe(&mut tracker, 31_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        // The same retained generation no longer re-closes an open tracker.
+        assert!(!observe(&mut tracker, 32_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+    }
+
+    #[test]
+    fn alert_generation_closes_even_after_normal_level_overwrite() {
+        let mut tracker = PressureTracker::default();
+        assert!(
+            !observe(
+                &mut tracker,
+                0,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+
+        // A warning event advanced the generation, then a normal event
+        // overwrote the level before this sample observed it.
+        let overwritten = notification(LEVEL_NORMAL, 1);
+        assert!(observe(&mut tracker, 1_000, 0, overwritten, Some(LEVEL_NORMAL)).closed);
+        assert_eq!(tracker.recovery_diagnostic(1_000), "recovery_state=closed");
+
+        // Once consumed, the same generation follows normal calm recovery.
+        assert!(observe(&mut tracker, 2_000, 0, overwritten, Some(LEVEL_NORMAL)).closed);
+        assert!(!observe(&mut tracker, 32_000, 0, overwritten, Some(LEVEL_NORMAL)).closed);
+    }
+
+    #[test]
+    fn stale_critical_reconciles_after_full_calm_window() {
+        let mut tracker = PressureTracker::default();
+        let sticky_critical = notification(LEVEL_CRITICAL, 1);
+        assert!(observe(&mut tracker, 0, 0, sticky_critical, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut tracker, 1_000, 0, sticky_critical, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut tracker, 30_999, 0, sticky_critical, Some(LEVEL_NORMAL)).closed);
+        assert!(!observe(&mut tracker, 31_000, 0, sticky_critical, Some(LEVEL_NORMAL)).closed);
+        assert!(!observe(&mut tracker, 32_000, 0, sticky_critical, Some(LEVEL_NORMAL)).closed);
+    }
+
+    #[test]
+    fn repeated_warning_after_reconciliation_resets_calm_window() {
+        let mut tracker = PressureTracker::default();
+        let warning_one = notification(LEVEL_WARNING, 1);
+        assert!(observe(&mut tracker, 0, 0, warning_one, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut tracker, 1_000, 0, warning_one, Some(LEVEL_NORMAL)).closed);
+        // Calm window is still running before the repeated alert.
+        assert!(observe(&mut tracker, 20_000, 0, warning_one, Some(LEVEL_NORMAL)).closed);
+
+        // Same level, new generation: close immediately and reset calm.
+        let warning_two = notification(LEVEL_WARNING, 2);
+        let repeated = observe(&mut tracker, 20_500, 0, warning_two, Some(LEVEL_NORMAL));
+        assert!(repeated.closed);
+        assert_eq!(tracker.recovery_diagnostic(20_500), "recovery_state=closed");
+
+        // The old window would have expired at 31_000; it must not reopen.
+        assert!(observe(&mut tracker, 31_000, 0, warning_two, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut tracker, 60_999, 0, warning_two, Some(LEVEL_NORMAL)).closed);
+        assert!(!observe(&mut tracker, 61_000, 0, warning_two, Some(LEVEL_NORMAL)).closed);
+    }
+
+    #[test]
+    fn active_sysctl_warning_closes_even_with_normal_notification() {
+        let mut tracker = PressureTracker::default();
+        assert!(
+            !observe(
+                &mut tracker,
+                0,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut tracker,
+                1_000,
+                0,
+                normal_notification(),
+                Some(LEVEL_WARNING)
+            )
+            .closed
+        );
+        // Active sysctl pressure keeps closure and never accumulates calm.
+        assert!(
+            observe(
+                &mut tracker,
+                40_000,
+                0,
+                normal_notification(),
+                Some(LEVEL_CRITICAL)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut tracker,
+                41_000,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            observe(
+                &mut tracker,
+                70_999,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        assert!(
+            !observe(
+                &mut tracker,
+                71_000,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_sysctl_never_reopens_closed_pressure() {
+        let mut tracker = PressureTracker::default();
+        let sticky_warning = notification(LEVEL_WARNING, 1);
+        assert!(observe(&mut tracker, 0, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut tracker, 1_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+
+        // Missing then invalid sysctl evidence both break the calm window.
+        assert!(observe(&mut tracker, 20_000, 0, sticky_warning, None).closed);
+        assert!(observe(&mut tracker, 21_000, 0, sticky_warning, Some(LEVEL_UNKNOWN)).closed);
+        assert!(observe(&mut tracker, 22_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut tracker, 51_999, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert!(!observe(&mut tracker, 52_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+
+        // Missing dispatch support remains fail-closed even with normal sysctl.
+        let mut missing = PressureTracker::default();
+        assert!(observe(&mut missing, 0, 0, None, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut missing, 60_000, 0, None, Some(LEVEL_NORMAL)).closed);
+    }
+
+    #[test]
+    fn missing_required_measurement_breaks_recovery_and_warmup_is_unknown() {
+        let mut tracker = PressureTracker::default();
+        let sticky_warning = notification(LEVEL_WARNING, 1);
+        assert!(observe(&mut tracker, 0, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut tracker, 1_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+
+        // Monitor::read calls mark_missing when a required metric fails.
+        tracker.mark_missing();
+        let resumed = observe(&mut tracker, 21_000, 0, sticky_warning, Some(LEVEL_NORMAL));
+        assert!(resumed.closed);
+        assert_eq!(resumed.swap_bytes_per_sec, None);
+        assert_eq!(tracker.recovery_diagnostic(21_000), "recovery_state=closed");
+
+        // A fresh baseline and full calm window are required after the gap.
+        assert!(observe(&mut tracker, 22_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert!(observe(&mut tracker, 51_999, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert!(!observe(&mut tracker, 52_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+    }
+
+    #[test]
+    fn pressure_diagnostics_include_levels_rate_and_recovery() {
+        let mut tracker = PressureTracker::default();
+        let sticky_warning = notification(LEVEL_WARNING, 1);
+        let first = observe(&mut tracker, 0, 0, sticky_warning, Some(LEVEL_NORMAL));
+        assert_eq!(
+            pressure_detail_lines(
+                sticky_warning,
+                Some(LEVEL_NORMAL),
+                first.swap_bytes_per_sec,
+                &tracker,
+                0
+            ),
+            vec![
+                "notification_level=warning".to_owned(),
+                "sysctl_pressure_level=normal".to_owned(),
+                "swapout_bytes_per_sec=unknown".to_owned(),
+                "recovery_state=closed".to_owned(),
+            ]
+        );
+
+        let calm = observe(&mut tracker, 1_000, 0, sticky_warning, Some(LEVEL_NORMAL));
+        let lines = pressure_detail_lines(
+            sticky_warning,
+            Some(LEVEL_NORMAL),
+            calm.swap_bytes_per_sec,
+            &tracker,
+            1_000,
+        );
+        assert_eq!(lines[2], "swapout_bytes_per_sec=0");
+        assert_eq!(lines[3], "recovery_state=closed_calm_pending(0/30000ms)");
+
+        assert_eq!(notification_level_name(None), "unavailable");
+        assert_eq!(
+            notification_level_name(notification(LEVEL_UNKNOWN, 0)),
+            "unknown"
+        );
+        assert_eq!(notification_level_name(normal_notification()), "normal");
+        assert_eq!(sysctl_level_name(None), "unavailable");
+        assert_eq!(sysctl_level_name(Some(LEVEL_UNKNOWN)), "unknown");
+        assert_eq!(sysctl_level_name(Some(LEVEL_CRITICAL)), "critical");
     }
 
     #[test]

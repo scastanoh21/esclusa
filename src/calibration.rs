@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 mod model;
+pub(crate) use model::fixed_bytes;
 pub use model::{Estimate, History};
 
 #[derive(
@@ -11,6 +12,10 @@ pub enum Profile {
     Cargo,
     Rustc,
     Docker,
+    Tsc,
+    Vite,
+    Vitest,
+    Build,
 }
 
 #[derive(

@@ -10,6 +10,8 @@ Start each round from the previous accepted milestone. Record tests, platform, e
 - [x] **R5 · Operator experience.** Ratatui view, diagnostics and opt-in command adapters with nested execution tests. Preserve shell semantics and mise. Measure overhead.
 - [x] **R6 · Release readiness.** Linux and macOS end-to-end gates, compatibility matrix, install/uninstall and rollback docs, CLI examples, threat model, packaged artifacts and validation of reproducible checks. Prepare release locally without publishing or deploying.
 
+- [x] **R7 · Web builds and launch reliability.** Classify one-shot JavaScript and Compose work, extend shell adapters and calibration, exercise bounded queue stress, harden macOS launch and pressure handling and validate Herdr Core address identity.
+
 For each Rust milestone run formatting, Clippy with warnings denied and the workspace tests. Use platform CI for native coverage. Distinguish skipped tests and pending CI from passing results.
 
 ## R0 evidence
@@ -39,3 +41,17 @@ Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 198 te
 ## R6 evidence
 
 Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 198 tests. The native 0.1.0 package passed archive manifest, metadata, byte repeatability, extracted CLI, SHA-256 and temporary-home install and uninstall checks. The [operations guide](OPERATIONS.md) covers compatibility and rollback. The [threat model](THREAT_MODEL.md) records trust and remaining gaps. No live services, cross-version downgrade, signing, publishing or deployment were tested. CI builds disposable native packages after the integration tests on Ubuntu and macOS. Hosted CI passed all checks including native release packaging on Ubuntu and macOS for 7b18039.
+
+## R7 evidence
+
+Version 0.2.0 on macOS arm64 with Rust 1.94.0 passed formatting, strict Clippy and 231 regular tests. The additional bounded CLI test ran separately, completing 100 distinct jobs in 12.65 seconds with up to eight real clients, synthetic readings, 32 MiB reservations and 30 ms sleeps. The persisted events showed exact FIFO and zero overlapping grants. The regular suite also covered 100 outstanding sockets, a delayed authenticated helper, premature gate closure, Bash private-file loading, a closed output stream, both shells, profile isolation, nested reuse and external refusal. See [reproduction commands](INTEGRATIONS.md#r7-command-coverage).
+
+The helper now acknowledges authentication before the parent can release it. This addresses an operator reproduction of macOS ENOTCONN when the parent closed its endpoint before authentication. The gate never retries a launch. Boot identity uses kern.bootsessionuuid. A legacy timestamp mismatch requires independent group absence checks. The macOS sampler reconciles retained notifications with normal kernel readings and low swap for a full calm window. Synthetic regressions cover repeated warnings, missing inputs, stale intervals and the exact boundary. A real R6 trace also reopened after 30 seconds of calm. A permanently stuck warning was not established.
+
+### Operator QA reported during R7
+
+- A macOS debug run with 100 simultaneous CLI clients and an exclusive directory marker finished in 14.91 seconds including preparation. All 100 were unique and FIFO with zero errors or overlaps.
+- Small project tests with 512 MiB reservations covered pnpm, TypeScript, build, Vitest, external Docker Compose, cancel, drain, resume, nesting, exit 23 and MCP. Six simultaneous Bash 3.2 and Zsh calls loaded from private files completed in FIFO order with one external reservation.
+- Interactive dashboard in a PTY, Orca and Herdr Core 0.1.21 passed. Both parent and child reported non-degraded Core attribution with a parent digest only on the child. Two isolated daemons admitted the same ID concurrently. InsufficientMemory, BehindHead, cancellation and replay without duplication passed.
+
+Linux x86_64 and arm64 musl binaries were cross-compiled locally. Execution of those specific binaries on a VPS is outside this validation. Hosted native CI checks both operating systems. Reservations remain conservative by default. Local CPU and memory saturation, live OOM and deployment are outside the test scope.
