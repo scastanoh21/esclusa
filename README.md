@@ -19,4 +19,12 @@ esclusa why E43
 
 Use `run --mib N -- command ...` for explicit reservations. Ordinary commands bypass the daemon. `doctor` shows degraded measurements. `drain` pauses admissions, `resume` reopens them, `cancel E43` removes a queued request and `wait E43` returns the terminal status. IDs are retained, so use a new ID for new work. Status includes active work and up to 32 recent terminal jobs.
 
-R1 tracks the main command. Lost running clients retain an uncertain reservation. See the [implementation ledger](docs/ROADMAP.md) for verified functionality and the [design](docs/DESIGN.md) for planned guarantees.
+## Containment and recovery
+
+Update the daemon and CLI together for protocol v2. A scheduled client prepares a separate process group and waits for the daemon to persist the launch identity before releasing the command. Admission expires if the client fails to register the child within ten seconds. A nested request must fit the verified parent reservation. Shell commands that deliberately leave the group may escape tracking.
+
+On Linux, `esclusa run --scope --mib 5120 -- cargo build` requires a systemd user manager, busctl and a cgroup v2 memory controller. It sets MemoryHigh, MemoryMax and MemorySwapMax individually to the requested bytes and checks the resulting files and membership before launch. The swap allowance is separate from RAM. An increased oom_kill counter supplies OOM evidence. A missing counter leaves the cause unknown. macOS limits are advisory.
+
+Treat Docker builds as external. A scope around the CLI cannot constrain the separate builder. Failed builds or a lost client can leave an uncertain reservation. Check `esclusa status` and independently confirm that the command, descendants and any external builder work have stopped. Then use `esclusa recover E43 --ticket 7 --verified-stopped` with the actual ID and ticket. This records the recovery and cancels the reservation. It cannot stop processes. Never reuse that request ID for new work.
+
+See the [implementation ledger](docs/ROADMAP.md) for verified functionality and the [design](docs/DESIGN.md) for planned guarantees.

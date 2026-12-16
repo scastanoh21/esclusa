@@ -4,14 +4,48 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
-    Submit { id: String, bytes: u64 },
-    Confirm { id: String, ticket: u64 },
-    Finish { id: String, ticket: u64, code: i32 },
+    Bind {
+        id: String,
+        ticket: u64,
+        pid: u32,
+        external: bool,
+        scoped: bool,
+    },
+    MainExit {
+        id: String,
+        ticket: u64,
+        code: i32,
+        oom: Option<bool>,
+    },
+    Recover {
+        id: String,
+        ticket: u64,
+        verified_stopped: bool,
+    },
+    Submit {
+        id: String,
+        bytes: u64,
+    },
+    Confirm {
+        id: String,
+        ticket: u64,
+    },
+    Finish {
+        id: String,
+        ticket: u64,
+        code: i32,
+    },
     Status,
     Doctor,
-    Plan { bytes: u64 },
-    Why { id: String },
-    Cancel { id: String },
+    Plan {
+        bytes: u64,
+    },
+    Why {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
     Drain,
     Resume,
 }
@@ -42,6 +76,9 @@ pub struct Response {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
+    Reuse {
+        parent: Job,
+    },
     Queued(Job),
     Offer(Job),
     Permit(Job),

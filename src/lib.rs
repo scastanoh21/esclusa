@@ -1,9 +1,12 @@
 pub mod client;
 pub mod daemon;
+pub mod identity;
 pub mod ipc;
 pub mod platform;
 pub mod policy;
 pub mod protocol;
+pub mod runner;
 pub mod runtime;
+pub mod scope;
 pub mod simulation;
 mod store;

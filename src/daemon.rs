@@ -1,11 +1,11 @@
 //! A single event loop serializes admission, persistence and permission delivery.
 use crate::{
-    ipc,
+    identity, ipc,
     platform::{Reading, Sampler},
     policy::{self, Decision, Input, Outcome, Reservation},
     protocol::{Phase, Reply, Request, Response},
     runtime,
-    store::State,
+    store::{Launch, State},
 };
 use std::{
     collections::BTreeMap,
@@ -23,6 +23,7 @@ struct Queue {
     reading: Reading,
     margin: u64,
     start: Instant,
+    issued: BTreeMap<usize, Instant>,
 }
 
 fn respond(socket: &mut UnixStream, host: &str, result: Reply) -> bool {
@@ -77,7 +78,7 @@ impl Queue {
         Reply::Job { job, decision }
     }
 
-    fn handle(&mut self, mut socket: UnixStream, request: Request) -> io::Result<()> {
+    fn handle(&mut self, mut socket: UnixStream, peer: u32, request: Request) -> io::Result<()> {
         let jobs = &self.state.jobs;
         let reply = match request {
             Request::Submit { id, bytes } => {
@@ -94,6 +95,23 @@ impl Queue {
                         Reply::Error("request conflict".into())
                     } else {
                         self.view(i)
+                    }
+                } else if self.state.nested.contains_key(&id) {
+                    Reply::Error("nested request already consumed".into())
+                } else if let Some(parent) = jobs
+                    .iter()
+                    .find(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
+                    && let Some(launch) = self.state.launches.get(&parent.ticket)
+                    && let Some(membership) = nested_membership(&launch.leader, peer)
+                {
+                    if parent.phase != Phase::Running || bytes > parent.bytes || !membership {
+                        Reply::Error("incompatible or unverifiable nested reservation".into())
+                    } else {
+                        self.state.nested.insert(id, parent.ticket);
+                        self.state.save()?;
+                        Reply::Reuse {
+                            parent: parent.clone(),
+                        }
                     }
                 } else if self.state.draining || self.streams.len() >= 160 {
                     Reply::Error("admission paused or queue full".into())
@@ -134,13 +152,52 @@ impl Queue {
                     jobs: visible,
                 }
             }
+            Request::Recover {
+                id,
+                ticket,
+                verified_stopped,
+            } => {
+                if verified_stopped
+                    && let Some(i) = jobs.iter().position(|job| {
+                        job.id == id && job.ticket == ticket && job.phase == Phase::Uncertain
+                    })
+                    && self.state.launches.get(&ticket).is_none_or(|launch| {
+                        matches!(identity::group_alive(&launch.leader), Ok(false))
+                    })
+                {
+                    self.state.recovered.push(ticket);
+                    self.state.transition(i, Phase::Cancelled)?;
+                    Reply::Ok
+                } else {
+                    Reply::Error("recovery requires matching uncertain ticket, verified stop and absent group".into())
+                }
+            }
             Request::Doctor => Reply::Doctor {
-                degraded: self.reading.degraded,
+                degraded: self.reading.degraded || jobs.iter().any(|j| j.phase == Phase::Uncertain),
                 diagnostics: self
                     .reading
                     .diagnostics
                     .iter()
                     .map(|s| s.to_string())
+                    .chain(std::iter::once(if cfg!(target_os = "macos") {
+                        "limits_advisory".into()
+                    } else {
+                        "systemd_scope_opt_in".into()
+                    }))
+                    .chain(
+                        self.state
+                            .jobs
+                            .iter()
+                            .filter(|j| j.phase == Phase::Uncertain)
+                            .map(|j| {
+                                match self.state.launches.get(&j.ticket) {
+                                    Some(l) if l.external => "uncertain_external",
+                                    Some(l) if l.scoped => "uncertain_scope",
+                                    _ => "uncertain_reservation",
+                                }
+                                .to_owned()
+                            }),
+                    )
                     .collect(),
                 available: self.reading.sample.map(|s| s.available),
             },
@@ -180,6 +237,17 @@ impl Queue {
             let stream = &self.streams[&i];
             let job = &self.state.jobs[i];
             if job.phase == Phase::Running {
+                if !self.state.launches.contains_key(&job.ticket)
+                    && self
+                        .issued
+                        .get(&i)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                {
+                    self.state.transition(i, Phase::Uncertain)?;
+                    self.streams.remove(&i);
+                    self.issued.remove(&i);
+                    continue;
+                }
                 let socket = stream;
                 socket.set_nonblocking(true)?;
                 let mut byte = [0u8];
@@ -208,16 +276,80 @@ impl Queue {
                 } else {
                     None
                 };
+                if let Some(Request::Bind {
+                    id,
+                    ticket,
+                    pid,
+                    external,
+                    scoped,
+                }) = finish.as_ref()
+                {
+                    let leader = identity::inspect(*pid).ok().flatten();
+                    if *id == job.id
+                        && *ticket == job.ticket
+                        && !self.state.launches.contains_key(ticket)
+                        && self
+                            .issued
+                            .get(&i)
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                        && let Some(leader) = leader
+                        && leader.group == *pid
+                        && Some(leader.parent) == ipc::authenticate(socket).ok()
+                    {
+                        self.state.launches.insert(
+                            *ticket,
+                            Launch {
+                                leader,
+                                external: *external,
+                                scoped: *scoped,
+                                main_exit: None,
+                                oom: None,
+                            },
+                        );
+                        self.state.save()?;
+                        respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
+                        continue;
+                    }
+                }
+                if let Some(Request::MainExit {
+                    id,
+                    ticket,
+                    code,
+                    oom,
+                }) = finish.as_ref()
+                    && *id == job.id
+                    && *ticket == job.ticket
+                    && let Some(launch) = self.state.launches.get_mut(ticket)
+                    && launch.main_exit.is_none()
+                {
+                    launch.main_exit = Some(*code);
+                    launch.oom = *oom;
+                    self.state.save()?;
+                    respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
+                    continue;
+                }
                 if let Some(Request::Finish { id, ticket, code }) = finish
                     && id == job.id
                     && ticket == job.ticket
+                    && self.state.launches.get(&ticket).is_none_or(|launch| {
+                        launch.main_exit == Some(code)
+                            && matches!(identity::group_alive(&launch.leader), Ok(false))
+                    })
                 {
-                    self.state.transition(i, Phase::Finished(code))?;
+                    let phase = if self.state.launches.get(&ticket).is_some_and(|l| l.external)
+                        && code != 0
+                    {
+                        Phase::Uncertain
+                    } else {
+                        Phase::Finished(code)
+                    };
+                    self.state.transition(i, phase)?;
                     respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
                 } else {
                     self.state.transition(i, Phase::Uncertain)?;
                 }
                 self.streams.remove(&i);
+                self.issued.remove(&i);
             } else if !ipc::connected(stream).unwrap_or(false) {
                 self.state.transition(i, Phase::Cancelled)?;
                 self.streams.remove(&i);
@@ -254,6 +386,7 @@ impl Queue {
             return Ok(());
         }
         self.state.transition(i, Phase::Running)?;
+        self.issued.insert(i, Instant::now());
         if respond(
             &mut socket,
             &self.state.host,
@@ -262,6 +395,7 @@ impl Queue {
             self.streams.insert(i, socket);
         } else {
             self.state.transition(i, Phase::Uncertain)?;
+            self.issued.remove(&i);
         }
         Ok(())
     }
@@ -274,17 +408,27 @@ impl Queue {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             };
-            if ipc::authenticate(&socket).is_err() {
+            let Ok(peer) = ipc::authenticate(&socket) else {
                 continue;
-            }
+            };
             socket.set_nonblocking(false)?;
             socket.set_read_timeout(Some(Duration::from_secs(1)))?;
             socket.set_write_timeout(Some(Duration::from_secs(1)))?;
             if let Ok(request) = ipc::receive(&mut socket) {
-                self.handle(socket, request)?;
+                self.handle(socket, peer, request)?;
             }
         }
         Ok(())
+    }
+}
+
+// An orphaned descendant cannot prove its ancestry after the leader exits.
+// Reject it immediately to avoid waiting on the group it is keeping alive.
+fn nested_membership(leader: &identity::Identity, peer: u32) -> Option<bool> {
+    match identity::inspect(peer) {
+        Ok(Some(p)) if p.group != leader.group || p.boot != leader.boot => None,
+        Ok(Some(_)) => Some(identity::member(leader, peer).unwrap_or(false)),
+        _ => Some(false),
     }
 }
 
@@ -300,6 +444,7 @@ pub fn serve(
     let mut queue = Queue {
         state: State::open(dir)?,
         streams: BTreeMap::new(),
+        issued: BTreeMap::new(),
         reading: monitor.read(0),
         start,
         margin,
@@ -320,4 +465,43 @@ pub fn serve(
         }));
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_permission_closes_connection_before_binding() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = State::open(dir.path())?;
+        let index = state.enqueue("old".into(), 10)?;
+        state.transition(index, Phase::Running)?;
+        let (server, mut client) = UnixStream::pair()?;
+        let mut queue = Queue {
+            state,
+            streams: BTreeMap::from([(index, server)]),
+            issued: BTreeMap::from([(index, Instant::now() - Duration::from_secs(11))]),
+            reading: Reading {
+                sample: None,
+                degraded: true,
+                diagnostics: vec![],
+            },
+            margin: 0,
+            start: Instant::now(),
+        };
+        ipc::send(
+            &mut client,
+            &Request::Bind {
+                id: "old".into(),
+                ticket: 1,
+                pid: 1,
+                external: false,
+                scoped: false,
+            },
+        )?;
+        queue.advance()?;
+        assert!(queue.state.launches.is_empty());
+        assert_eq!(queue.state.jobs[index].phase, Phase::Uncertain);
+        assert!(ipc::receive::<Response>(&mut client).is_err());
+        Ok(())
+    }
 }

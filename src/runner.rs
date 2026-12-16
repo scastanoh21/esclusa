@@ -1,0 +1,718 @@
+//! Gated process-group launcher for a single CLI invocation.
+//!
+//! The child starts as this executable with a hidden `__gate` helper invocation,
+//! blocks on an inherited Unix stream, and only replaces itself with the requested
+//! argv after an explicit release byte. Signal forwarding and terminal foreground
+//! ownership stay with the owned process group for the lifetime of [`Running`].
+use crate::identity::{self, Identity};
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+
+const GATE_MARKER: &str = "__gate";
+const GATE_RELEASE: u8 = b'1';
+const FORWARDED_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// A prepared child blocked in its own process group until [`Gated::start`].
+pub struct Gated {
+    child: Option<Child>,
+    pid: u32,
+    gate: Option<UnixStream>,
+}
+
+impl Gated {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Release the gate and begin forwarding signals and terminal ownership.
+    pub fn start(mut self) -> io::Result<Running> {
+        let pid = self.pid;
+        let signals = SignalForward::install(pid)?;
+        let foreground = Foreground::give(pid);
+        let mut gate = self
+            .gate
+            .take()
+            .ok_or_else(|| io::Error::other("gate already closed"))?;
+        if let Err(error) = gate.write_all(&[GATE_RELEASE]) {
+            drop(gate);
+            return Err(error);
+        }
+        drop(gate);
+        let child = self
+            .child
+            .take()
+            .ok_or_else(|| io::Error::other("missing child process"))?;
+        Ok(Running {
+            child: Some(child),
+            pid,
+            status: None,
+            signals: Some(signals),
+            foreground,
+        })
+    }
+}
+
+impl Drop for Gated {
+    fn drop(&mut self) {
+        drop(self.gate.take());
+        if let Some(mut child) = self.child.take() {
+            loop {
+                match child.wait() {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+/// A released gated process whose main child has not necessarily exited yet.
+pub struct Running {
+    child: Option<Child>,
+    pid: u32,
+    status: Option<i32>,
+    signals: Option<SignalForward>,
+    foreground: Foreground,
+}
+
+impl Running {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Wait for the main child, preserving exit codes and 128+signal.
+    pub fn wait_main(&mut self) -> io::Result<i32> {
+        if let Some(code) = self.status {
+            return Ok(code);
+        }
+        let status = loop {
+            let Some(child) = self.child.as_mut() else {
+                return Err(io::Error::other("missing child process"));
+            };
+            match child.wait() {
+                Ok(status) => break status,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let code = exit_status_code(status);
+        self.status = Some(code);
+        self.child = None;
+        self.foreground.restore();
+        Ok(code)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.foreground.restore();
+        drop(self.signals.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.try_wait();
+        }
+    }
+}
+
+/// Prepare a gated child running this executable in a new process group.
+///
+/// Environment, working directory, argv (including non-UTF-8 values) and stdio
+/// are inherited. The child cannot exec `argv` until [`Gated::start`].
+pub fn prepare(argv: &[OsString]) -> io::Result<Gated> {
+    if argv.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing command",
+        ));
+    }
+    let executable = std::env::current_exe()?;
+    let (parent_gate, child_gate) = UnixStream::pair()?;
+    let gate_fd = child_gate.as_raw_fd();
+    let mut command = Command::new(executable);
+    command
+        .arg(GATE_MARKER)
+        .arg(gate_fd.to_string())
+        .args(argv)
+        .process_group(0);
+    // SAFETY: pre_exec runs in the forked child; fcntl is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(gate_fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(gate_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    let pid = child.id();
+    drop(child_gate);
+    Ok(Gated {
+        child: Some(child),
+        pid,
+        gate: Some(parent_gate),
+    })
+}
+
+/// Hidden helper invoked before clap with the `__gate FD argv...` arguments.
+///
+/// Waits for the release byte, closes the inherited gate descriptor, then execs
+/// `argv` in place with the inherited environment, cwd and stdio.
+pub fn helper(mut gate: UnixStream, argv: &[OsString]) -> io::Result<()> {
+    if argv.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing gated command",
+        ));
+    }
+    validate_gate_fd(gate.as_raw_fd())?;
+    await_gate(&mut gate)?;
+    drop(gate);
+    exec_argv(argv)
+}
+
+fn validate_gate_fd(fd: i32) -> io::Result<()> {
+    if fd < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid gate descriptor",
+        ));
+    }
+    // SAFETY: F_GETFD only reads descriptor flags for fd.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid gate descriptor: {error}"),
+        ));
+    }
+    let mut socket_type: libc::c_int = 0;
+    let expected_len = std::mem::size_of::<libc::c_int>();
+    let mut length = libc::socklen_t::try_from(expected_len)
+        .map_err(|_| io::Error::other("socket option length overflow"))?;
+    // SAFETY: getsockopt writes one c_int into socket_type with matching length.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut socket_type as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid gate descriptor: {error}"),
+        ));
+    }
+    if socket_type != libc::SOCK_STREAM || usize::try_from(length).ok() != Some(expected_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gate descriptor is not a stream socket",
+        ));
+    }
+    Ok(())
+}
+
+fn await_gate(stream: &mut UnixStream) -> io::Result<()> {
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "gate closed before release",
+                ));
+            }
+            Ok(_) => {
+                if byte[0] == GATE_RELEASE {
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid gate release",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn exec_argv(argv: &[OsString]) -> io::Result<()> {
+    let Some((program, arguments)) = argv.split_first() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing gated command",
+        ));
+    };
+    Err(Command::new(program).args(arguments).exec())
+}
+
+fn exit_status_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    if let Some(signal) = status.signal() {
+        return 128 + signal;
+    }
+    1
+}
+
+static SIGNALS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+static FORWARD_TARGET: Mutex<Option<ForwardTarget>> = Mutex::new(None);
+static SIGNAL_HUB: OnceLock<Result<SignalHub, String>> = OnceLock::new();
+
+struct SignalHub {
+    write_fd: RawFd,
+}
+
+impl SignalHub {
+    fn new() -> io::Result<Self> {
+        let mut fds = [-1; 2];
+        // SAFETY: fds is a valid array for two pipe descriptors.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        if let Err(error) = configure_hub_pipe(read_fd, write_fd) {
+            // SAFETY: both descriptors were just created and are not shared yet.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(error);
+        }
+        let spawned = thread::Builder::new()
+            .name("esclusa-signal-forward".into())
+            .spawn(move || signal_loop(read_fd));
+        match spawned {
+            Ok(_handle) => Ok(Self { write_fd }),
+            Err(error) => {
+                // SAFETY: both descriptors are still owned here after spawn fails.
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+fn configure_hub_pipe(read_fd: RawFd, write_fd: RawFd) -> io::Result<()> {
+    for fd in [read_fd, write_fd] {
+        // SAFETY: fcntl operates on the freshly created pipe descriptors.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: set close-on-exec on the pipe descriptors.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: read current status flags for the signal write end.
+    let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: signal handlers must never block writing to the hub pipe.
+    if unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn ensure_hub() -> io::Result<RawFd> {
+    let hub = SIGNAL_HUB.get_or_init(|| SignalHub::new().map_err(|error| error.to_string()));
+    match hub {
+        Ok(hub) => Ok(hub.write_fd),
+        Err(message) => Err(io::Error::other(message.clone())),
+    }
+}
+
+fn signal_loop(read_fd: RawFd) {
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: read_fd is owned by this thread and valid for one byte.
+        let read = unsafe { libc::read(read_fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1) };
+        if read == 1 {
+            deliver_forwarded(i32::from(byte));
+        } else if read == 0 {
+            break;
+        } else {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+    // SAFETY: read_fd is owned by this thread and no longer used afterwards.
+    unsafe { libc::close(read_fd) };
+}
+
+extern "C" fn forward_signal_handler(signal: libc::c_int) {
+    let fd = SIGNAL_WRITE_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return;
+    }
+    let byte = signal as u8;
+    // SAFETY: write is async-signal-safe and targets the persistent hub pipe.
+    unsafe {
+        libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1);
+    }
+}
+
+struct SignalForward {
+    old_actions: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForwardTarget {
+    leader: Identity,
+}
+
+impl SignalForward {
+    fn install(pid: u32) -> io::Result<Self> {
+        let pgid = i32::try_from(pid)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid child pid"))?;
+        if pgid <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid child pid",
+            ));
+        }
+        let leader = match identity::inspect(pid)? {
+            Some(leader) => leader,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "child exited before release",
+                ));
+            }
+        };
+        if leader.pid != pid || leader.group != pid {
+            return Err(io::Error::other("child is not a process group leader"));
+        }
+        let write_fd = ensure_hub()?;
+        SIGNALS_INSTALLED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| io::Error::other("signal forwarding already active"))?;
+        {
+            let mut target = FORWARD_TARGET
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *target = Some(ForwardTarget { leader });
+        }
+        SIGNAL_WRITE_FD.store(write_fd, Ordering::Release);
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        let handler: extern "C" fn(libc::c_int) = forward_signal_handler;
+        action.sa_sigaction = handler as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        // SAFETY: initialize the signal mask in the action structure.
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        let mut old_actions = Vec::with_capacity(FORWARDED_SIGNALS.len());
+        for &signal in &FORWARDED_SIGNALS {
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: install our handler while recording the previous action.
+            let result = unsafe { libc::sigaction(signal, &action, &mut old) };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                for (installed, previous) in &old_actions {
+                    // SAFETY: restore every handler installed before the failure.
+                    unsafe { libc::sigaction(*installed, previous, std::ptr::null_mut()) };
+                }
+                *FORWARD_TARGET
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = None;
+                SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+                SIGNALS_INSTALLED.store(false, Ordering::Release);
+                return Err(error);
+            }
+            old_actions.push((signal, old));
+        }
+        Ok(Self { old_actions })
+    }
+}
+
+impl Drop for SignalForward {
+    fn drop(&mut self) {
+        *FORWARD_TARGET
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        for (signal, action) in &self.old_actions {
+            // SAFETY: restore the handler saved when this guard was installed.
+            unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
+        }
+        SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+        SIGNALS_INSTALLED.store(false, Ordering::Release);
+    }
+}
+
+fn deliver_forwarded(signal: libc::c_int) {
+    let guard = FORWARD_TARGET
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(target) = guard.as_ref() else {
+        return;
+    };
+    if !owns_group(target) {
+        return;
+    }
+    let Ok(pgid) = i32::try_from(target.leader.group) else {
+        return;
+    };
+    if pgid <= 0 {
+        return;
+    }
+    // SAFETY: the negative pid targets a group whose live leader identity was verified.
+    unsafe { libc::kill(-pgid, signal) };
+}
+
+fn owns_group(target: &ForwardTarget) -> bool {
+    match identity::inspect(target.leader.pid) {
+        Ok(live) => target_matches(target, live),
+        Err(_) => false,
+    }
+}
+
+fn target_matches(target: &ForwardTarget, live: Option<Identity>) -> bool {
+    let Some(live) = live else {
+        return false;
+    };
+    identity::same_process(&live, &target.leader) && live.group == target.leader.group
+}
+
+struct Foreground {
+    tty_fd: RawFd,
+    previous: libc::pid_t,
+    child: libc::pid_t,
+    active: bool,
+}
+
+impl Foreground {
+    fn inactive() -> Self {
+        Self {
+            tty_fd: -1,
+            previous: 0,
+            child: 0,
+            active: false,
+        }
+    }
+
+    fn give(child_pid: u32) -> Self {
+        let Ok(child) = i32::try_from(child_pid) else {
+            return Self::inactive();
+        };
+        if child <= 0 {
+            return Self::inactive();
+        }
+        // SAFETY: getpgrp has no preconditions.
+        let own = unsafe { libc::getpgrp() };
+        let mut chosen = None;
+        for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+            // SAFETY: tcgetpgrp only reads terminal state for the given fd.
+            let foreground = unsafe { libc::tcgetpgrp(fd) };
+            if foreground >= 0 && foreground == own {
+                chosen = Some((fd, foreground));
+                break;
+            }
+        }
+        let Some((tty_fd, previous)) = chosen else {
+            return Self::inactive();
+        };
+        if set_terminal_foreground(tty_fd, child).is_err() {
+            return Self::inactive();
+        }
+        Self {
+            tty_fd,
+            previous,
+            child,
+            active: true,
+        }
+    }
+
+    fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        // SAFETY: query the current foreground group of the saved terminal fd.
+        let current = unsafe { libc::tcgetpgrp(self.tty_fd) };
+        if current >= 0 && current == self.child {
+            let _ = set_terminal_foreground(self.tty_fd, self.previous);
+        }
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn set_terminal_foreground(fd: RawFd, pgid: libc::pid_t) -> io::Result<()> {
+    let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+    ignore.sa_sigaction = libc::SIG_IGN;
+    ignore.sa_flags = 0;
+    // SAFETY: initialize the signal mask for the temporary disposition.
+    unsafe { libc::sigemptyset(&mut ignore.sa_mask) };
+    let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: tcsetpgrp from a background group may raise SIGTTOU; ignore it.
+    let saved = unsafe { libc::sigaction(libc::SIGTTOU, &ignore, &mut previous) };
+    // SAFETY: fd refers to the terminal whose foreground group was observed.
+    let result = unsafe { libc::tcsetpgrp(fd, pgid) };
+    let error = if result == -1 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    if saved == 0 {
+        // SAFETY: restore the previous SIGTTOU disposition.
+        unsafe { libc::sigaction(libc::SIGTTOU, &previous, std::ptr::null_mut()) };
+    }
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ForwardTarget, GATE_RELEASE, await_gate, exit_status_code, helper, prepare, target_matches,
+        validate_gate_fd,
+    };
+    use crate::identity::Identity;
+    use std::io::{self, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn gate_requires_explicit_release_byte() {
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        child.set_nonblocking(true).unwrap();
+        let error = await_gate(&mut child).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        child.set_nonblocking(false).unwrap();
+        parent.write_all(&[GATE_RELEASE]).unwrap();
+        await_gate(&mut child).unwrap();
+
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        parent.write_all(b"x").unwrap();
+        let error = await_gate(&mut child).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let (parent, mut child) = UnixStream::pair().unwrap();
+        drop(parent);
+        let error = await_gate(&mut child).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn helper_and_prepare_reject_invalid_invocations_without_spawning() {
+        assert_eq!(
+            validate_gate_fd(-1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_gate_fd(0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            helper(UnixStream::pair().unwrap().0, &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            prepare(&[]).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn gate_descriptor_validation_does_not_take_ownership() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        validate_gate_fd(stream.as_raw_fd()).unwrap();
+        assert_eq!(
+            validate_gate_fd(-1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let mut fds = [-1; 2];
+        // SAFETY: fds is a valid array for two pipe descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        assert_eq!(
+            validate_gate_fd(fds[0]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // SAFETY: fcntl checks that validation left the refused descriptor open.
+        assert!(unsafe { libc::fcntl(fds[0], libc::F_GETFD) } >= 0);
+        // SAFETY: both descriptors belong to this test and are no longer used.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn exit_status_preserves_codes_and_signals() {
+        assert_eq!(exit_status_code(ExitStatus::from_raw(0)), 0);
+        assert_eq!(exit_status_code(ExitStatus::from_raw(23 << 8)), 23);
+        assert_eq!(exit_status_code(ExitStatus::from_raw(9)), 137);
+        assert_eq!(exit_status_code(ExitStatus::from_raw(15)), 143);
+    }
+
+    #[test]
+    fn target_identity_requires_live_matching_leader() {
+        let leader = Identity {
+            pid: 42,
+            boot: "test-boot".to_string(),
+            started: 10,
+            group: 42,
+            parent: 1,
+        };
+        let target = ForwardTarget {
+            leader: leader.clone(),
+        };
+        assert!(target_matches(&target, Some(leader.clone())));
+
+        let mut reused = leader.clone();
+        reused.started = 11;
+        assert!(!target_matches(&target, Some(reused)));
+
+        let mut other_boot = leader.clone();
+        other_boot.boot = "other-boot".to_string();
+        assert!(!target_matches(&target, Some(other_boot)));
+
+        let mut other_pid = leader.clone();
+        other_pid.pid = 43;
+        assert!(!target_matches(&target, Some(other_pid)));
+
+        let mut other_group = leader.clone();
+        other_group.group = 43;
+        assert!(!target_matches(&target, Some(other_group)));
+
+        assert!(!target_matches(&target, None));
+    }
+}

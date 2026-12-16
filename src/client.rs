@@ -5,6 +5,7 @@
 //! submission through the final `Finish` acknowledgement so that a grant can
 //! never be executed twice.
 
+use crate::identity::Identity;
 use crate::ipc;
 use crate::protocol::{Job, Phase, Reply, Request, Response};
 use clap::Subcommand;
@@ -22,6 +23,7 @@ const BUILD_MIB: u64 = 6144;
 const SPAWN_FAILURE_CODE: i32 = 127;
 const MAX_ID_BYTES: usize = 64;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const BIND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Client subcommands. The binary supplies the global `--json` flag and
 /// flattens this enum into its top-level command.
@@ -35,6 +37,9 @@ pub enum ClientCommand {
         /// Explicit reservation size in MiB instead of estimating from argv.
         #[arg(long)]
         mib: Option<u64>,
+        /// Opt in to verified Linux systemd user scope limits; fail closed if unavailable.
+        #[arg(long)]
+        scope: bool,
         /// Command and arguments, supplied after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<OsString>,
@@ -71,6 +76,17 @@ pub enum ClientCommand {
         #[arg(value_parser = parse_job_id)]
         id: String,
     },
+    /// Recover an uncertain job after its process group was verified stopped.
+    Recover {
+        #[arg(value_parser = parse_job_id)]
+        id: String,
+        /// Stable ticket of the job being recovered.
+        #[arg(long)]
+        ticket: u64,
+        /// Confirm that the job's processes were verified stopped.
+        #[arg(long)]
+        verified_stopped: bool,
+    },
 }
 
 /// Execute one client subcommand and return the process exit status.
@@ -79,23 +95,30 @@ pub enum ClientCommand {
 /// daemon host always included. `run` keeps stdout and stderr free of client
 /// protocol output so the child owns them, and returns the child status.
 pub fn execute(command: ClientCommand, json: bool) -> io::Result<i32> {
-    execute_with(command, json, launch_command, || {
+    execute_with(command, json, &SystemEnvironment, launch_command, || {
         Ok(crate::runtime::directory()?.join("socket"))
     })
 }
 
-fn execute_with<F, S>(
+fn execute_with<E, F, S>(
     command: ClientCommand,
     json: bool,
+    env: &E,
     launch: F,
     socket_path: S,
 ) -> io::Result<i32>
 where
+    E: ExecutionEnvironment + ?Sized,
     F: FnOnce(&[OsString]) -> io::Result<i32>,
     S: FnOnce() -> io::Result<PathBuf>,
 {
     match command {
-        ClientCommand::Run { id, mib, argv } => {
+        ClientCommand::Run {
+            id,
+            mib,
+            scope,
+            argv,
+        } => {
             if argv.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -111,6 +134,12 @@ where
             };
             let bytes = requested_bytes(mib, &argv)?;
             if bytes == 0 {
+                if scope {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "run --scope requires a positive reservation size",
+                    ));
+                }
                 // Ordinary commands bypass the scheduler before touching the
                 // runtime directory, generating an id or opening a socket.
                 return launch(&argv);
@@ -120,7 +149,7 @@ where
                 None => random_job_id()?,
             };
             let socket = socket_path()?;
-            run_job(&socket, &id, bytes, &argv, launch)
+            run_job(&socket, &id, bytes, &argv, scope, env, launch)
         }
         ClientCommand::Plan { mib, argv } => {
             if mib.is_none() && argv.is_empty() {
@@ -152,6 +181,27 @@ where
         ClientCommand::Cancel { id } => {
             ensure_job_id(&id)?;
             control(&socket_path()?, Request::Cancel { id }, json)
+        }
+        ClientCommand::Recover {
+            id,
+            ticket,
+            verified_stopped,
+        } => {
+            ensure_job_id(&id)?;
+            let socket = socket_path()?;
+            let response = single(
+                &socket,
+                Request::Recover {
+                    id: id.clone(),
+                    ticket,
+                    verified_stopped,
+                },
+            )?;
+            if let Reply::Job { job, .. } = &response.result {
+                validate_job_identity(job, &id)?;
+            }
+            print_response(&response, json)?;
+            Ok(response_exit_code(&response.result))
         }
         ClientCommand::Wait { id } => {
             let socket = socket_path()?;
@@ -202,6 +252,25 @@ fn random_job_id() -> io::Result<String> {
     Ok(id)
 }
 
+fn is_external_build(argv: &[OsString]) -> bool {
+    let Some(executable) = argv.first() else {
+        return false;
+    };
+    let Some(name) = Path::new(executable.as_os_str()).file_name() else {
+        return false;
+    };
+    if name != OsStr::new("docker") {
+        return false;
+    }
+    match argv.get(1) {
+        Some(subcommand) => {
+            let subcommand = subcommand.as_os_str();
+            subcommand == OsStr::new("build") || subcommand == OsStr::new("buildx")
+        }
+        None => false,
+    }
+}
+
 fn estimate_bytes(argv: &[OsString]) -> u64 {
     let Some(executable) = argv.first() else {
         return 0;
@@ -212,17 +281,8 @@ fn estimate_bytes(argv: &[OsString]) -> u64 {
     if name == OsStr::new("cargo") || name == OsStr::new("rustc") {
         return COMMAND_MIB * MIB;
     }
-    if name == OsStr::new("docker") {
-        let is_build = match argv.get(1) {
-            Some(subcommand) => {
-                let subcommand = subcommand.as_os_str();
-                subcommand == OsStr::new("build") || subcommand == OsStr::new("buildx")
-            }
-            None => false,
-        };
-        if is_build {
-            return BUILD_MIB * MIB;
-        }
+    if is_external_build(argv) {
+        return BUILD_MIB * MIB;
     }
     0
 }
@@ -355,8 +415,284 @@ fn finish_job(connection: &mut Connection, id: &str, ticket: u64, code: i32) -> 
     }
 }
 
-fn run_job<F>(path: &Path, id: &str, bytes: u64, argv: &[OsString], launch: F) -> io::Result<i32>
+trait GatedChild {
+    fn pid(&self) -> u32;
+    fn start(self: Box<Self>) -> io::Result<Box<dyn RunningChild>>;
+}
+
+trait RunningChild {
+    fn wait_main(&mut self) -> io::Result<i32>;
+}
+
+trait ScopeHandle {
+    fn oom_killed(&self) -> io::Result<bool>;
+    fn populated(&self) -> io::Result<bool>;
+}
+
+trait ExecutionEnvironment {
+    fn prepare(&self, argv: &[OsString]) -> io::Result<Box<dyn GatedChild>>;
+    fn inspect(&self, pid: u32) -> io::Result<Option<Identity>>;
+    fn attach_scope(&self, pid: u32, bytes: u64) -> io::Result<Box<dyn ScopeHandle>>;
+    fn group_alive(&self, identity: &Identity) -> io::Result<bool>;
+    fn sleep(&self, duration: Duration);
+}
+
+struct SystemEnvironment;
+
+struct SystemGated(Option<crate::runner::Gated>);
+
+impl GatedChild for SystemGated {
+    fn pid(&self) -> u32 {
+        self.0.as_ref().map_or(0, |gated| gated.pid())
+    }
+
+    fn start(self: Box<Self>) -> io::Result<Box<dyn RunningChild>> {
+        let mut this = self;
+        let gated = this
+            .0
+            .take()
+            .ok_or_else(|| io::Error::other("gated child already started"))?;
+        Ok(Box::new(SystemRunning(gated.start()?)))
+    }
+}
+
+struct SystemRunning(crate::runner::Running);
+
+impl RunningChild for SystemRunning {
+    fn wait_main(&mut self) -> io::Result<i32> {
+        self.0.wait_main()
+    }
+}
+
+struct SystemScope(crate::scope::Scope);
+
+impl ScopeHandle for SystemScope {
+    fn oom_killed(&self) -> io::Result<bool> {
+        self.0.oom_killed()
+    }
+
+    fn populated(&self) -> io::Result<bool> {
+        self.0.populated()
+    }
+}
+
+impl ExecutionEnvironment for SystemEnvironment {
+    fn prepare(&self, argv: &[OsString]) -> io::Result<Box<dyn GatedChild>> {
+        Ok(Box::new(SystemGated(Some(crate::runner::prepare(argv)?))))
+    }
+
+    fn inspect(&self, pid: u32) -> io::Result<Option<Identity>> {
+        crate::identity::inspect(pid)
+    }
+
+    fn attach_scope(&self, pid: u32, bytes: u64) -> io::Result<Box<dyn ScopeHandle>> {
+        Ok(Box::new(SystemScope(crate::scope::attach(pid, bytes)?)))
+    }
+
+    fn group_alive(&self, identity: &Identity) -> io::Result<bool> {
+        crate::identity::group_alive(identity)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+fn validate_reuse(
+    parent: &Job,
+    requested_bytes: u64,
+    argv: &[OsString],
+    scope_requested: bool,
+) -> io::Result<()> {
+    ensure_job_id(&parent.id)?;
+    if parent.phase != Phase::Running {
+        return Err(protocol_error(format!(
+            "reused parent {} is not running",
+            parent.id
+        )));
+    }
+    if parent.bytes < requested_bytes {
+        return Err(protocol_error(format!(
+            "reused parent {} reserves {} bytes, less than requested {requested_bytes}",
+            parent.id, parent.bytes
+        )));
+    }
+    if is_external_build(argv) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "external Docker builds cannot reuse a nested reservation",
+        ));
+    }
+    if scope_requested {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nested reuse cannot upgrade to a verified scope",
+        ));
+    }
+    Ok(())
+}
+
+fn bind_child(
+    connection: &mut Connection,
+    id: &str,
+    ticket: u64,
+    pid: u32,
+    external: bool,
+    scoped: bool,
+) -> io::Result<()> {
+    connection.stream.set_read_timeout(Some(BIND_TIMEOUT))?;
+    let started = std::time::Instant::now();
+    let response = match connection.exchange(Request::Bind {
+        id: id.to_owned(),
+        ticket,
+        pid,
+        external,
+        scoped,
+    }) {
+        Ok(response) => {
+            connection.stream.set_read_timeout(None)?;
+            response
+        }
+        Err(error) => {
+            let _ = connection.stream.set_read_timeout(None);
+            return Err(error);
+        }
+    };
+    if started.elapsed() > BIND_TIMEOUT {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Bind reply exceeded two seconds",
+        ));
+    }
+    match response.result {
+        Reply::Ok => {}
+        Reply::Error(message) => return Err(io::Error::other(message)),
+        _ => return Err(protocol_error("expected Ok in response to Bind")),
+    }
+    if !ipc::connected(&connection.stream)? {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "daemon disconnected before child start",
+        ));
+    }
+    Ok(())
+}
+
+fn run_permitted<E>(
+    connection: &mut Connection,
+    id: &str,
+    ticket: u64,
+    bytes: u64,
+    argv: &[OsString],
+    scope_requested: bool,
+    env: &E,
+) -> io::Result<i32>
 where
+    E: ExecutionEnvironment + ?Sized,
+{
+    let gated = match env.prepare(argv) {
+        Ok(gated) => gated,
+        Err(error) => {
+            finish_job(connection, id, ticket, SPAWN_FAILURE_CODE)?;
+            return Err(error);
+        }
+    };
+    let pid = gated.pid();
+    let identity = match env.inspect(pid) {
+        Ok(Some(identity)) if identity.pid == pid && identity.group == pid => identity,
+        Ok(Some(identity)) => {
+            drop(gated);
+            let error = protocol_error(format!(
+                "prepared child pid {pid} has identity pid {} and group {}",
+                identity.pid, identity.group
+            ));
+            finish_job(connection, id, ticket, SPAWN_FAILURE_CODE)?;
+            return Err(error);
+        }
+        Ok(None) => {
+            drop(gated);
+            let error = io::Error::other("prepared child identity is unavailable");
+            finish_job(connection, id, ticket, SPAWN_FAILURE_CODE)?;
+            return Err(error);
+        }
+        Err(error) => {
+            drop(gated);
+            finish_job(connection, id, ticket, SPAWN_FAILURE_CODE)?;
+            return Err(error);
+        }
+    };
+
+    let scope = if scope_requested {
+        match env.attach_scope(pid, bytes) {
+            Ok(scope) => Some(scope),
+            Err(error) => {
+                drop(gated);
+                finish_job(connection, id, ticket, SPAWN_FAILURE_CODE)?;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+
+    let external = is_external_build(argv);
+    let scoped = scope.is_some();
+    if let Err(error) = bind_child(connection, id, ticket, pid, external, scoped) {
+        drop(gated);
+        return Err(error);
+    }
+
+    let mut running = gated.start()?;
+    let code = running.wait_main()?;
+    let oom = match &scope {
+        Some(scope) => scope.oom_killed().ok(),
+        None => None,
+    };
+    let main_exit = connection.exchange(Request::MainExit {
+        id: id.to_owned(),
+        ticket,
+        code,
+        oom,
+    })?;
+    match main_exit.result {
+        Reply::Ok => {}
+        Reply::Error(message) => return Err(io::Error::other(message)),
+        _ => return Err(protocol_error("expected Ok in response to MainExit")),
+    }
+
+    loop {
+        let group_alive = env.group_alive(&identity)?;
+        if !group_alive {
+            let populated = match &scope {
+                Some(scope) => match scope.populated() {
+                    Ok(populated) => Some(populated),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
+            if populated != Some(true) {
+                break;
+            }
+        }
+        env.sleep(WAIT_POLL_INTERVAL);
+    }
+
+    finish_job(connection, id, ticket, code)?;
+    Ok(code)
+}
+
+fn run_job<E, F>(
+    path: &Path,
+    id: &str,
+    bytes: u64,
+    argv: &[OsString],
+    scope_requested: bool,
+    env: &E,
+    launch: F,
+) -> io::Result<i32>
+where
+    E: ExecutionEnvironment + ?Sized,
     F: FnOnce(&[OsString]) -> io::Result<i32>,
 {
     ensure_job_id(id)?;
@@ -366,12 +702,17 @@ where
         bytes,
     })?;
     let queued = match submitted.result {
+        Reply::Reuse { parent } => {
+            validate_reuse(&parent, bytes, argv, scope_requested)?;
+            drop(connection);
+            return launch(argv);
+        }
         Reply::Queued(job) => job,
         Reply::Job { job, .. } => return terminal_job_code(&job, id),
         Reply::Error(message) => return Err(io::Error::other(message)),
         _ => {
             return Err(protocol_error(
-                "expected Queued, Job or Error in response to Submit",
+                "expected Queued, Reuse, Job or Error in response to Submit",
             ));
         }
     };
@@ -413,16 +754,15 @@ where
         ));
     }
 
-    match launch(argv) {
-        Ok(code) => {
-            finish_job(&mut connection, id, ticket, code)?;
-            Ok(code)
-        }
-        Err(error) => {
-            finish_job(&mut connection, id, ticket, SPAWN_FAILURE_CODE)?;
-            Err(error)
-        }
-    }
+    run_permitted(
+        &mut connection,
+        id,
+        ticket,
+        bytes,
+        argv,
+        scope_requested,
+        env,
+    )
 }
 
 fn launch_command(argv: &[OsString]) -> io::Result<i32> {
@@ -506,6 +846,11 @@ fn write_response(out: &mut impl Write, response: &Response, json: bool) -> io::
     }
     writeln!(out, "host: {}", response.host)?;
     match &response.result {
+        Reply::Reuse { parent } => {
+            write!(out, "reuse ")?;
+            write_job(out, parent)?;
+            writeln!(out)?;
+        }
         Reply::Queued(job) => {
             write!(out, "queued ")?;
             write_job(out, job)?;
@@ -605,9 +950,13 @@ fn write_decision(out: &mut impl Write, decision: &crate::policy::Decision) -> i
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::time::Instant;
 
     const TEST_HOST: &str = "synthetic-host";
 
@@ -648,6 +997,359 @@ mod tests {
             .expect("set synthetic read timeout");
         ipc::authenticate(&stream).expect("authenticate synthetic client");
         stream
+    }
+
+    fn send_reply(stream: &mut UnixStream, result: Reply) {
+        ipc::send(
+            stream,
+            &Response {
+                host: TEST_HOST.to_owned(),
+                result,
+            },
+        )
+        .expect("send synthetic reply");
+    }
+
+    fn send_reply_from(stream: &mut UnixStream, host: &str, result: Reply) {
+        ipc::send(
+            stream,
+            &Response {
+                host: host.to_owned(),
+                result,
+            },
+        )
+        .expect("send synthetic reply");
+    }
+
+    fn grant_permit(stream: &mut UnixStream, id: &str, bytes: u64, ticket: u64) {
+        match ipc::receive::<Request>(stream).expect("receive Submit") {
+            Request::Submit {
+                id: request_id,
+                bytes: request_bytes,
+            } => {
+                assert_eq!(request_id, id);
+                assert_eq!(request_bytes, bytes);
+            }
+            other => panic!("expected Submit, got {other:?}"),
+        }
+        let queued = synthetic_job(id, ticket, bytes, Phase::Queued);
+        send_reply(stream, Reply::Queued(queued.clone()));
+        send_reply(stream, Reply::Offer(queued));
+        match ipc::receive::<Request>(stream).expect("receive Confirm") {
+            Request::Confirm {
+                id: request_id,
+                ticket: request_ticket,
+            } => {
+                assert_eq!(request_id, id);
+                assert_eq!(request_ticket, ticket);
+            }
+            other => panic!("expected Confirm, got {other:?}"),
+        }
+        send_reply(
+            stream,
+            Reply::Permit(synthetic_job(id, ticket, bytes, Phase::Running)),
+        );
+    }
+
+    fn expect_bind_request(
+        stream: &mut UnixStream,
+        expected_id: &str,
+        expected_ticket: u64,
+        expected_pid: u32,
+        expected_external: bool,
+        expected_scoped: bool,
+    ) {
+        match ipc::receive::<Request>(stream).expect("receive Bind") {
+            Request::Bind {
+                id,
+                ticket,
+                pid,
+                external,
+                scoped,
+            } => {
+                assert_eq!(id, expected_id);
+                assert_eq!(ticket, expected_ticket);
+                assert_eq!(pid, expected_pid);
+                assert_eq!(external, expected_external);
+                assert_eq!(scoped, expected_scoped);
+            }
+            other => panic!("expected Bind, got {other:?}"),
+        }
+    }
+
+    fn expect_main_exit(
+        stream: &mut UnixStream,
+        expected_id: &str,
+        expected_ticket: u64,
+        expected_code: i32,
+        expected_oom: Option<bool>,
+    ) {
+        match ipc::receive::<Request>(stream).expect("receive MainExit") {
+            Request::MainExit {
+                id,
+                ticket,
+                code,
+                oom,
+            } => {
+                assert_eq!(id, expected_id);
+                assert_eq!(ticket, expected_ticket);
+                assert_eq!(code, expected_code);
+                assert_eq!(oom, expected_oom);
+            }
+            other => panic!("expected MainExit, got {other:?}"),
+        }
+    }
+
+    fn expect_finish_ok(
+        stream: &mut UnixStream,
+        expected_id: &str,
+        expected_ticket: u64,
+        expected_code: i32,
+    ) {
+        match ipc::receive::<Request>(stream).expect("receive Finish") {
+            Request::Finish { id, ticket, code } => {
+                assert_eq!(id, expected_id);
+                assert_eq!(ticket, expected_ticket);
+                assert_eq!(code, expected_code);
+            }
+            other => panic!("expected Finish, got {other:?}"),
+        }
+        send_reply(stream, Reply::Ok);
+    }
+
+    fn expect_disconnect(stream: &mut UnixStream) {
+        match ipc::receive::<Request>(stream) {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof),
+            Ok(request) => panic!("expected disconnect, got {request:?}"),
+        }
+    }
+
+    fn permit_then(
+        listener: UnixListener,
+        id: &'static str,
+        bytes: u64,
+        ticket: u64,
+        after: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            grant_permit(&mut stream, id, bytes, ticket);
+            after(&mut stream);
+        })
+    }
+
+    fn permit_and_bind_server(
+        listener: UnixListener,
+        id: &'static str,
+        bytes: u64,
+        ticket: u64,
+        pid: u32,
+        flags: (bool, bool),
+        after_bind: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        let (external, scoped) = flags;
+        permit_then(listener, id, bytes, ticket, move |stream| {
+            expect_bind_request(stream, id, ticket, pid, external, scoped);
+            send_reply(stream, Reply::Ok);
+            after_bind(stream);
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MockInspect {
+        Normal,
+        Missing,
+        Error(io::ErrorKind),
+    }
+
+    struct MockState {
+        prepare_error: Option<io::ErrorKind>,
+        pid: u32,
+        prepare_calls: usize,
+        inspect_result: MockInspect,
+        identity_group: Option<u32>,
+        inspect_calls: usize,
+        scope_error: Option<io::ErrorKind>,
+        scope_calls: usize,
+        scope_requests: Vec<(u32, u64)>,
+        start_error: Option<io::ErrorKind>,
+        start_calls: usize,
+        gated_dropped: usize,
+        wait_code: i32,
+        wait_error: Option<io::ErrorKind>,
+        wait_calls: usize,
+        oom_result: Result<bool, io::ErrorKind>,
+        oom_calls: usize,
+        group_alive_results: VecDeque<Result<bool, io::ErrorKind>>,
+        group_checks: usize,
+        populated_results: VecDeque<Result<bool, io::ErrorKind>>,
+        populated_checks: usize,
+        sleeps: Vec<Duration>,
+    }
+
+    struct MockEnvironment {
+        state: Rc<RefCell<MockState>>,
+    }
+
+    impl MockEnvironment {
+        fn new() -> Self {
+            Self {
+                state: Rc::new(RefCell::new(MockState {
+                    prepare_error: None,
+                    pid: 4242,
+                    prepare_calls: 0,
+                    inspect_result: MockInspect::Normal,
+                    identity_group: None,
+                    inspect_calls: 0,
+                    scope_error: None,
+                    scope_calls: 0,
+                    scope_requests: Vec::new(),
+                    start_error: None,
+                    start_calls: 0,
+                    gated_dropped: 0,
+                    wait_code: 0,
+                    wait_error: None,
+                    wait_calls: 0,
+                    oom_result: Ok(false),
+                    oom_calls: 0,
+                    group_alive_results: VecDeque::new(),
+                    group_checks: 0,
+                    populated_results: VecDeque::new(),
+                    populated_checks: 0,
+                    sleeps: Vec::new(),
+                })),
+            }
+        }
+    }
+
+    struct MockGated {
+        state: Rc<RefCell<MockState>>,
+        pid: u32,
+    }
+
+    impl GatedChild for MockGated {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn start(self: Box<Self>) -> io::Result<Box<dyn RunningChild>> {
+            let outcome = {
+                let mut state = self.state.borrow_mut();
+                state.start_calls += 1;
+                match state.start_error {
+                    Some(kind) => Err(io::Error::from(kind)),
+                    None => Ok(()),
+                }
+            };
+            match outcome {
+                Ok(()) => Ok(Box::new(MockRunning {
+                    state: self.state.clone(),
+                })),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    impl Drop for MockGated {
+        fn drop(&mut self) {
+            self.state.borrow_mut().gated_dropped += 1;
+        }
+    }
+
+    struct MockRunning {
+        state: Rc<RefCell<MockState>>,
+    }
+
+    impl RunningChild for MockRunning {
+        fn wait_main(&mut self) -> io::Result<i32> {
+            let mut state = self.state.borrow_mut();
+            state.wait_calls += 1;
+            if let Some(kind) = state.wait_error {
+                return Err(io::Error::from(kind));
+            }
+            Ok(state.wait_code)
+        }
+    }
+
+    struct MockScope {
+        state: Rc<RefCell<MockState>>,
+    }
+
+    impl ScopeHandle for MockScope {
+        fn oom_killed(&self) -> io::Result<bool> {
+            let mut state = self.state.borrow_mut();
+            state.oom_calls += 1;
+            match state.oom_result {
+                Ok(value) => Ok(value),
+                Err(kind) => Err(io::Error::from(kind)),
+            }
+        }
+
+        fn populated(&self) -> io::Result<bool> {
+            let mut state = self.state.borrow_mut();
+            state.populated_checks += 1;
+            let next = state.populated_results.pop_front().unwrap_or(Ok(false));
+            next.map_err(io::Error::from)
+        }
+    }
+
+    impl ExecutionEnvironment for MockEnvironment {
+        fn prepare(&self, _argv: &[OsString]) -> io::Result<Box<dyn GatedChild>> {
+            let mut state = self.state.borrow_mut();
+            state.prepare_calls += 1;
+            if let Some(kind) = state.prepare_error {
+                return Err(io::Error::from(kind));
+            }
+            let pid = state.pid;
+            drop(state);
+            Ok(Box::new(MockGated {
+                state: self.state.clone(),
+                pid,
+            }))
+        }
+
+        fn inspect(&self, pid: u32) -> io::Result<Option<Identity>> {
+            let mut state = self.state.borrow_mut();
+            state.inspect_calls += 1;
+            match state.inspect_result {
+                MockInspect::Normal => {
+                    let group = state.identity_group.unwrap_or(pid);
+                    Ok(Some(Identity {
+                        pid,
+                        boot: "synthetic-boot".to_owned(),
+                        started: 100,
+                        group,
+                        parent: 1,
+                    }))
+                }
+                MockInspect::Missing => Ok(None),
+                MockInspect::Error(kind) => Err(io::Error::from(kind)),
+            }
+        }
+
+        fn attach_scope(&self, pid: u32, bytes: u64) -> io::Result<Box<dyn ScopeHandle>> {
+            let mut state = self.state.borrow_mut();
+            state.scope_calls += 1;
+            state.scope_requests.push((pid, bytes));
+            if let Some(kind) = state.scope_error {
+                return Err(io::Error::from(kind));
+            }
+            drop(state);
+            Ok(Box::new(MockScope {
+                state: self.state.clone(),
+            }))
+        }
+
+        fn group_alive(&self, _identity: &Identity) -> io::Result<bool> {
+            let mut state = self.state.borrow_mut();
+            state.group_checks += 1;
+            let next = state.group_alive_results.pop_front().unwrap_or(Ok(false));
+            next.map_err(io::Error::from)
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.state.borrow_mut().sleeps.push(duration);
+        }
     }
 
     fn run_job_rejected_with_fixture(
@@ -703,19 +1405,22 @@ mod tests {
             }
         });
         let argv = vec![OsString::from("cargo")];
+        let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, |_| {
+        let error = run_job(&path, id, bytes, &argv, false, &env, |_| {
             launches += 1;
             Ok(0)
         })
         .expect_err("invalid run sequence must fail before launch");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(launches, 0);
+        assert_eq!(env.state.borrow().prepare_calls, 0);
         server.join().expect("synthetic server");
     }
 
     #[test]
     fn ordinary_run_zero_bytes_bypasses_before_directory_id_generation_or_ipc() {
+        let env = MockEnvironment::new();
         let argv = vec![
             OsString::from("synthetic-tool"),
             OsString::from("--flag"),
@@ -726,9 +1431,11 @@ mod tests {
             ClientCommand::Run {
                 id: None,
                 mib: None,
+                scope: false,
                 argv: argv.clone(),
             },
             false,
+            &env,
             |received| {
                 launched = Some(received.to_vec());
                 Ok(9)
@@ -744,9 +1451,11 @@ mod tests {
             ClientCommand::Run {
                 id: Some("ignored-for-bypass".to_owned()),
                 mib: Some(0),
+                scope: false,
                 argv: vec![OsString::from("cargo"), OsString::from("build")],
             },
             false,
+            &env,
             |received| {
                 explicit_zero_launched = Some(received.to_vec());
                 Ok(4)
@@ -765,9 +1474,11 @@ mod tests {
             ClientCommand::Run {
                 id: Some("bad id".to_owned()),
                 mib: None,
+                scope: false,
                 argv: vec![OsString::from("synthetic-tool")],
             },
             false,
+            &env,
             |_| {
                 invalid_launched = true;
                 Ok(0)
@@ -778,14 +1489,38 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(!invalid_launched);
 
+        let mut scoped_launched = false;
+        let error = execute_with(
+            ClientCommand::Run {
+                id: None,
+                mib: None,
+                scope: true,
+                argv: vec![OsString::from("synthetic-tool")],
+            },
+            false,
+            &env,
+            |_| {
+                scoped_launched = true;
+                Ok(0)
+            },
+            || -> io::Result<PathBuf> {
+                panic!("socket path must not be resolved for invalid scoped bypass")
+            },
+        )
+        .expect_err("scope cannot bypass without a reservation");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!scoped_launched);
+
         let mut scheduled_launched = false;
         let error = execute_with(
             ClientCommand::Run {
                 id: Some("job-1".to_owned()),
                 mib: Some(1),
+                scope: false,
                 argv: vec![OsString::from("cargo"), OsString::from("build")],
             },
             false,
+            &env,
             |_| {
                 scheduled_launched = true;
                 Ok(0)
@@ -876,20 +1611,32 @@ mod tests {
     #[test]
     fn parser_accepts_run_and_plan_argv_after_double_dash() {
         match parse(&["esclusa", "run", "--", "cargo", "build"]) {
-            ClientCommand::Run { id, mib, argv } => {
+            ClientCommand::Run {
+                id,
+                mib,
+                scope,
+                argv,
+            } => {
                 assert!(id.is_none());
                 assert!(mib.is_none());
+                assert!(!scope);
                 assert_eq!(argv, [OsString::from("cargo"), OsString::from("build")]);
             }
             other => panic!("unexpected command {other:?}"),
         }
 
         match parse(&[
-            "esclusa", "run", "--id", "build_1", "--mib", "42", "--", "cargo", "test",
+            "esclusa", "run", "--id", "build_1", "--mib", "42", "--scope", "--", "cargo", "test",
         ]) {
-            ClientCommand::Run { id, mib, argv } => {
+            ClientCommand::Run {
+                id,
+                mib,
+                scope,
+                argv,
+            } => {
                 assert_eq!(id.as_deref(), Some("build_1"));
                 assert_eq!(mib, Some(42));
+                assert!(scope);
                 assert_eq!(argv, [OsString::from("cargo"), OsString::from("test")]);
             }
             other => panic!("unexpected command {other:?}"),
@@ -946,6 +1693,37 @@ mod tests {
             ClientCommand::Cancel { id } => assert_eq!(id, "J3"),
             other => panic!("unexpected command {other:?}"),
         }
+        match parse(&[
+            "esclusa",
+            "recover",
+            "job-4",
+            "--ticket",
+            "12",
+            "--verified-stopped",
+        ]) {
+            ClientCommand::Recover {
+                id,
+                ticket,
+                verified_stopped,
+            } => {
+                assert_eq!(id, "job-4");
+                assert_eq!(ticket, 12);
+                assert!(verified_stopped);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        match parse(&["esclusa", "recover", "job-5", "--ticket", "3"]) {
+            ClientCommand::Recover {
+                id,
+                ticket,
+                verified_stopped,
+            } => {
+                assert_eq!(id, "job-5");
+                assert_eq!(ticket, 3);
+                assert!(!verified_stopped);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 
     #[test]
@@ -987,6 +1765,11 @@ mod tests {
         assert!(TestCli::try_parse_from(["esclusa", "wait", ""]).is_err());
         assert!(TestCli::try_parse_from(["esclusa", "cancel", "bad/id"]).is_err());
         assert!(TestCli::try_parse_from(["esclusa", "run", "--mib", "12", "cargo"]).is_err());
+        assert!(TestCli::try_parse_from(["esclusa", "recover", "job-1"]).is_err());
+        assert!(
+            TestCli::try_parse_from(["esclusa", "recover", "bad id", "--ticket", "1"]).is_err()
+        );
+        assert!(TestCli::try_parse_from(["esclusa", "recover", "job-1", "--ticket", "x"]).is_err());
     }
 
     #[test]
@@ -1062,90 +1845,49 @@ mod tests {
         let (_dir, path, listener) = test_listener();
         let id = "job-1";
         let bytes = 3 * MIB;
-        let server = thread::spawn(move || {
-            let mut stream = synthetic_stream(&listener);
-            match ipc::receive::<Request>(&mut stream).unwrap() {
-                Request::Submit {
-                    id: request_id,
-                    bytes: request_bytes,
-                } => {
-                    assert_eq!(request_id, id);
-                    assert_eq!(request_bytes, bytes);
-                }
-                other => panic!("expected Submit, got {other:?}"),
-            }
-            ipc::send(
-                &mut stream,
-                &Response {
-                    host: TEST_HOST.to_owned(),
-                    result: Reply::Queued(synthetic_job(id, 7, bytes, Phase::Queued)),
-                },
-            )
-            .unwrap();
-            ipc::send(
-                &mut stream,
-                &Response {
-                    host: TEST_HOST.to_owned(),
-                    result: Reply::Offer(synthetic_job(id, 7, bytes, Phase::Queued)),
-                },
-            )
-            .unwrap();
-            match ipc::receive::<Request>(&mut stream).unwrap() {
-                Request::Confirm {
-                    id: request_id,
-                    ticket,
-                } => {
-                    assert_eq!(request_id, id);
-                    assert_eq!(ticket, 7);
-                }
-                other => panic!("expected Confirm, got {other:?}"),
-            }
-            ipc::send(
-                &mut stream,
-                &Response {
-                    host: TEST_HOST.to_owned(),
-                    result: Reply::Permit(synthetic_job(id, 7, bytes, Phase::Running)),
-                },
-            )
-            .unwrap();
-            match ipc::receive::<Request>(&mut stream).unwrap() {
-                Request::Finish {
-                    id: request_id,
-                    ticket,
-                    code,
-                } => {
-                    assert_eq!(request_id, id);
-                    assert_eq!(ticket, 7);
-                    assert_eq!(code, 42);
-                }
-                other => panic!("expected Finish, got {other:?}"),
-            }
-            ipc::send(
-                &mut stream,
-                &Response {
-                    host: TEST_HOST.to_owned(),
-                    result: Reply::Ok,
-                },
-            )
-            .unwrap();
-        });
-
+        let pid = 4242;
+        let server =
+            permit_and_bind_server(listener, id, bytes, 7, pid, (false, false), move |stream| {
+                expect_main_exit(stream, id, 7, 42, None);
+                send_reply(stream, Reply::Ok);
+                expect_finish_ok(stream, id, 7, 42);
+                expect_disconnect(stream);
+            });
         let argv = vec![
             OsString::from("cargo"),
             OsString::from("build"),
             OsString::from("--secret-marker"),
         ];
-        let mut launches = 0usize;
-        let mut seen_argv = Vec::new();
-        let code = run_job(&path, id, bytes, &argv, |received| {
-            launches += 1;
-            seen_argv = received.to_vec();
-            Ok(42)
-        })
-        .expect("synthetic run");
+        let env = MockEnvironment::new();
+        {
+            let mut state = env.state.borrow_mut();
+            state.pid = pid;
+            state.wait_code = 42;
+            state.group_alive_results =
+                VecDeque::from([Ok::<bool, io::ErrorKind>(true), Ok(false)]);
+        }
+        let code = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect("synthetic scheduled run");
         assert_eq!(code, 42);
-        assert_eq!(launches, 1);
-        assert_eq!(seen_argv, argv);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 1);
+        assert_eq!(state.inspect_calls, 1);
+        assert_eq!(state.scope_calls, 0);
+        assert_eq!(state.start_calls, 1);
+        assert_eq!(state.wait_calls, 1);
+        assert_eq!(state.oom_calls, 0);
+        assert_eq!(state.populated_checks, 0);
+        assert_eq!(state.group_checks, 2);
+        assert_eq!(state.sleeps, vec![WAIT_POLL_INTERVAL]);
+        drop(state);
         server.join().expect("synthetic server");
     }
 
@@ -1154,69 +1896,596 @@ mod tests {
         let (_dir, path, listener) = test_listener();
         let id = "spawn-fail";
         let bytes = 2 * MIB;
-        let server = thread::spawn(move || {
-            let mut stream = synthetic_stream(&listener);
-            match ipc::receive::<Request>(&mut stream).unwrap() {
-                Request::Submit { .. } => {}
-                other => panic!("expected Submit, got {other:?}"),
-            }
-            ipc::send(
-                &mut stream,
-                &Response {
-                    host: TEST_HOST.to_owned(),
-                    result: Reply::Queued(synthetic_job(id, 9, bytes, Phase::Queued)),
-                },
-            )
-            .unwrap();
-            ipc::send(
-                &mut stream,
-                &Response {
-                    host: TEST_HOST.to_owned(),
-                    result: Reply::Offer(synthetic_job(id, 9, bytes, Phase::Queued)),
-                },
-            )
-            .unwrap();
-            match ipc::receive::<Request>(&mut stream).unwrap() {
-                Request::Confirm { ticket, .. } => assert_eq!(ticket, 9),
-                other => panic!("expected Confirm, got {other:?}"),
-            }
-            ipc::send(
-                &mut stream,
-                &Response {
-                    host: TEST_HOST.to_owned(),
-                    result: Reply::Permit(synthetic_job(id, 9, bytes, Phase::Running)),
-                },
-            )
-            .unwrap();
-            match ipc::receive::<Request>(&mut stream).unwrap() {
-                Request::Finish { ticket, code, .. } => {
-                    assert_eq!(ticket, 9);
-                    assert_eq!(code, SPAWN_FAILURE_CODE);
-                }
-                other => panic!("expected Finish, got {other:?}"),
-            }
-            ipc::send(
-                &mut stream,
-                &Response {
-                    host: TEST_HOST.to_owned(),
-                    result: Reply::Ok,
-                },
-            )
-            .unwrap();
+        let server = permit_then(listener, id, bytes, 9, move |stream| {
+            expect_finish_ok(stream, id, 9, SPAWN_FAILURE_CODE);
+            expect_disconnect(stream);
         });
-
         let argv = vec![OsString::from("missing")];
-        let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, |_| {
-            launches += 1;
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "synthetic missing executable",
-            ))
-        })
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().prepare_error = Some(io::ErrorKind::NotFound);
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
         .expect_err("spawn failure");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert_eq!(launches, 1);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 1);
+        assert_eq!(state.inspect_calls, 0);
+        assert_eq!(state.start_calls, 0);
+        assert_eq!(state.gated_dropped, 0);
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn preparation_failures_before_bind_finish_127_and_abort_unstarted() {
+        let bytes = 2 * MIB;
+        let argv = vec![OsString::from("cargo")];
+
+        let (_dir, path, listener) = test_listener();
+        let id = "inspect-denied";
+        let server = permit_then(listener, id, bytes, 9, move |stream| {
+            expect_finish_ok(stream, id, 9, SPAWN_FAILURE_CODE);
+            expect_disconnect(stream);
+        });
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().inspect_result = MockInspect::Error(io::ErrorKind::PermissionDenied);
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("identity permission failure");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 1);
+        assert_eq!(state.inspect_calls, 1);
+        assert_eq!(state.start_calls, 0);
+        assert_eq!(state.gated_dropped, 1);
+        drop(state);
+        server.join().expect("synthetic server");
+
+        let (_dir, path, listener) = test_listener();
+        let id = "scope-fail";
+        let server = permit_then(listener, id, bytes, 10, move |stream| {
+            expect_finish_ok(stream, id, 10, SPAWN_FAILURE_CODE);
+            expect_disconnect(stream);
+        });
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().scope_error = Some(io::ErrorKind::Unsupported);
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            true,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("scope failure");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 1);
+        assert_eq!(state.inspect_calls, 1);
+        assert_eq!(state.scope_calls, 1);
+        assert_eq!(state.scope_requests, vec![(state.pid, bytes)]);
+        assert_eq!(state.start_calls, 0);
+        assert_eq!(state.gated_dropped, 1);
+        drop(state);
+        server.join().expect("synthetic server");
+
+        let (_dir, path, listener) = test_listener();
+        let id = "inspect-missing";
+        let server = permit_then(listener, id, bytes, 11, move |stream| {
+            expect_finish_ok(stream, id, 11, SPAWN_FAILURE_CODE);
+            expect_disconnect(stream);
+        });
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().inspect_result = MockInspect::Missing;
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("missing identity");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        let state = env.state.borrow();
+        assert_eq!(state.gated_dropped, 1);
+        assert_eq!(state.start_calls, 0);
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn reused_nested_member_runs_directly_without_protocol_followup() {
+        let (_dir, path, listener) = test_listener();
+        let child_id = "nested-1";
+        let bytes = 2 * MIB;
+        let parent = synthetic_job("parent-1", 5, 4 * MIB, Phase::Running);
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit {
+                    id,
+                    bytes: request_bytes,
+                } => {
+                    assert_eq!(id, child_id);
+                    assert_eq!(request_bytes, bytes);
+                }
+                other => panic!("expected Submit, got {other:?}"),
+            }
+            send_reply(&mut stream, Reply::Reuse { parent });
+            expect_disconnect(&mut stream);
+        });
+        let argv = vec![OsString::from("cargo"), OsString::from("check")];
+        let env = MockEnvironment::new();
+        let mut launched = None;
+        let code = run_job(&path, child_id, bytes, &argv, false, &env, |received| {
+            launched = Some(received.to_vec());
+            Ok(17)
+        })
+        .expect("nested reuse");
+        assert_eq!(code, 17);
+        assert_eq!(launched, Some(argv));
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 0);
+        assert_eq!(state.inspect_calls, 0);
+        assert_eq!(state.start_calls, 0);
+        assert_eq!(state.gated_dropped, 0);
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    fn assert_reuse_rejected(
+        parent: Job,
+        bytes: u64,
+        argv: Vec<OsString>,
+        scope_requested: bool,
+        expected_kind: io::ErrorKind,
+    ) {
+        let child_id = "nested-reject";
+        let (_dir, path, listener) = test_listener();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Submit") {
+                Request::Submit {
+                    id,
+                    bytes: request_bytes,
+                } => {
+                    assert_eq!(id, child_id);
+                    assert_eq!(request_bytes, bytes);
+                }
+                other => panic!("expected Submit, got {other:?}"),
+            }
+            send_reply(&mut stream, Reply::Reuse { parent });
+            expect_disconnect(&mut stream);
+        });
+        let env = MockEnvironment::new();
+        let mut launches = 0usize;
+        let error = run_job(&path, child_id, bytes, &argv, scope_requested, &env, |_| {
+            launches += 1;
+            Ok(0)
+        })
+        .expect_err("reuse must be rejected");
+        assert_eq!(error.kind(), expected_kind);
+        assert_eq!(launches, 0);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 0);
+        assert_eq!(state.inspect_calls, 0);
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn nested_reuse_rejects_non_running_insufficient_bytes_external_builds_and_scope_upgrades() {
+        let bytes = 2 * MIB;
+        let argv = vec![OsString::from("cargo"), OsString::from("check")];
+        assert_reuse_rejected(
+            synthetic_job("parent", 1, 4 * MIB, Phase::Queued),
+            bytes,
+            argv.clone(),
+            false,
+            io::ErrorKind::InvalidData,
+        );
+        assert_reuse_rejected(
+            synthetic_job("parent", 1, bytes - 1, Phase::Running),
+            bytes,
+            argv.clone(),
+            false,
+            io::ErrorKind::InvalidData,
+        );
+        assert_reuse_rejected(
+            synthetic_job("parent", 1, 4 * MIB, Phase::Running),
+            bytes,
+            vec![
+                OsString::from("docker"),
+                OsString::from("build"),
+                OsString::from("."),
+            ],
+            false,
+            io::ErrorKind::InvalidInput,
+        );
+        assert_reuse_rejected(
+            synthetic_job("parent", 1, 4 * MIB, Phase::Running),
+            bytes,
+            vec![
+                OsString::from("docker"),
+                OsString::from("buildx"),
+                OsString::from("build"),
+                OsString::from("."),
+            ],
+            false,
+            io::ErrorKind::InvalidInput,
+        );
+        assert_reuse_rejected(
+            synthetic_job("parent", 1, 4 * MIB, Phase::Running),
+            bytes,
+            argv,
+            true,
+            io::ErrorKind::InvalidInput,
+        );
+    }
+
+    #[test]
+    fn bind_host_mismatch_or_error_aborts_unstarted_and_never_finishes() {
+        let bytes = 2 * MIB;
+        let argv = vec![OsString::from("cargo")];
+        let pid = 4242;
+
+        let (_dir, path, listener) = test_listener();
+        let id = "bind-host";
+        let server = permit_then(listener, id, bytes, 21, move |stream| {
+            expect_bind_request(stream, id, 21, pid, false, false);
+            send_reply_from(stream, "other-host", Reply::Ok);
+            expect_disconnect(stream);
+        });
+        let env = MockEnvironment::new();
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("bind host mismatch");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 1);
+        assert_eq!(state.inspect_calls, 1);
+        assert_eq!(state.start_calls, 0);
+        assert_eq!(state.wait_calls, 0);
+        assert_eq!(state.gated_dropped, 1);
+        drop(state);
+        server.join().expect("synthetic server");
+
+        let (_dir, path, listener) = test_listener();
+        let id = "bind-error";
+        let server = permit_then(listener, id, bytes, 22, move |stream| {
+            expect_bind_request(stream, id, 22, pid, false, false);
+            send_reply(stream, Reply::Error("bind rejected".to_owned()));
+            expect_disconnect(stream);
+        });
+        let env = MockEnvironment::new();
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("bind error");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        let state = env.state.borrow();
+        assert_eq!(state.start_calls, 0);
+        assert_eq!(state.gated_dropped, 1);
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn bind_reply_timeout_aborts_unstarted_without_finish() {
+        let (_dir, path, listener) = test_listener();
+        let id = "bind-timeout";
+        let bytes = 2 * MIB;
+        let pid = 4242;
+        let server = permit_then(listener, id, bytes, 23, move |stream| {
+            expect_bind_request(stream, id, 23, pid, false, false);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("extend synthetic server timeout");
+            expect_disconnect(stream);
+        });
+        let argv = vec![OsString::from("cargo")];
+        let env = MockEnvironment::new();
+        let started = Instant::now();
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("bind timeout");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "unexpected timeout error kind: {:?}",
+            error.kind()
+        );
+        assert!(started.elapsed() >= BIND_TIMEOUT - Duration::from_millis(100));
+        let state = env.state.borrow();
+        assert_eq!(state.start_calls, 0);
+        assert_eq!(state.gated_dropped, 1);
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn scoped_run_binds_flags_reports_oom_and_waits_for_group_and_scope_empty() {
+        let (_dir, path, listener) = test_listener();
+        let id = "scoped-1";
+        let bytes = BUILD_MIB * MIB;
+        let ticket = 30;
+        let pid = 5151;
+        let argv = vec![
+            OsString::from("docker"),
+            OsString::from("build"),
+            OsString::from("."),
+        ];
+        let server = permit_and_bind_server(
+            listener,
+            id,
+            bytes,
+            ticket,
+            pid,
+            (true, true),
+            move |stream| {
+                expect_main_exit(stream, id, ticket, 77, Some(true));
+                send_reply(stream, Reply::Ok);
+                expect_finish_ok(stream, id, ticket, 77);
+                expect_disconnect(stream);
+            },
+        );
+        let env = MockEnvironment::new();
+        {
+            let mut state = env.state.borrow_mut();
+            state.pid = pid;
+            state.wait_code = 77;
+            state.oom_result = Ok(true);
+            state.group_alive_results =
+                VecDeque::from([Ok::<bool, io::ErrorKind>(true), Ok(false), Ok(false)]);
+            state.populated_results = VecDeque::from([Ok::<bool, io::ErrorKind>(true), Ok(false)]);
+        }
+        let code = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            true,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect("scoped run");
+        assert_eq!(code, 77);
+        let state = env.state.borrow();
+        assert_eq!(state.scope_calls, 1);
+        assert_eq!(state.scope_requests, vec![(pid, bytes)]);
+        assert_eq!(state.oom_calls, 1);
+        assert_eq!(state.group_checks, 3);
+        assert_eq!(state.populated_checks, 2);
+        assert_eq!(state.sleeps, vec![WAIT_POLL_INTERVAL, WAIT_POLL_INTERVAL]);
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn scoped_run_allows_not_found_scope_removal_after_group_dead_and_unknown_oom() {
+        let (_dir, path, listener) = test_listener();
+        let id = "scoped-removed";
+        let bytes = 2 * MIB;
+        let ticket = 31;
+        let pid = 6161;
+        let argv = vec![OsString::from("cargo"), OsString::from("check")];
+        let server = permit_and_bind_server(
+            listener,
+            id,
+            bytes,
+            ticket,
+            pid,
+            (false, true),
+            move |stream| {
+                expect_main_exit(stream, id, ticket, 5, None);
+                send_reply(stream, Reply::Ok);
+                expect_finish_ok(stream, id, ticket, 5);
+                expect_disconnect(stream);
+            },
+        );
+        let env = MockEnvironment::new();
+        {
+            let mut state = env.state.borrow_mut();
+            state.pid = pid;
+            state.wait_code = 5;
+            state.oom_result = Err(io::ErrorKind::InvalidData);
+            state.group_alive_results = VecDeque::from([Ok::<bool, io::ErrorKind>(false)]);
+            state.populated_results =
+                VecDeque::from([Err::<bool, io::ErrorKind>(io::ErrorKind::NotFound)]);
+        }
+        let code = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            true,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect("scoped run with removed scope");
+        assert_eq!(code, 5);
+        let state = env.state.borrow();
+        assert_eq!(state.oom_calls, 1);
+        assert_eq!(state.group_checks, 1);
+        assert_eq!(state.populated_checks, 1);
+        assert!(state.sleeps.is_empty());
+        drop(state);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn errors_after_start_disconnect_without_finish_or_replay() {
+        let bytes = 2 * MIB;
+        let pid = 4242;
+        let argv = vec![OsString::from("cargo")];
+
+        let (_dir, path, listener) = test_listener();
+        let id = "wait-error";
+        let server = permit_and_bind_server(
+            listener,
+            id,
+            bytes,
+            40,
+            pid,
+            (false, false),
+            expect_disconnect,
+        );
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().wait_error = Some(io::ErrorKind::BrokenPipe);
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("wait_main error");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let state = env.state.borrow();
+        assert_eq!(state.start_calls, 1);
+        assert_eq!(state.wait_calls, 1);
+        assert_eq!(state.group_checks, 0);
+        drop(state);
+        server.join().expect("synthetic server");
+
+        let (_dir, path, listener) = test_listener();
+        let id = "main-exit-error";
+        let server = permit_and_bind_server(
+            listener,
+            id,
+            bytes,
+            41,
+            pid,
+            (false, false),
+            move |stream| {
+                expect_main_exit(stream, id, 41, 0, None);
+                send_reply(stream, Reply::Error("main exit rejected".to_owned()));
+                expect_disconnect(stream);
+            },
+        );
+        let env = MockEnvironment::new();
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("MainExit error");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        let state = env.state.borrow();
+        assert_eq!(state.wait_calls, 1);
+        assert_eq!(state.group_checks, 0);
+        drop(state);
+        server.join().expect("synthetic server");
+
+        let (_dir, path, listener) = test_listener();
+        let id = "group-error";
+        let server = permit_and_bind_server(
+            listener,
+            id,
+            bytes,
+            42,
+            pid,
+            (false, false),
+            move |stream| {
+                expect_main_exit(stream, id, 42, 0, None);
+                send_reply(stream, Reply::Ok);
+                expect_disconnect(stream);
+            },
+        );
+        let env = MockEnvironment::new();
+        env.state.borrow_mut().group_alive_results =
+            VecDeque::from([Err::<bool, io::ErrorKind>(io::ErrorKind::PermissionDenied)]);
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("group liveness error");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let state = env.state.borrow();
+        assert_eq!(state.group_checks, 1);
+        drop(state);
+        server.join().expect("synthetic server");
+
+        let (_dir, path, listener) = test_listener();
+        let id = "scope-read-error";
+        let server =
+            permit_and_bind_server(listener, id, bytes, 43, pid, (false, true), move |stream| {
+                expect_main_exit(stream, id, 43, 0, Some(false));
+                send_reply(stream, Reply::Ok);
+                expect_disconnect(stream);
+            });
+        let env = MockEnvironment::new();
+        {
+            let mut state = env.state.borrow_mut();
+            state.group_alive_results = VecDeque::from([Ok::<bool, io::ErrorKind>(false)]);
+            state.populated_results =
+                VecDeque::from([Err::<bool, io::ErrorKind>(io::ErrorKind::PermissionDenied)]);
+        }
+        let error = run_job(
+            &path,
+            id,
+            bytes,
+            &argv,
+            true,
+            &env,
+            |_| -> io::Result<i32> { panic!("scheduled child must not use direct launcher") },
+        )
+        .expect_err("scope populated error");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let state = env.state.borrow();
+        assert_eq!(state.populated_checks, 1);
+        assert_eq!(state.group_checks, 1);
+        drop(state);
         server.join().expect("synthetic server");
     }
 
@@ -1262,14 +2531,18 @@ mod tests {
         });
 
         let argv = vec![OsString::from("cargo")];
+        let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, |_| {
+        let error = run_job(&path, id, bytes, &argv, false, &env, |_| {
             launches += 1;
             Ok(0)
         })
         .expect_err("mismatched permit must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(launches, 0);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 0);
+        drop(state);
         server.join().expect("synthetic server");
     }
 
@@ -1302,7 +2575,9 @@ mod tests {
             .unwrap();
         });
         let argv = vec![OsString::from("cargo")];
-        let error = run_job(&path, id, bytes, &argv, |_| Ok(0)).expect_err("host change must fail");
+        let env = MockEnvironment::new();
+        let error = run_job(&path, id, bytes, &argv, false, &env, |_| Ok(0))
+            .expect_err("host change must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         server.join().expect("synthetic server");
 
@@ -1330,14 +2605,18 @@ mod tests {
             )
             .unwrap();
         });
+        let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let error = run_job(&path, id, bytes, &argv, |_| {
+        let error = run_job(&path, id, bytes, &argv, false, &env, |_| {
             launches += 1;
             Ok(0)
         })
         .expect_err("offered identity mismatch must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(launches, 0);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 0);
+        drop(state);
         server.join().expect("synthetic server");
     }
 
@@ -1365,15 +2644,71 @@ mod tests {
             .unwrap();
         });
         let argv = vec![OsString::from("cargo")];
+        let env = MockEnvironment::new();
         let mut launches = 0usize;
-        let code = run_job(&path, id, bytes, &argv, |_| {
+        let code = run_job(&path, id, bytes, &argv, false, &env, |_| {
             launches += 1;
             Ok(0)
         })
         .expect("terminal job response");
         assert_eq!(code, 9);
         assert_eq!(launches, 0);
+        let state = env.state.borrow();
+        assert_eq!(state.prepare_calls, 0);
+        drop(state);
         server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn recover_command_sends_ticket_and_verified_stopped_flag() {
+        let (_dir, path, listener) = test_listener();
+        let socket_path = path.clone();
+        let server = thread::spawn(move || {
+            let mut stream = synthetic_stream(&listener);
+            match ipc::receive::<Request>(&mut stream).expect("receive Recover") {
+                Request::Recover {
+                    id,
+                    ticket,
+                    verified_stopped,
+                } => {
+                    assert_eq!(id, "job-9");
+                    assert_eq!(ticket, 12);
+                    assert!(verified_stopped);
+                }
+                other => panic!("expected Recover, got {other:?}"),
+            }
+            send_reply(&mut stream, Reply::Ok);
+        });
+        let env = MockEnvironment::new();
+        let code = execute_with(
+            ClientCommand::Recover {
+                id: "job-9".to_owned(),
+                ticket: 12,
+                verified_stopped: true,
+            },
+            false,
+            &env,
+            |_| -> io::Result<i32> { panic!("recover must not launch") },
+            || Ok(socket_path.clone()),
+        )
+        .expect("recover command");
+        assert_eq!(code, 0);
+        server.join().expect("synthetic server");
+    }
+
+    #[test]
+    fn human_output_renders_reused_parent() {
+        let response = Response {
+            host: TEST_HOST.to_owned(),
+            result: Reply::Reuse {
+                parent: synthetic_job("parent", 3, 2 * MIB, Phase::Running),
+            },
+        };
+        let mut output = Vec::new();
+        write_response(&mut output, &response, false).expect("write reuse response");
+        let text = String::from_utf8(output).expect("UTF-8 human output");
+        assert!(text.contains("reuse job parent"));
+        assert!(text.contains("running"));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! +--------+---------+----------------+----------------------+
 //! ```
 //!
-//! The magic is `b"ESCL"` and the only supported protocol version is `1`.
+//! The magic is `b"ESCL"` and the only supported protocol version is `2`.
 //! Any malformed, oversized or unsupported frame is rejected with an
 //! `io::ErrorKind::InvalidData` error; truncation or a clean peer shutdown surfaces as
 //! `io::ErrorKind::UnexpectedEof` from the standard read helpers.
@@ -22,7 +22,7 @@ use std::os::unix::net::UnixStream;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 const MAGIC: [u8; 4] = *b"ESCL";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HEADER_LEN: usize = 4 + 1 + 4;
 
 /// Serialize `value` as JSON and write one framed message to `stream`.

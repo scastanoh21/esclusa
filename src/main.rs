@@ -28,6 +28,35 @@ enum Action {
     Client(ClientCommand),
 }
 fn run() -> io::Result<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|s| s == "__gate") {
+        let fd = args
+            .next()
+            .and_then(|s| s.to_str()?.parse::<i32>().ok())
+            .filter(|&fd| fd >= 3)
+            .ok_or_else(|| io::Error::other("invalid gate"))?;
+        // Verify this inherited descriptor is a connected local stream before
+        // transferring ownership to the helper.
+        use std::os::fd::FromRawFd;
+        // SAFETY: dup only borrows a descriptor and returns a fresh owned one.
+        let copy = unsafe { libc::dup(fd) };
+        if copy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: copy belongs exclusively to this process.
+        let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(copy) };
+        if esclusa::ipc::authenticate(&socket)? != unsafe { libc::getppid() } as u32 {
+            return Err(io::Error::other("gate peer mismatch"));
+        }
+        // SAFETY: the original inherited descriptor is no longer needed.
+        unsafe { libc::close(fd) };
+        return match esclusa::runner::helper(socket, &args.collect::<Vec<_>>()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(127),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(126),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(125),
+            result => result.map(|()| 0),
+        };
+    }
     let cli = Cli::parse();
     match cli.command {
         Action::Daemon {

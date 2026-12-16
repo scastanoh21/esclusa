@@ -2,6 +2,16 @@
 //! A failed commit stops the loop so a partially acknowledged grant cannot be reused.
 use crate::protocol::{Job, Phase};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Deserialize)]
+pub struct Launch {
+    pub leader: crate::identity::Identity,
+    pub external: bool,
+    pub scoped: bool,
+    pub main_exit: Option<i32>,
+    pub oom: Option<bool>,
+}
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -18,6 +28,12 @@ pub struct Event {
 
 #[derive(Serialize, Deserialize)]
 pub struct State {
+    #[serde(default)]
+    pub launches: BTreeMap<u64, Launch>,
+    #[serde(default)]
+    pub recovered: Vec<u64>,
+    #[serde(default)]
+    pub nested: BTreeMap<String, u64>,
     version: u8,
     pub host: String,
     pub draining: bool,
@@ -35,6 +51,9 @@ impl State {
                 let mut key = [0u8; 16];
                 File::open("/dev/urandom")?.read_exact(&mut key)?;
                 Self {
+                    launches: BTreeMap::new(),
+                    recovered: vec![],
+                    nested: BTreeMap::new(),
                     version: 1,
                     host: format!("{:032x}", u128::from_be_bytes(key)),
                     draining: false,
@@ -58,7 +77,26 @@ impl State {
         for index in 0..state.jobs.len() {
             let phase = match state.jobs[index].phase {
                 Phase::Queued => Phase::Cancelled,
-                Phase::Running => Phase::Uncertain,
+                Phase::Running => {
+                    let ticket = state.jobs[index].ticket;
+                    match state.launches.get(&ticket) {
+                        Some(
+                            launch @ Launch {
+                                main_exit: Some(code),
+                                ..
+                            },
+                        ) if !launch.external
+                            && !launch.scoped
+                            && matches!(
+                                crate::identity::group_alive(&launch.leader),
+                                Ok(false)
+                            ) =>
+                        {
+                            Phase::Finished(*code)
+                        }
+                        _ => Phase::Uncertain,
+                    }
+                }
                 _ => continue,
             };
             state.record(index, phase);

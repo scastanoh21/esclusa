@@ -46,6 +46,22 @@ impl Drop for Host {
     }
 }
 impl Host {
+    fn restart(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.take().unwrap().join().unwrap().unwrap();
+        let path = self.dir.path().to_owned();
+        std::fs::remove_file(path.join("socket")).unwrap();
+        self.stop.store(false, Ordering::Release);
+        let flag = self.stop.clone();
+        self.worker = Some(thread::spawn(move || {
+            daemon::serve(&path, Fixed, 2048 << 20, &flag)
+        }));
+        let start = Instant::now();
+        while !self.dir.path().join("socket").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -119,6 +135,174 @@ fn finish(s: &mut UnixStream, ticket: u64) {
     )
     .unwrap();
     assert!(matches!(reply(s), Reply::Ok));
+}
+#[test]
+fn wrapper_forwards_term_to_its_own_synthetic_child() {
+    let h = Host::new();
+    let mut wrapper = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+        .current_dir(h.dir.path())
+        .env_clear()
+        .env("ESCLUSA_HOME", h.dir.path())
+        .args([
+            "run",
+            "--mib",
+            "1",
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap 'exit 42' TERM; : > ready; exec /bin/sleep 4",
+        ])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !h.dir.path().join("ready").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: this test owns the unreaped wrapper; no other PID is targeted.
+    assert_eq!(unsafe { libc::kill(wrapper.id() as i32, libc::SIGTERM) }, 0);
+    let code = wrapper.wait().unwrap().code();
+    assert!(matches!(code, Some(143 | 42)), "{code:?}");
+}
+
+#[test]
+fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
+    let mut h = Host::new();
+    let mut first = h.submit(1);
+    grant(&mut first, 1);
+    let host = h.call(Request::Status).host;
+    h.restart();
+    let old = h.call(Request::Submit {
+        id: "1".into(),
+        bytes: 1 << 20,
+    });
+    assert_eq!(host, old.host);
+    assert!(matches!(old.result,Reply::Job{job,..} if job.phase==Phase::Uncertain));
+    assert!(
+        matches!(h.call(Request::Plan{bytes:1}).result,Reply::Plan(d) if d.outcome==esclusa::policy::Outcome::Wait)
+    );
+    for (ticket, verified_stopped) in [(2, true), (1, false)] {
+        assert!(matches!(
+            h.call(Request::Recover {
+                id: "1".into(),
+                ticket,
+                verified_stopped
+            })
+            .result,
+            Reply::Error(_)
+        ));
+    }
+    let out = h.cli(&["recover", "1", "--ticket", "1", "--verified-stopped"]);
+    assert!(out.status.success(), "{out:?}");
+    let mut second = h.submit(2);
+    grant(&mut second, 2);
+    finish(&mut second, 2);
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(snapshot["recovered"], serde_json::json!([1]));
+}
+
+#[test]
+fn nested_membership_reuses_parent_and_rejects_upgrades() {
+    let h = Host::new();
+    for (id, mib, success) in [("outer", "1", true), ("other", "3", false)] {
+        let out = h.cli(&[
+            "run",
+            "--id",
+            id,
+            "--mib",
+            "2",
+            "--",
+            env!("CARGO_BIN_EXE_esclusa"),
+            "run",
+            "--mib",
+            mib,
+            "--",
+            "/bin/echo",
+            "nested",
+        ]);
+        assert_eq!(out.status.success(), success, "{out:?}");
+        if success {
+            assert_eq!(out.stdout, b"nested\n");
+        }
+    }
+    assert!(matches!(
+        h.call(Request::Status).result,
+        Reply::Status { total: 2, .. }
+    ));
+}
+
+#[test]
+fn descendants_hold_reservation_and_completed_id_does_not_repeat() {
+    let h = Host::new();
+    let args = [
+        "run",
+        "--id",
+        "tree",
+        "--mib",
+        "2",
+        "--",
+        "/bin/sh",
+        "-c",
+        "(sleep 0.3; printf done >> evidence) </dev/null >/dev/null 2>&1 & exit 17",
+    ];
+    for _ in 0..2 {
+        let out = h.cli(&args);
+        assert_eq!(out.status.code(), Some(17), "{out:?}");
+        assert_eq!(
+            std::fs::read(h.dir.path().join("evidence")).unwrap(),
+            b"done"
+        );
+    }
+}
+
+#[test]
+fn external_disconnect_retains_live_group_until_verified_recovery() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let h = Host::new();
+    let mut s = h.submit(1);
+    grant(&mut s, 1);
+    let mut child = Command::new("/bin/cat")
+        .process_group(0)
+        .current_dir(h.dir.path())
+        .env_clear()
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ipc::send(
+        &mut s,
+        &Request::Bind {
+            id: "1".into(),
+            ticket: 1,
+            pid: child.id(),
+            external: true,
+            scoped: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(reply(&mut s), Reply::Ok));
+    drop(s);
+    let start = Instant::now();
+    while !matches!(h.call(Request::Why{id:"1".into()}).result,Reply::Job{job,..} if job.phase==Phase::Uncertain)
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    let recover = || {
+        h.call(Request::Recover {
+            id: "1".into(),
+            ticket: 1,
+            verified_stopped: true,
+        })
+        .result
+    };
+    assert!(matches!(recover(), Reply::Error(_)));
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert!(
+        matches!(h.call(Request::Plan{bytes:1}).result,Reply::Plan(d) if d.outcome==esclusa::policy::Outcome::Wait)
+    );
+    assert!(matches!(recover(), Reply::Ok));
 }
 #[test]
 fn hundred_outstanding_requests_are_exclusive_and_fifo() {
