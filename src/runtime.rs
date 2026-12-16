@@ -7,6 +7,12 @@ use std::{
 };
 
 pub fn directory() -> io::Result<PathBuf> {
+    resolve(true)
+}
+pub fn existing_directory() -> io::Result<PathBuf> {
+    resolve(false)
+}
+fn resolve(create: bool) -> io::Result<PathBuf> {
     let dir = match std::env::var_os("ESCLUSA_HOME") {
         Some(value) => PathBuf::from(value),
         None => {
@@ -17,9 +23,11 @@ pub fn directory() -> io::Result<PathBuf> {
     if !dir.is_absolute() {
         return Err(io::Error::other("private directory must be absolute"));
     }
-    match DirBuilder::new().mode(0o700).create(&dir) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-        _ => {}
+    if create {
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
     }
     let meta = dir.symlink_metadata()?;
     // SAFETY: geteuid has no preconditions.

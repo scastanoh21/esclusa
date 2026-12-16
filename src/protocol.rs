@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
+    Read {
+        host: String,
+        query: crate::integration::Query,
+    },
     Bind {
         id: String,
         ticket: u64,
@@ -23,6 +27,8 @@ pub enum Request {
         verified_stopped: bool,
     },
     Submit {
+        #[serde(default)]
+        attribution: Option<crate::integration::Attribution>,
         id: String,
         bytes: u64,
     },
@@ -76,6 +82,7 @@ pub struct Response {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
+    Read(serde_json::Value),
     Reuse {
         parent: Job,
     },

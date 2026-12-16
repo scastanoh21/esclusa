@@ -2,6 +2,8 @@
 
 A Rust scheduler for memory-intensive commands launched by coding agents.
 
+See [agent integrations](docs/INTEGRATIONS.md) for Herdr, Orca, MCP and SSH, and the [shared skill](skills/esclusa/SKILL.md) for command scheduling.
+
 Each execution host owns its queue. A Mac running Herdr schedules its own builds. A Linux VPS schedules its own builds. An SSH client can inspect the remote queue without reserving local RAM. Editing and ordinary shell work stay independent.
 
 ## Local workflow

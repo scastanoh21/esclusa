@@ -38,6 +38,64 @@ fn respond(socket: &mut UnixStream, host: &str, result: Reply) -> bool {
 }
 
 impl Queue {
+    fn read_only(&self, host: &str, query: crate::integration::Query) -> Reply {
+        use crate::integration::Query;
+        use serde_json::json;
+        if host != self.state.host {
+            return Reply::Error("host mismatch".into());
+        }
+        let jobs = &self.state.jobs;
+        let summary = |j: &crate::protocol::Job| {
+            json!({
+                "ticket":j.ticket,"phase":j.phase,"bytes":j.bytes,
+                "source":self.state.attributions.get(&j.ticket).map(|a|a.source),
+            })
+        };
+        Reply::Read(match query {
+            Query::Status => {
+                let active: Vec<_> = jobs
+                    .iter()
+                    .filter(|j| {
+                        matches!(j.phase, Phase::Running | Phase::Queued | Phase::Uncertain)
+                    })
+                    .map(summary)
+                    .collect();
+                json!({"host":host,"draining":self.state.draining,"jobs":active,"total":jobs.len()})
+            }
+            Query::Why { ticket } => {
+                let Some(j) = jobs.iter().find(|j| j.ticket == ticket) else {
+                    return Reply::Error("unknown ticket".into());
+                };
+                let decision = (j.phase == Phase::Queued).then(|| self.decision(j.bytes, j.ticket));
+                let launch = self.state.launches.get(&ticket);
+                json!({"host":host,"job":summary(j),"decision":decision,
+                    "external":launch.map(|l|l.external),"oom":launch.and_then(|l|l.oom),
+                    "main_exit":launch.and_then(|l|l.main_exit),"scoped":launch.map(|l|l.scoped)})
+            }
+            Query::Plan { profile } => {
+                let mib = match profile.as_str() {
+                    "cargo" | "rustc" => 5120,
+                    "docker" => 6144,
+                    _ => return Reply::Error("unknown profile".into()),
+                };
+                json!({"host":host,"profile":profile,"decision":self.decision(mib<<20,u64::MAX)})
+            }
+            Query::Events { after, limit } => {
+                if !(1..=100).contains(&limit) || after > self.state.events.len() as u64 {
+                    return Reply::Error("invalid cursor".into());
+                }
+                let events: Vec<_> = self
+                    .state
+                    .events
+                    .iter()
+                    .skip(after as usize)
+                    .take(limit.into())
+                    .collect();
+                let next = events.last().map_or(after, |e| e.seq);
+                json!({"host":host,"events":events,"next":next})
+            }
+        })
+    }
     fn decision(&self, bytes: u64, ticket: u64) -> Decision {
         let jobs = &self.state.jobs;
         let active: Vec<_> = jobs
@@ -81,8 +139,14 @@ impl Queue {
     fn handle(&mut self, mut socket: UnixStream, peer: u32, request: Request) -> io::Result<()> {
         let jobs = &self.state.jobs;
         let reply = match request {
-            Request::Submit { id, bytes } => {
-                if bytes == 0
+            Request::Read { host, query } => self.read_only(&host, query),
+            Request::Submit {
+                id,
+                bytes,
+                attribution,
+            } => {
+                if attribution.as_ref().is_some_and(|a| !a.valid())
+                    || bytes == 0
                     || id.is_empty()
                     || id.len() > 64
                     || !id
@@ -116,6 +180,9 @@ impl Queue {
                 } else if self.state.draining || self.streams.len() >= 160 {
                     Reply::Error("admission paused or queue full".into())
                 } else {
+                    if let Some(a) = attribution {
+                        self.state.attributions.insert(jobs.len() as u64 + 1, a);
+                    }
                     let i = self.state.enqueue(id, bytes)?;
                     if respond(
                         &mut socket,

@@ -1,7 +1,10 @@
 pub mod client;
+pub mod context;
 pub mod daemon;
 pub mod identity;
+pub mod integration;
 pub mod ipc;
+pub mod mcp;
 pub mod platform;
 pub mod policy;
 pub mod protocol;

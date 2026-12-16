@@ -430,6 +430,9 @@ trait ScopeHandle {
 }
 
 trait ExecutionEnvironment {
+    fn attribution(&self) -> Option<crate::integration::Attribution> {
+        None
+    }
     fn prepare(&self, argv: &[OsString]) -> io::Result<Box<dyn GatedChild>>;
     fn inspect(&self, pid: u32) -> io::Result<Option<Identity>>;
     fn attach_scope(&self, pid: u32, bytes: u64) -> io::Result<Box<dyn ScopeHandle>>;
@@ -477,6 +480,9 @@ impl ScopeHandle for SystemScope {
 }
 
 impl ExecutionEnvironment for SystemEnvironment {
+    fn attribution(&self) -> Option<crate::integration::Attribution> {
+        Some(crate::context::detect())
+    }
     fn prepare(&self, argv: &[OsString]) -> io::Result<Box<dyn GatedChild>> {
         Ok(Box::new(SystemGated(Some(crate::runner::prepare(argv)?))))
     }
@@ -696,8 +702,10 @@ where
     F: FnOnce(&[OsString]) -> io::Result<i32>,
 {
     ensure_job_id(id)?;
+    let attribution = env.attribution();
     let mut connection = Connection::open(path)?;
     let submitted = connection.exchange(Request::Submit {
+        attribution,
         id: id.to_owned(),
         bytes,
     })?;
@@ -904,6 +912,7 @@ fn write_response(out: &mut impl Write, response: &Response, json: bool) -> io::
         }
         Reply::Plan(decision) => write_decision(out, decision)?,
         Reply::Ok => writeln!(out, "ok")?,
+        Reply::Read(value) => writeln!(out, "{value}")?,
         Reply::Error(message) => writeln!(out, "error: {message}")?,
     }
     Ok(())
@@ -1026,6 +1035,7 @@ mod tests {
             Request::Submit {
                 id: request_id,
                 bytes: request_bytes,
+                ..
             } => {
                 assert_eq!(request_id, id);
                 assert_eq!(request_bytes, bytes);
@@ -1368,6 +1378,7 @@ mod tests {
                 Request::Submit {
                     id: request_id,
                     bytes: request_bytes,
+                    ..
                 } => {
                     assert_eq!(request_id, id);
                     assert_eq!(request_bytes, bytes);
@@ -2022,6 +2033,7 @@ mod tests {
                 Request::Submit {
                     id,
                     bytes: request_bytes,
+                    ..
                 } => {
                     assert_eq!(id, child_id);
                     assert_eq!(request_bytes, bytes);
@@ -2065,6 +2077,7 @@ mod tests {
                 Request::Submit {
                     id,
                     bytes: request_bytes,
+                    ..
                 } => {
                     assert_eq!(id, child_id);
                     assert_eq!(request_bytes, bytes);

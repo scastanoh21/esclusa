@@ -29,6 +29,8 @@ pub struct Event {
 #[derive(Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
+    pub attributions: BTreeMap<u64, crate::integration::Attribution>,
+    #[serde(default)]
     pub launches: BTreeMap<u64, Launch>,
     #[serde(default)]
     pub recovered: Vec<u64>,
@@ -51,6 +53,7 @@ impl State {
                 let mut key = [0u8; 16];
                 File::open("/dev/urandom")?.read_exact(&mut key)?;
                 Self {
+                    attributions: BTreeMap::new(),
                     launches: BTreeMap::new(),
                     recovered: vec![],
                     nested: BTreeMap::new(),

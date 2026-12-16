@@ -93,6 +93,7 @@ impl Host {
     }
     fn submit(&self, i: u64) -> UnixStream {
         let mut s = self.send(Request::Submit {
+            attribution: None,
             id: i.to_string(),
             bytes: 1 << 20,
         });
@@ -103,11 +104,87 @@ impl Host {
         Command::new(env!("CARGO_BIN_EXE_esclusa"))
             .current_dir(self.dir.path())
             .env_clear()
+            .env("ORCA_CLI_COMMAND", "")
             .env("ESCLUSA_HOME", self.dir.path())
             .args(args)
             .output()
             .unwrap()
     }
+}
+#[test]
+fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
+    use serde_json::{Value, json};
+    use std::{io::Write, process::Stdio};
+    let h = Host::new();
+    let host = h.call(Request::Status).host;
+    let mut socket = h.send(Request::Submit {
+        attribution: Some(esclusa::integration::Attribution {
+            source: esclusa::integration::Source::HerdrCore,
+            terminal: Some("a".repeat(32)),
+            workspace: None,
+            parent: None,
+            degraded: false,
+        }),
+        id: "privateFixture".into(),
+        bytes: 1 << 20,
+    });
+    assert!(matches!(reply(&mut socket), Reply::Queued(_)));
+    drop(socket);
+    let start = Instant::now();
+    while !matches!(h.call(Request::Why{id:"privateFixture".into()}).result,Reply::Job{job,..} if job.phase==Phase::Cancelled)
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    let before = std::fs::read(h.dir.path().join("state.json")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+        .args(["mcp", "--host", &host])
+        .env_clear()
+        .env("ESCLUSA_HOME", h.dir.path())
+        .current_dir(h.dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for (id, (name, args)) in [
+        ("events", json!({"host":host,"limit":1})),
+        ("events", json!({"host":host,"after":1})),
+        ("events", json!({"host":host,"after":2})),
+        ("why", json!({"host":host,"ticket":1})),
+        ("status", json!({"host":"wrong"})),
+        ("cancel", json!({"host":host,"ticket":1})),
+        ("plan", json!({"host":host,"profile":"cargo"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writeln!(input,"{}",json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let raw = String::from_utf8(output.stdout).unwrap();
+    assert!(!raw.contains("privateFixture") && !raw.contains(&"a".repeat(32)));
+    let replies: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let value = |i: usize| {
+        serde_json::from_str::<Value>(replies[i]["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(value(0)["next"], 1);
+    assert_eq!(value(1)["events"][0]["seq"], 2);
+    assert_eq!(value(2)["events"], json!([]));
+    assert_eq!(value(3)["job"]["source"], "HerdrCore");
+    for i in [4, 5] {
+        assert!(replies[i]["error"].is_object());
+    }
+    assert_eq!(value(6)["decision"]["outcome"], "Grant");
+    assert_eq!(
+        before,
+        std::fs::read(h.dir.path().join("state.json")).unwrap()
+    );
 }
 fn reply(s: &mut UnixStream) -> Reply {
     ipc::receive::<Response>(s).unwrap().result
@@ -173,6 +250,7 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
     let host = h.call(Request::Status).host;
     h.restart();
     let old = h.call(Request::Submit {
+        attribution: None,
         id: "1".into(),
         bytes: 1 << 20,
     });

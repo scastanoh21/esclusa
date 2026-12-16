@@ -17,6 +17,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Serve read-only local queries over MCP stdio for one pinned host.
+    Mcp {
+        #[arg(long)]
+        host: String,
+    },
     /// Serve this user's queue in the foreground.
     Daemon {
         #[arg(long, default_value_t = 2048)]
@@ -59,6 +64,38 @@ fn run() -> io::Result<i32> {
     }
     let cli = Cli::parse();
     match cli.command {
+        Action::Mcp { host } => {
+            use esclusa::{
+                ipc, mcp,
+                protocol::{Reply, Request, Response},
+            };
+            if host.len() != 32 || !host.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::other("expected host ID from status --json"));
+            }
+            let path = runtime::existing_directory()?.join("socket");
+            mcp::serve(io::stdin().lock(), io::stdout().lock(), &host, |query| {
+                let mut stream = std::os::unix::net::UnixStream::connect(&path)?;
+                ipc::authenticate(&stream)?;
+                let timeout = Some(std::time::Duration::from_secs(3));
+                stream.set_read_timeout(timeout)?;
+                stream.set_write_timeout(timeout)?;
+                ipc::send(
+                    &mut stream,
+                    &Request::Read {
+                        host: host.clone(),
+                        query,
+                    },
+                )?;
+                let response: Response = ipc::receive(&mut stream)?;
+                if response.host == host
+                    && let Reply::Read(value) = response.result
+                {
+                    return Ok(value);
+                }
+                Err(io::Error::other("read unavailable"))
+            })?;
+            Ok(0)
+        }
         Action::Daemon {
             margin_mib,
             swap_floor_mib,
