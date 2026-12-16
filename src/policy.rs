@@ -1,0 +1,61 @@
+//! Pure host-local admission contract. All sizes in bytes, all times monotonic.
+mod decision;
+pub use decision::decide;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub measured_ms: u64,
+    pub total: u64,
+    pub available: u64,
+    /// Minimum remaining capacity across constrained ancestors.
+    pub ancestor_free: Option<u64>,
+    pub pressure_closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    pub requested: u64,
+    pub resident: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Input<'a> {
+    pub now_ms: u64,
+    pub max_age_ms: u64,
+    pub sample: Option<Sample>,
+    pub margin: u64,
+    pub active: &'a [Reservation],
+    pub max_active: usize,
+    pub head_ticket: u64,
+    pub ticket: u64,
+    /// Zero means an ordinary command.
+    pub requested: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Bypass,
+    Reject,
+    Wait,
+    Grant,
+}
+
+/// Report all applicable blockers in declaration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    MissingSample,
+    StaleSample,
+    Impossible,
+    Pressure,
+    BehindHead,
+    AtCapacity,
+    InsufficientMemory,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub outcome: Outcome,
+    pub reasons: Vec<Reason>,
+    pub pending_growth: u64,
+    pub budget: u64,
+}

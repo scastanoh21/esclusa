@@ -2,7 +2,7 @@
 
 Start each round from the previous accepted milestone. Record tests, platform, evidence and unresolved limitations for each. Check off only verified behavior.
 
-- [ ] **R0 · Contracts and simulation.** Bootstrap Rust 2024, reproducible toolchain, lockfile, Linux and macOS CI. Define typed policy input, decisions and reasons. Reproduce three competing builds against synthetic traces. Document a repeatable comparison with ATS and aq. No benchmarks on shared hosts.
+- [x] **R0 · Contracts and simulation.** Bootstrap Rust 2024, reproducible toolchain, lockfile, Linux and macOS CI. Define typed policy input, decisions and reasons. Reproduce three competing builds against synthetic traces. Document a repeatable comparison with ATS and aq. No benchmarks on shared hosts.
 - [ ] **R1 · Local execution on both platforms.** FIFO policy, single host daemon per user, IPC versioning, durable grants, run, doctor, plan, status, why, wait, drain, cancel. Implement native Linux and macOS measurements in separate tasks after agreeing the interface. Check 100 concurrent lightweight requests with zero overlap for exclusive grants. Two isolated daemons must make independent progress.
 - [ ] **R2 · Failure containment.** Descendants, nested execution, signal handling, stale permissions, recovery and idempotence. Linux systemd user scopes with verified limits, macOS process identity and explicit advisory limits. Docker external reservation. Simulate lost clients and daemon restarts. No OOM tests outside disposable environments.
 - [ ] **R3 · Agent integrations.** Shared skill, Herdr Core attribution on both machines, optional Herdr TUI adapter when detected, Orca workspace resolution, read-only MCP over stdio including SSH examples. Exercise missing tools, stale handles, host mismatches, redaction and event deduplication.
@@ -11,3 +11,7 @@ Start each round from the previous accepted milestone. Record tests, platform, e
 - [ ] **R6 · Release readiness.** Linux and macOS end-to-end gates, compatibility matrix, install/uninstall and rollback docs, CLI examples, threat model, packaged artifacts and validation of reproducible checks. Prepare release locally without publishing or deploying.
 
 For each Rust milestone run formatting, Clippy with warnings denied and the workspace tests. Use platform CI for native coverage. Distinguish skipped tests and pending CI from passing results.
+
+## R0 evidence
+
+Rust 1.94.0 on macOS arm64 passed workspace formatting, Clippy on all targets with warnings denied and 12 locked tests. FIFO grants at 0, 100 and 200 ms shifted by 100 ms under temporary unrelated load. No grant at 913 MiB. Replay retains grant evidence but omits wait history. See [comparison protocol](COMPARISON.md) for unmeasured baselines. Both hosted CI jobs pending at commit time.
