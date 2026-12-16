@@ -260,6 +260,27 @@ impl Queue {
                     .diagnostics
                     .iter()
                     .map(|s| s.to_string())
+                    .chain([format!("protected={} MiB", self.margin >> 20)])
+                    .chain(self.reading.sample.into_iter().flat_map(|sample| {
+                        let age = (self.start.elapsed().as_millis() as u64)
+                            .saturating_sub(sample.measured_ms);
+                        [
+                            format!("sample_age={age} ms"),
+                            format!(
+                                "pressure={}",
+                                if sample.pressure_closed {
+                                    "closed"
+                                } else {
+                                    "open"
+                                }
+                            ),
+                            sample
+                                .ancestor_free
+                                .map_or("ancestor_limit=none".into(), |bytes| {
+                                    format!("ancestor_free={} MiB", bytes >> 20)
+                                }),
+                        ]
+                    }))
                     .chain(std::iter::once(if cfg!(target_os = "macos") {
                         "limits_advisory".into()
                     } else {

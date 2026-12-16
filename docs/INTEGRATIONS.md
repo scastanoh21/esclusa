@@ -34,3 +34,16 @@ cd -- "${destination:?}" &&
 ```
 
 Check for local modifications in that checkout when the build requires a clean revision. On transport failure, inspect the same scheduler and request before deciding how to proceed. MCP cannot execute a command, cancel a job or confirm that an external builder has stopped.
+
+## Adapter coverage
+
+Run `cargo test --locked --test local shell_adapters -- --nocapture`. The fixture selects temporary shims from a PATH entry containing spaces and uses an isolated daemon with synthetic memory. It tests each available shell separately. An absent shell prints a skip message. The fixture emulates an activated mise PATH without modifying a real installation.
+
+On macOS arm64 both Bash and Zsh scheduled two of two heavy outer calls (Cargo build and Docker with a global debug flag). Each nested rustc invocation reused its parent grant. Version and metadata calls generated zero reservations. Empty arguments, spaces, a literal wildcard, a trailing flag, stderr, exit 27, existing aliases and functions, and cleanup were checked. This covers the named cases only.
+
+| Shell | Direct version | Wrapped version | Added time | Scheduled build with nested call |
+| --- | ---: | ---: | ---: | ---: |
+| Bash | 6.14 ms | 8.69 ms | 2.55 ms | 604 ms |
+| Zsh | 6.36 ms | 9.94 ms | 3.58 ms | 550 ms |
+
+These are individual wall-clock observations from the debug integration test. The version paths each had one warm-up. Timings include shell startup, function loading where applicable and synthetic executable startup. The scheduled path also includes context discovery, durable writes and a second invocation. No real compilation or Docker workload ran in the fixture. The timings are unsuitable as production latency targets.

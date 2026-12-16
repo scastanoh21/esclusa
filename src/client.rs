@@ -285,13 +285,7 @@ fn is_external_build(argv: &[OsString]) -> bool {
     if name != OsStr::new("docker") {
         return false;
     }
-    match argv.get(1) {
-        Some(subcommand) => {
-            let subcommand = subcommand.as_os_str();
-            subcommand == OsStr::new("build") || subcommand == OsStr::new("buildx")
-        }
-        None => false,
-    }
+    crate::adapters::docker_is_expensive(&argv[1..])
 }
 
 fn estimate_bytes(argv: &[OsString]) -> u64 {

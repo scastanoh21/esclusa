@@ -17,6 +17,16 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Explore this host's queue and blockers in a read-only terminal.
+    Dashboard,
+    /// Print opt-in shell functions for bash or zsh.
+    Adapters { shell: String },
+    /// Dispatch an invocation from an opt-in shell function.
+    Adapt {
+        tool: String,
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Serve read-only local queries over MCP stdio for one pinned host.
     Mcp {
         #[arg(long)]
@@ -64,6 +74,24 @@ fn run() -> io::Result<i32> {
     }
     let cli = Cli::parse();
     match cli.command {
+        Action::Dashboard => {
+            let path = runtime::existing_directory()?.join("socket");
+            esclusa::dashboard::run(|request| {
+                let mut stream = std::os::unix::net::UnixStream::connect(&path)?;
+                esclusa::ipc::authenticate(&stream)?;
+                let timeout = Some(std::time::Duration::from_secs(3));
+                stream.set_read_timeout(timeout)?;
+                stream.set_write_timeout(timeout)?;
+                esclusa::ipc::send(&mut stream, &request)?;
+                esclusa::ipc::receive(&mut stream)
+            })?;
+            Ok(0)
+        }
+        Action::Adapters { shell } => {
+            print!("{}", esclusa::adapters::script(&shell)?);
+            Ok(0)
+        }
+        Action::Adapt { tool, args } => esclusa::adapters::execute(&tool, args),
         Action::Mcp { host } => {
             use esclusa::{
                 ipc, mcp,

@@ -21,6 +21,14 @@ esclusa why E43
 
 Use `run --mib N -- command ...` for explicit reservations. Ordinary commands bypass the daemon. `doctor` shows degraded measurements. `drain` pauses admissions, `resume` reopens them, `cancel E43` removes a queued request and `wait E43` returns the terminal status. IDs are retained, so use a new ID for new work. Status includes active work and up to 32 recent terminal jobs.
 
+## Terminal dashboard and shell adapters
+
+Open `esclusa dashboard` in an interactive terminal. Use ↑ and ↓ to select a job, Page Up and Page Down to scroll diagnostics, and q or Esc to leave. The view pins the host on first refresh and only reads status, doctor and why. For scripts use `esclusa status --json`.
+
+To opt in for the current session, activate mise first, ensure Esclusa is on PATH and review the generated functions with `esclusa adapters bash` or `esclusa adapters zsh`. In Bash use `source <(esclusa adapters bash)`. In Zsh use `source <(esclusa adapters zsh)`. Run `esclusa_adapters_cleanup` to remove the installed wrappers. No startup files are modified.
+
+The functions schedule common Cargo builds, tests, checks, Clippy, run, bench, doc and rustc subcommands, compiler inputs and Docker build or buildx build. Informational commands go directly to the PATH executable. Existing functions and aliases take precedence. Calls from subprocesses, absolute paths, custom aliases, `command cargo` and other unrecognized forms can bypass the functions. Use explicit `esclusa run` where coverage matters. The [adapter checks](docs/INTEGRATIONS.md#adapter-coverage) describe the measured scope.
+
 ## Dry-run calibration
 
 Label a scheduled build with `esclusa run --mode cold -- cargo build` or `esclusa run --mode incremental -- cargo build`. Choose the mode from the actual cache state. Unlabelled runs leave calibration unchanged. Use `esclusa estimate cargo --mode cold --json` to see the fixed and predicted decisions on the same host. MCP plan returns both sets of estimates alongside the fixed decision.

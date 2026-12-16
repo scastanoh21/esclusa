@@ -57,7 +57,7 @@ impl Host {
             daemon::serve(&path, Fixed, 2048 << 20, &flag)
         }));
         let start = Instant::now();
-        while !self.dir.path().join("socket").exists() {
+        while UnixStream::connect(self.dir.path().join("socket")).is_err() {
             assert!(start.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(5));
         }
@@ -111,6 +111,125 @@ impl Host {
             .unwrap()
     }
 }
+#[test]
+fn noninteractive_dashboard_and_recursive_heavy_shim_fail_closed() {
+    let h = Host::new();
+    let out = h.cli(&["dashboard"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("interactive terminal"));
+    let path = h.dir.path();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_esclusa"), path.join("cargo")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+        .current_dir(path)
+        .env_clear()
+        .env("ESCLUSA_HOME", path)
+        .env("PATH", path)
+        .args(["adapt", "cargo", "--", "build"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(matches!(
+        h.call(Request::Status).result,
+        Reply::Status { total: 0, .. }
+    ));
+}
+
+#[test]
+fn shell_adapters_preserve_shims_arguments_and_nested_ownership() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+    };
+    for shell in ["bash", "zsh"] {
+        let binary = format!("/bin/{shell}");
+        if !Path::new(&binary).exists() {
+            eprintln!("skipped {shell} shell fixture (executable unavailable)");
+            continue;
+        }
+        let h = Host::new();
+        let root = h.dir.path();
+        let shims = root.join("mise shims");
+        fs::create_dir(&shims).unwrap();
+        symlink(env!("CARGO_BIN_EXE_esclusa"), shims.join("esclusa")).unwrap();
+        for tool in ["cargo", "rustc", "docker"] {
+            let file = shims.join(tool);
+            fs::write(
+                &file,
+                r#"#!/bin/sh
+test "$MISE_FIXTURE" = active || exit 91
+test -f ./wrappers || exit 92
+case "$1" in
+  build) esclusa adapt rustc -- nested.rs || exit 93 ;;
+  metadata) printf 'fixture-error' >&2; exit 27 ;;
+esac
+printf '<%s>' "$@"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let script = h.cli(&["adapters", shell]);
+        assert!(script.status.success());
+        fs::write(root.join("wrappers"), script.stdout).unwrap();
+        let run = |script: &str| {
+            let now = Instant::now();
+            let result = Command::new(&binary)
+                .arg("-f")
+                .arg("-c")
+                .arg(script)
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", &shims)
+                .env("HOME", root)
+                .env("ESCLUSA_HOME", root)
+                .env("MISE_FIXTURE", "active")
+                .output()
+                .unwrap();
+            (result, now.elapsed())
+        };
+        assert!(run("cargo --version").0.status.success());
+        assert!(run(". ./wrappers && cargo --version").0.status.success());
+        let (direct, baseline) = run("cargo --version");
+        let (wrapped, bypass) = run(". ./wrappers && cargo --version");
+        assert_eq!(direct.stdout, b"<--version>");
+        assert_eq!(wrapped.stdout, direct.stdout);
+        assert!(wrapped.status.success(), "{wrapped:?}");
+        let (error, _) = run(". ./wrappers && cargo metadata");
+        assert_eq!(error.status.code(), Some(27));
+        assert_eq!(error.stderr, b"fixture-error");
+        let (alias, _) = run("alias docker='printf untouched'; . ./wrappers && alias docker");
+        assert!(
+            String::from_utf8_lossy(&alias.stdout).contains("untouched"),
+            "{alias:?}"
+        );
+        let (nested, scheduled) =
+            run(r#". ./wrappers && cargo build "two words" "" '*' -- --json"#);
+        assert!(nested.status.success(), "{nested:?}");
+        assert_eq!(
+            nested.stdout,
+            b"<nested.rs><build><two words><><*><--><--json>"
+        );
+        let (docker, _) = run(". ./wrappers && docker -D build .");
+        assert!(docker.status.success(), "{docker:?}");
+        let (clean, _) = run(
+            "rustc() { printf kept; }; . ./wrappers && esclusa_adapters_cleanup && rustc && cargo test",
+        );
+        assert_eq!(clean.stdout, b"kept<test>", "{clean:?}");
+        assert!(matches!(
+            h.call(Request::Status).result,
+            Reply::Status { total: 2, .. }
+        ));
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
+        assert_eq!(state["nested"].as_object().unwrap().len(), 1);
+        assert_eq!(state["launches"]["2"]["external"], true);
+        eprintln!(
+            "{shell} direct={baseline:?} adapter={bypass:?} scheduled_with_nested={scheduled:?}"
+        );
+    }
+}
+
 #[test]
 fn estimates_survive_restart_and_never_change_fixed_admission() {
     let mut h = Host::new();

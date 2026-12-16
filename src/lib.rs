@@ -1,7 +1,9 @@
+pub mod adapters;
 pub mod calibration;
 pub mod client;
 pub mod context;
 pub mod daemon;
+pub mod dashboard;
 pub mod identity;
 pub mod integration;
 pub mod ipc;
