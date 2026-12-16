@@ -21,6 +21,12 @@ esclusa why E43
 
 Use `run --mib N -- command ...` for explicit reservations. Ordinary commands bypass the daemon. `doctor` shows degraded measurements. `drain` pauses admissions, `resume` reopens them, `cancel E43` removes a queued request and `wait E43` returns the terminal status. IDs are retained, so use a new ID for new work. Status includes active work and up to 32 recent terminal jobs.
 
+## Dry-run calibration
+
+Label a scheduled build with `esclusa run --mode cold -- cargo build` or `esclusa run --mode incremental -- cargo build`. Choose the mode from the actual cache state. Unlabelled runs leave calibration unchanged. Use `esclusa estimate cargo --mode cold --json` to see the fixed and predicted decisions on the same host. MCP plan returns both sets of estimates alongside the fixed decision.
+
+The daemon retains the latest 32 successful measurements per tool and mode. Cargo and rustc use the kernel's peak RSS from waiting on the main child. This can miss concurrent memory across descendants. Docker stays on its fixed estimate because the CLI footprint excludes the external builder. With fewer than three observations the estimate uses the fixed baseline. Afterwards it uses the 90th percentile plus 20% and the median duration. Predictions never authorize execution.
+
 ## Containment and recovery
 
 Update the daemon and CLI together for protocol v2. A scheduled client prepares a separate process group and waits for the daemon to persist the launch identity before releasing the command. Admission expires if the client fails to register the child within ten seconds. A nested request must fit the verified parent reservation. Shell commands that deliberately leave the group may escape tracking.

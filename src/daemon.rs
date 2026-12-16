@@ -18,6 +18,7 @@ use std::{
 };
 
 struct Queue {
+    observations: BTreeMap<usize, crate::calibration::Observation>,
     state: State,
     streams: BTreeMap<usize, UnixStream>,
     reading: Reading,
@@ -73,12 +74,17 @@ impl Queue {
                     "main_exit":launch.and_then(|l|l.main_exit),"scoped":launch.map(|l|l.scoped)})
             }
             Query::Plan { profile } => {
-                let mib = match profile.as_str() {
-                    "cargo" | "rustc" => 5120,
-                    "docker" => 6144,
+                use crate::calibration::{Mode, Profile};
+                let key = match profile.as_str() {
+                    "cargo" => Profile::Cargo,
+                    "rustc" => Profile::Rustc,
+                    "docker" => Profile::Docker,
                     _ => return Reply::Error("unknown profile".into()),
                 };
-                json!({"host":host,"profile":profile,"decision":self.decision(mib<<20,u64::MAX)})
+                let cold = self.state.history.estimate(key, Mode::Cold);
+                let incremental = self.state.history.estimate(key, Mode::Incremental);
+                json!({"host":host,"profile":profile,"decision":self.decision(cold.fixed_bytes,u64::MAX),
+                    "adaptive":false,"cold":cold,"incremental":incremental})
             }
             Query::Events { after, limit } => {
                 if !(1..=100).contains(&limit) || after > self.state.events.len() as u64 {
@@ -139,6 +145,14 @@ impl Queue {
     fn handle(&mut self, mut socket: UnixStream, peer: u32, request: Request) -> io::Result<()> {
         let jobs = &self.state.jobs;
         let reply = match request {
+            Request::Estimate { profile, mode } => {
+                let estimate = self.state.history.estimate(profile, mode);
+                Reply::Read(
+                    serde_json::json!({"profile":profile,"mode":mode,"estimate":estimate,
+                    "adaptive":false,"fixed":self.decision(estimate.fixed_bytes,u64::MAX),
+                    "dry_run":self.decision(estimate.predicted_bytes,u64::MAX)}),
+                )
+            }
             Request::Read { host, query } => self.read_only(&host, query),
             Request::Submit {
                 id,
@@ -379,6 +393,7 @@ impl Queue {
                     }
                 }
                 if let Some(Request::MainExit {
+                    observation,
                     id,
                     ticket,
                     code,
@@ -391,6 +406,14 @@ impl Queue {
                 {
                     launch.main_exit = Some(*code);
                     launch.oom = *oom;
+                    if *code == 0
+                        && !launch.external
+                        && *oom != Some(true)
+                        && let Some(sample) = observation
+                        && sample.profile != crate::calibration::Profile::Docker
+                    {
+                        self.observations.insert(i, *sample);
+                    }
                     self.state.save()?;
                     respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
                     continue;
@@ -410,6 +433,14 @@ impl Queue {
                     } else {
                         Phase::Finished(code)
                     };
+                    if let Some(sample) = self.observations.remove(&i) {
+                        self.state.history.observe(
+                            sample.profile,
+                            sample.mode,
+                            sample.peak_bytes,
+                            sample.duration_ms,
+                        );
+                    }
                     self.state.transition(i, phase)?;
                     respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
                 } else {
@@ -417,6 +448,7 @@ impl Queue {
                 }
                 self.streams.remove(&i);
                 self.issued.remove(&i);
+                self.observations.remove(&i);
             } else if !ipc::connected(stream).unwrap_or(false) {
                 self.state.transition(i, Phase::Cancelled)?;
                 self.streams.remove(&i);
@@ -509,6 +541,7 @@ pub fn serve(
     listener.set_nonblocking(true)?;
     let start = Instant::now();
     let mut queue = Queue {
+        observations: BTreeMap::new(),
         state: State::open(dir)?,
         streams: BTreeMap::new(),
         issued: BTreeMap::new(),
@@ -544,6 +577,7 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            observations: BTreeMap::new(),
             state,
             streams: BTreeMap::from([(index, server)]),
             issued: BTreeMap::from([(index, Instant::now() - Duration::from_secs(11))]),

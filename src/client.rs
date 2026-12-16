@@ -5,6 +5,7 @@
 //! submission through the final `Finish` acknowledgement so that a grant can
 //! never be executed twice.
 
+use crate::calibration::{Mode, Observation, Profile};
 use crate::identity::Identity;
 use crate::ipc;
 use crate::protocol::{Job, Phase, Reply, Request, Response};
@@ -29,8 +30,18 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(2);
 /// flattens this enum into its top-level command.
 #[derive(Debug, Subcommand)]
 pub enum ClientCommand {
+    /// Compare a host estimate with the fixed reservation, without launching.
+    Estimate {
+        #[arg(value_enum)]
+        profile: Profile,
+        #[arg(long, value_enum)]
+        mode: Mode,
+    },
     /// Submit a command to the local scheduler.
     Run {
+        /// Label a successful Cargo or rustc run for dry-run estimates.
+        #[arg(long, value_enum)]
+        mode: Option<Mode>,
         /// Optional job id (alphanumeric, dash or underscore, 1..64 bytes).
         #[arg(long, value_parser = parse_job_id)]
         id: Option<String>,
@@ -95,9 +106,17 @@ pub enum ClientCommand {
 /// daemon host always included. `run` keeps stdout and stderr free of client
 /// protocol output so the child owns them, and returns the child status.
 pub fn execute(command: ClientCommand, json: bool) -> io::Result<i32> {
-    execute_with(command, json, &SystemEnvironment, launch_command, || {
-        Ok(crate::runtime::directory()?.join("socket"))
-    })
+    let mode = match &command {
+        ClientCommand::Run { mode, .. } => *mode,
+        _ => None,
+    };
+    execute_with(
+        command,
+        json,
+        &SystemEnvironment(mode),
+        launch_command,
+        || Ok(crate::runtime::directory()?.join("socket")),
+    )
 }
 
 fn execute_with<E, F, S>(
@@ -113,7 +132,11 @@ where
     S: FnOnce() -> io::Result<PathBuf>,
 {
     match command {
+        ClientCommand::Estimate { profile, mode } => {
+            control(&socket_path()?, Request::Estimate { profile, mode }, json)
+        }
         ClientCommand::Run {
+            mode: _,
             id,
             mib,
             scope,
@@ -421,6 +444,9 @@ trait GatedChild {
 }
 
 trait RunningChild {
+    fn peak_bytes(&self) -> Option<u64> {
+        None
+    }
     fn wait_main(&mut self) -> io::Result<i32>;
 }
 
@@ -430,6 +456,9 @@ trait ScopeHandle {
 }
 
 trait ExecutionEnvironment {
+    fn mode(&self) -> Option<Mode> {
+        None
+    }
     fn attribution(&self) -> Option<crate::integration::Attribution> {
         None
     }
@@ -440,7 +469,7 @@ trait ExecutionEnvironment {
     fn sleep(&self, duration: Duration);
 }
 
-struct SystemEnvironment;
+struct SystemEnvironment(Option<Mode>);
 
 struct SystemGated(Option<crate::runner::Gated>);
 
@@ -462,6 +491,9 @@ impl GatedChild for SystemGated {
 struct SystemRunning(crate::runner::Running);
 
 impl RunningChild for SystemRunning {
+    fn peak_bytes(&self) -> Option<u64> {
+        self.0.peak_bytes()
+    }
     fn wait_main(&mut self) -> io::Result<i32> {
         self.0.wait_main()
     }
@@ -480,6 +512,9 @@ impl ScopeHandle for SystemScope {
 }
 
 impl ExecutionEnvironment for SystemEnvironment {
+    fn mode(&self) -> Option<Mode> {
+        self.0
+    }
     fn attribution(&self) -> Option<crate::integration::Attribution> {
         Some(crate::context::detect())
     }
@@ -648,13 +683,28 @@ where
         return Err(error);
     }
 
+    let started = std::time::Instant::now();
     let mut running = gated.start()?;
     let code = running.wait_main()?;
+    let observation = env.mode().and_then(|mode| {
+        let profile = match Path::new(argv.first()?).file_name()?.to_str()? {
+            "cargo" => Profile::Cargo,
+            "rustc" => Profile::Rustc,
+            _ => return None,
+        };
+        Some(Observation {
+            profile,
+            mode,
+            peak_bytes: running.peak_bytes()?,
+            duration_ms: started.elapsed().as_millis().try_into().ok()?,
+        })
+    });
     let oom = match &scope {
         Some(scope) => scope.oom_killed().ok(),
         None => None,
     };
     let main_exit = connection.exchange(Request::MainExit {
+        observation,
         id: id.to_owned(),
         ticket,
         code,
@@ -1100,6 +1150,7 @@ mod tests {
                 ticket,
                 code,
                 oom,
+                ..
             } => {
                 assert_eq!(id, expected_id);
                 assert_eq!(ticket, expected_ticket);
@@ -1440,6 +1491,7 @@ mod tests {
         let mut launched = None;
         let code = execute_with(
             ClientCommand::Run {
+                mode: None,
                 id: None,
                 mib: None,
                 scope: false,
@@ -1460,6 +1512,7 @@ mod tests {
         let mut explicit_zero_launched = None;
         let code = execute_with(
             ClientCommand::Run {
+                mode: None,
                 id: Some("ignored-for-bypass".to_owned()),
                 mib: Some(0),
                 scope: false,
@@ -1483,6 +1536,7 @@ mod tests {
         let mut invalid_launched = false;
         let error = execute_with(
             ClientCommand::Run {
+                mode: None,
                 id: Some("bad id".to_owned()),
                 mib: None,
                 scope: false,
@@ -1503,6 +1557,7 @@ mod tests {
         let mut scoped_launched = false;
         let error = execute_with(
             ClientCommand::Run {
+                mode: None,
                 id: None,
                 mib: None,
                 scope: true,
@@ -1525,6 +1580,7 @@ mod tests {
         let mut scheduled_launched = false;
         let error = execute_with(
             ClientCommand::Run {
+                mode: None,
                 id: Some("job-1".to_owned()),
                 mib: Some(1),
                 scope: false,
@@ -1623,6 +1679,7 @@ mod tests {
     fn parser_accepts_run_and_plan_argv_after_double_dash() {
         match parse(&["esclusa", "run", "--", "cargo", "build"]) {
             ClientCommand::Run {
+                mode: None,
                 id,
                 mib,
                 scope,
@@ -1640,6 +1697,7 @@ mod tests {
             "esclusa", "run", "--id", "build_1", "--mib", "42", "--scope", "--", "cargo", "test",
         ]) {
             ClientCommand::Run {
+                mode: None,
                 id,
                 mib,
                 scope,

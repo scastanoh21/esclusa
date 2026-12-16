@@ -112,6 +112,47 @@ impl Host {
     }
 }
 #[test]
+fn estimates_survive_restart_and_never_change_fixed_admission() {
+    let mut h = Host::new();
+    std::os::unix::fs::symlink("/bin/sh", h.dir.path().join("cargo")).unwrap();
+    let estimate = |h: &Host, mode: &str| {
+        let out = h.cli(&["estimate", "cargo", "--mode", mode, "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["result"]["Read"].clone()
+    };
+    for code in ["0", "0", "0", "9"] {
+        let out = h.cli(&[
+            "run",
+            "--mode",
+            "cold",
+            "--",
+            "./cargo",
+            "-c",
+            &format!("/bin/sleep 0.02; exit {code}"),
+        ]);
+        assert_eq!(out.status.code(), Some(code.parse().unwrap()), "{out:?}");
+    }
+    h.restart();
+    let report = estimate(&h, "cold");
+    assert_eq!(report["adaptive"], false);
+    assert_eq!(report["estimate"]["samples"], 3);
+    assert!(report["estimate"]["predicted_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(report["estimate"]["fixed_bytes"], 5120_u64 << 20);
+    assert_eq!(estimate(&h, "incremental")["estimate"]["samples"], 0);
+    assert_eq!(estimate(&Host::new(), "cold")["estimate"]["samples"], 0);
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(
+        state["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|job| job["bytes"] == 5120_u64 << 20)
+    );
+}
+
+#[test]
 fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
     use serde_json::{Value, json};
     use std::{io::Write, process::Stdio};

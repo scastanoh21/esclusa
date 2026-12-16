@@ -6,7 +6,7 @@ Start each round from the previous accepted milestone. Record tests, platform, e
 - [x] **R1 · Local execution on both platforms.** FIFO policy, single host daemon per user, IPC versioning, durable grants, run, doctor, plan, status, why, wait, drain, cancel. Implement native Linux and macOS measurements in separate tasks after agreeing the interface. Check 100 concurrent lightweight requests with zero overlap for exclusive grants. Two isolated daemons must make independent progress.
 - [x] **R2 · Failure containment.** Descendants, nested execution, signal handling, stale permissions, recovery and idempotence. Linux systemd user scopes with verified limits, macOS process identity and explicit advisory limits. Docker external reservation. Simulate lost clients and daemon restarts. No OOM tests outside disposable environments.
 - [x] **R3 · Agent integrations.** Shared skill, Herdr Core attribution on both machines, optional Herdr TUI adapter when detected, Orca workspace resolution, read-only MCP over stdio including SSH examples. Exercise missing tools, stale handles, host mismatches, redaction and event deduplication.
-- [ ] **R4 · Calibration.** Per-host profiles, dry-run estimates, bounded history, cold/incremental separation. Compare to fixed FIFO on identical traces and document errors before enabling adaptive admission.
+- [x] **R4 · Calibration.** Per-host profiles, dry-run estimates, bounded history, cold/incremental separation. Compare to fixed FIFO on identical traces and document errors before enabling adaptive admission.
 - [ ] **R5 · Operator experience.** Ratatui view, diagnostics and opt-in command adapters with nested execution tests. Preserve shell semantics and mise. Measure overhead.
 - [ ] **R6 · Release readiness.** Linux and macOS end-to-end gates, compatibility matrix, install/uninstall and rollback docs, CLI examples, threat model, packaged artifacts and validation of reproducible checks. Prepare release locally without publishing or deploying.
 
@@ -26,4 +26,8 @@ Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 137 te
 
 ## R3 evidence
 
-Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 162 tests. Context fixtures cover Herdr Core and TUI, managed Orca on both systems, Git, stale handles and absent binaries. An isolated MCP subprocess rejected mismatched hosts and mutation, returned consecutive event pages without duplicate sequences, omitted request and terminal IDs, and left daemon state unchanged. Shared skill structure validated. SSH examples only. No live Herdr or remote sessions exercised. Hosted CI pending at commit time.
+Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 162 tests. Context fixtures cover Herdr Core and TUI, managed Orca on both systems, Git, stale handles and absent binaries. An isolated MCP subprocess rejected mismatched hosts and mutation, returned consecutive event pages without duplicate sequences, omitted request and terminal IDs, and left daemon state unchanged. Shared skill structure validated. SSH examples only. No live Herdr or remote sessions exercised. Hosted CI passed on Ubuntu and macOS for d457e37.
+
+## R4 evidence
+
+Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 179 tests. A synthetic executable verified successful-only observations, mode and host separation, persistence across restart and fixed admission. Calibration retains 32 samples per bucket. The [offline comparison](CALIBRATION.md) found margin breaches of 1904 and 1454 MiB under predicted reservations, so adaptive admission stays disabled. Main-child peak RSS cannot measure simultaneous tree or external builder usage. Hosted CI pending at commit time.

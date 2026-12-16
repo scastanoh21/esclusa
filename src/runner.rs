@@ -54,6 +54,7 @@ impl Gated {
             child: Some(child),
             pid,
             status: None,
+            peak_bytes: None,
             signals: Some(signals),
             foreground,
         })
@@ -80,6 +81,7 @@ pub struct Running {
     child: Option<Child>,
     pid: u32,
     status: Option<i32>,
+    peak_bytes: Option<u64>,
     signals: Option<SignalForward>,
     foreground: Foreground,
 }
@@ -89,26 +91,85 @@ impl Running {
         self.pid
     }
 
+    /// Peak resident set size of the main child, in bytes, once [`Self::wait_main`]
+    /// has reaped it.
+    ///
+    /// Quality and scope: this is the kernel's cumulative high-water mark
+    /// (`ru_maxrss`) sampled once when the exact main child is reaped with
+    /// `wait4`. It counts resident pages, including shared pages, rather than
+    /// proportional or unique memory, and does not capture later transient peaks
+    /// if the kernel updates the counter coarsely. It excludes the runner daemon,
+    /// descendants and grandchildren that the main child did not wait for, and
+    /// any memory after the main child exits. The short-lived gate helper shares
+    /// the main child's address space before `exec`, so its footprint may be
+    /// included. Returns `None` before a successful wait, after a failed wait,
+    /// or when the platform reading is zero, negative, overflowing, or from an
+    /// unsupported OS; Linux reports KiB and macOS reports bytes.
+    pub fn peak_bytes(&self) -> Option<u64> {
+        self.peak_bytes
+    }
+
     /// Wait for the main child, preserving exit codes and 128+signal.
     pub fn wait_main(&mut self) -> io::Result<i32> {
         if let Some(code) = self.status {
             return Ok(code);
         }
-        let status = loop {
-            let Some(child) = self.child.as_mut() else {
+        let (status, usage) = loop {
+            let Some(child) = self.child.as_ref() else {
                 return Err(io::Error::other("missing child process"));
             };
-            match child.wait() {
-                Ok(status) => break status,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+            let pid = i32::try_from(child.id())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid child pid"))?;
+            let mut raw_status: libc::c_int = 0;
+            // SAFETY: wait4 targets only the exact spawned child pid with valid pointers.
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: status and usage are valid writable pointers for wait4.
+            let waited = unsafe { libc::wait4(pid, &mut raw_status, 0, &mut usage) };
+            if waited == pid {
+                break (ExitStatus::from_raw(raw_status), usage);
             }
+            if waited == -1 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            return Err(io::Error::other("wait4 returned unexpected child"));
         };
         let code = exit_status_code(status);
         self.status = Some(code);
+        self.peak_bytes = platform_rss_unit().and_then(|unit| rss_to_bytes(usage.ru_maxrss, unit));
         self.child = None;
         self.foreground.restore();
         Ok(code)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RssUnit {
+    LinuxKib,
+    MacosBytes,
+}
+
+fn platform_rss_unit() -> Option<RssUnit> {
+    if cfg!(target_os = "linux") {
+        Some(RssUnit::LinuxKib)
+    } else if cfg!(target_os = "macos") {
+        Some(RssUnit::MacosBytes)
+    } else {
+        None
+    }
+}
+
+fn rss_to_bytes(raw: impl Into<i64>, unit: RssUnit) -> Option<u64> {
+    let raw = u64::try_from(raw.into()).ok()?;
+    if raw == 0 {
+        return None;
+    }
+    match unit {
+        RssUnit::LinuxKib => raw.checked_mul(1024),
+        RssUnit::MacosBytes => Some(raw),
     }
 }
 
@@ -597,8 +658,8 @@ fn set_terminal_foreground(fd: RawFd, pgid: libc::pid_t) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ForwardTarget, GATE_RELEASE, await_gate, exit_status_code, helper, prepare, target_matches,
-        validate_gate_fd,
+        ForwardTarget, GATE_RELEASE, RssUnit, await_gate, exit_status_code, helper,
+        platform_rss_unit, prepare, rss_to_bytes, target_matches, validate_gate_fd,
     };
     use crate::identity::Identity;
     use std::io::{self, Write};
@@ -714,5 +775,47 @@ mod tests {
         assert!(!target_matches(&target, Some(other_group)));
 
         assert!(!target_matches(&target, None));
+    }
+
+    #[test]
+    fn linux_peak_rss_kib_converts_with_checked_math() {
+        assert_eq!(rss_to_bytes(1, RssUnit::LinuxKib), Some(1024));
+        assert_eq!(rss_to_bytes(1234, RssUnit::LinuxKib), Some(1_263_616));
+        assert_eq!(
+            rss_to_bytes((u64::MAX / 1024) as i64, RssUnit::LinuxKib),
+            Some((u64::MAX / 1024) * 1024)
+        );
+        assert_eq!(rss_to_bytes(0, RssUnit::LinuxKib), None);
+        assert_eq!(rss_to_bytes(-1, RssUnit::LinuxKib), None);
+        assert_eq!(
+            rss_to_bytes((u64::MAX / 1024 + 1) as i64, RssUnit::LinuxKib),
+            None
+        );
+        assert_eq!(rss_to_bytes(i64::MAX, RssUnit::LinuxKib), None);
+    }
+
+    #[test]
+    fn macos_peak_rss_bytes_are_preserved_and_validated() {
+        assert_eq!(rss_to_bytes(1, RssUnit::MacosBytes), Some(1));
+        assert_eq!(
+            rss_to_bytes(1_263_616, RssUnit::MacosBytes),
+            Some(1_263_616)
+        );
+        assert_eq!(
+            rss_to_bytes(i64::MAX, RssUnit::MacosBytes),
+            Some(i64::MAX as u64)
+        );
+        assert_eq!(rss_to_bytes(0, RssUnit::MacosBytes), None);
+        assert_eq!(rss_to_bytes(-1, RssUnit::MacosBytes), None);
+    }
+
+    #[test]
+    fn platform_peak_rss_unit_matches_supported_os() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(platform_rss_unit(), Some(RssUnit::LinuxKib));
+        #[cfg(target_os = "macos")]
+        assert_eq!(platform_rss_unit(), Some(RssUnit::MacosBytes));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert_eq!(platform_rss_unit(), None);
     }
 }

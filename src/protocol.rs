@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
+    Estimate {
+        profile: crate::calibration::Profile,
+        mode: crate::calibration::Mode,
+    },
     Read {
         host: String,
         query: crate::integration::Query,
@@ -16,6 +20,8 @@ pub enum Request {
         scoped: bool,
     },
     MainExit {
+        #[serde(default)]
+        observation: Option<crate::calibration::Observation>,
         id: String,
         ticket: u64,
         code: i32,
