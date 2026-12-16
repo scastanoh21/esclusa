@@ -1,0 +1,71 @@
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+};
+
+pub fn directory() -> io::Result<PathBuf> {
+    let dir = match std::env::var_os("ESCLUSA_HOME") {
+        Some(value) => PathBuf::from(value),
+        None => {
+            PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("missing HOME"))?)
+                .join(".esclusa")
+        }
+    };
+    if !dir.is_absolute() {
+        return Err(io::Error::other("private directory must be absolute"));
+    }
+    match DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = dir.symlink_metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "expected private user-owned directory (0700)",
+        ));
+    }
+    Ok(dir)
+}
+
+pub fn bind(dir: &Path) -> io::Result<(File, UnixListener)> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .write(true)
+        .open(dir.join("lock"))?;
+    lock.try_lock().map_err(io::Error::from)?;
+    let socket = dir.join("socket");
+    match socket.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
+        Ok(_) => return Err(io::Error::other("unexpected socket path")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok((lock, UnixListener::bind(socket)?))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_lock_owner_can_replace_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = super::bind(dir.path()).unwrap();
+        assert!(super::bind(dir.path()).is_err());
+        let client = std::os::unix::net::UnixStream::connect(dir.path().join("socket")).unwrap();
+        let (server, _) = owner.1.accept().unwrap();
+        for socket in [&client, &server] {
+            assert_eq!(
+                crate::ipc::authenticate(socket).unwrap(),
+                std::process::id()
+            );
+        }
+        drop(owner);
+        assert!(super::bind(dir.path()).is_ok());
+    }
+}

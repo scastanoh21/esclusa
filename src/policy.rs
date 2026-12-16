@@ -32,7 +32,7 @@ pub struct Input<'a> {
     pub requested: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Bypass,
     Reject,
@@ -41,7 +41,7 @@ pub enum Outcome {
 }
 
 /// Report all applicable blockers in declaration order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     MissingSample,
     StaleSample,
@@ -50,9 +50,10 @@ pub enum Reason {
     BehindHead,
     AtCapacity,
     InsufficientMemory,
+    Draining,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
     pub outcome: Outcome,
     pub reasons: Vec<Reason>,

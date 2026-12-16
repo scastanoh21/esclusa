@@ -1,0 +1,65 @@
+//! Only metadata crosses the socket. The client owns the command.
+use crate::policy::Decision;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Request {
+    Submit { id: String, bytes: u64 },
+    Confirm { id: String, ticket: u64 },
+    Finish { id: String, ticket: u64, code: i32 },
+    Status,
+    Doctor,
+    Plan { bytes: u64 },
+    Why { id: String },
+    Cancel { id: String },
+    Drain,
+    Resume,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Phase {
+    Queued,
+    Running,
+    Uncertain,
+    Cancelled,
+    Rejected,
+    Finished(i32),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub ticket: u64,
+    pub bytes: u64,
+    pub phase: Phase,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub host: String,
+    pub result: Reply,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Reply {
+    Queued(Job),
+    Offer(Job),
+    Permit(Job),
+    Job {
+        job: Job,
+        decision: Option<Decision>,
+    },
+    Status {
+        draining: bool,
+        jobs: Vec<Job>,
+        total: usize,
+    },
+    Doctor {
+        degraded: bool,
+        diagnostics: Vec<String>,
+        available: Option<u64>,
+    },
+    Plan(Decision),
+    Ok,
+    Error(String),
+}

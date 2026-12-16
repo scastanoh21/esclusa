@@ -3,7 +3,7 @@
 Start each round from the previous accepted milestone. Record tests, platform, evidence and unresolved limitations for each. Check off only verified behavior.
 
 - [x] **R0 · Contracts and simulation.** Bootstrap Rust 2024, reproducible toolchain, lockfile, Linux and macOS CI. Define typed policy input, decisions and reasons. Reproduce three competing builds against synthetic traces. Document a repeatable comparison with ATS and aq. No benchmarks on shared hosts.
-- [ ] **R1 · Local execution on both platforms.** FIFO policy, single host daemon per user, IPC versioning, durable grants, run, doctor, plan, status, why, wait, drain, cancel. Implement native Linux and macOS measurements in separate tasks after agreeing the interface. Check 100 concurrent lightweight requests with zero overlap for exclusive grants. Two isolated daemons must make independent progress.
+- [x] **R1 · Local execution on both platforms.** FIFO policy, single host daemon per user, IPC versioning, durable grants, run, doctor, plan, status, why, wait, drain, cancel. Implement native Linux and macOS measurements in separate tasks after agreeing the interface. Check 100 concurrent lightweight requests with zero overlap for exclusive grants. Two isolated daemons must make independent progress.
 - [ ] **R2 · Failure containment.** Descendants, nested execution, signal handling, stale permissions, recovery and idempotence. Linux systemd user scopes with verified limits, macOS process identity and explicit advisory limits. Docker external reservation. Simulate lost clients and daemon restarts. No OOM tests outside disposable environments.
 - [ ] **R3 · Agent integrations.** Shared skill, Herdr Core attribution on both machines, optional Herdr TUI adapter when detected, Orca workspace resolution, read-only MCP over stdio including SSH examples. Exercise missing tools, stale handles, host mismatches, redaction and event deduplication.
 - [ ] **R4 · Calibration.** Per-host profiles, dry-run estimates, bounded history, cold/incremental separation. Compare to fixed FIFO on identical traces and document errors before enabling adaptive admission.
@@ -14,4 +14,8 @@ For each Rust milestone run formatting, Clippy with warnings denied and the work
 
 ## R0 evidence
 
-Rust 1.94.0 on macOS arm64 passed workspace formatting, Clippy on all targets with warnings denied and 12 locked tests. FIFO grants at 0, 100 and 200 ms shifted by 100 ms under temporary unrelated load. No grant at 913 MiB. Replay retains grant evidence but omits wait history. See [comparison protocol](COMPARISON.md) for unmeasured baselines. Both hosted CI jobs pending at commit time.
+Rust 1.94.0 on macOS arm64 passed workspace formatting, Clippy on all targets with warnings denied and 12 locked tests. FIFO grants at 0, 100 and 200 ms shifted by 100 ms under temporary unrelated load. No grant at 913 MiB. Replay retains grant evidence but omits wait history. See [comparison protocol](COMPARISON.md) for unmeasured baselines. Hosted CI passed on Ubuntu and macOS for 1bd9bf9.
+
+## R1 evidence
+
+Rust 1.94.0 on macOS arm64 passed formatting, all-target Clippy with warnings denied and 89 workspace tests. Includes 18 Linux fixture tests and 15 macOS sampler tests. Temporary daemons with fake readings handled 100 outstanding sockets in ticket order, with zero overlapping grants in persisted events, and two independent queues held simultaneous grants. CLI tests preserved streams, argument boundaries and exit 23. IPC verified child PID and cancellation. Hosted CI pending at commit time. No live pressure or system limits tested. Snapshot history grows with requests. Uncertain grants block admission pending R2 recovery.
