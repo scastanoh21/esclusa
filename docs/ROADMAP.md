@@ -8,7 +8,7 @@ Start each round from the previous accepted milestone. Record tests, platform, e
 - [x] **R3 · Agent integrations.** Shared skill, Herdr Core attribution on both machines, optional Herdr TUI adapter when detected, Orca workspace resolution, read-only MCP over stdio including SSH examples. Exercise missing tools, stale handles, host mismatches, redaction and event deduplication.
 - [x] **R4 · Calibration.** Per-host profiles, dry-run estimates, bounded history, cold/incremental separation. Compare to fixed FIFO on identical traces and document errors before enabling adaptive admission.
 - [x] **R5 · Operator experience.** Ratatui view, diagnostics and opt-in command adapters with nested execution tests. Preserve shell semantics and mise. Measure overhead.
-- [ ] **R6 · Release readiness.** Linux and macOS end-to-end gates, compatibility matrix, install/uninstall and rollback docs, CLI examples, threat model, packaged artifacts and validation of reproducible checks. Prepare release locally without publishing or deploying.
+- [x] **R6 · Release readiness.** Linux and macOS end-to-end gates, compatibility matrix, install/uninstall and rollback docs, CLI examples, threat model, packaged artifacts and validation of reproducible checks. Prepare release locally without publishing or deploying.
 
 For each Rust milestone run formatting, Clippy with warnings denied and the workspace tests. Use platform CI for native coverage. Distinguish skipped tests and pending CI from passing results.
 
@@ -34,4 +34,8 @@ Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 179 te
 
 ## R5 evidence
 
-Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 198 tests. Both Bash and Zsh passed synthetic shim, nested ownership and cleanup checks. The [adapter measurements](INTEGRATIONS.md#adapter-coverage) include PATH emulation of mise. Shell tests skip absent interpreters. Dashboard tests used an in-memory terminal and checked wrapped scrolling and host pinning. An isolated CLI rejected noninteractive use and recursive shims. Restart tests now wait for a listening socket and passed three repeated runs. Hosted CI pending at commit time.
+Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 198 tests. Both Bash and Zsh passed synthetic shim, nested ownership and cleanup checks. The [adapter measurements](INTEGRATIONS.md#adapter-coverage) include PATH emulation of mise. Shell tests skip absent interpreters. Dashboard tests used an in-memory terminal and checked wrapped scrolling and host pinning. An isolated CLI rejected noninteractive use and recursive shims. Restart tests now wait for a listening socket and passed three repeated runs. Hosted CI passed on Ubuntu and macOS for f1fd6ca.
+
+## R6 evidence
+
+Rust 1.94.0 on macOS arm64 passed workspace formatting, strict Clippy and 198 tests. The native 0.1.0 package passed archive manifest, metadata, byte repeatability, extracted CLI, SHA-256 and temporary-home install and uninstall checks. The [operations guide](OPERATIONS.md) covers compatibility and rollback. The [threat model](THREAT_MODEL.md) records trust and remaining gaps. No live services, cross-version downgrade, signing, publishing or deployment were tested. CI builds disposable native packages after the integration tests on Ubuntu and macOS. Hosted R6 results pending at commit time.
