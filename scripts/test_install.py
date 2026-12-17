@@ -97,6 +97,10 @@ def test(home):
         invoke(entry, "update", "--from", second, ok=False)
         invoke(entry, "uninstall", "--yes", ok=False)
     assert entry.resolve(strict=True) == original
+    agy = home / ".gemini/config/mcp_config.json"
+    agy.parent.mkdir(parents=True)
+    agy.write_text('{"other":42}')
+    invoke(entry, "integrations", "enable", "agy", "--host", "a" * 32, "--yes")
     invoke(entry, "integrations", "enable", "pi", "--host", "a" * 32, "--yes")
     invoke(entry, "shims", "enable", "--yes")
     managed = home / ".agents/skills/puffkip/SKILL.md"
@@ -190,6 +194,8 @@ esac
     invoke(entry, "uninstall")
     assert entry.exists()
     invoke(entry, "uninstall", "--yes")
+    assert json.loads(agy.read_text()).get("other") == 42
+    assert "puffkip" not in json.loads(agy.read_text()).get("mcpServers", {})
     assert not entry.is_symlink() and not updated.exists() and not original.exists()
     assert marker.read_text() == "fixture" and skill.read_text() == "edited"
     assert not (home / ".local/share/puffkip/shims/tsc").is_symlink()

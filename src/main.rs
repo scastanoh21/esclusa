@@ -23,6 +23,11 @@ enum Action {
     /// Inspect or manage local client connections and optional guidance.
     #[command(subcommand)]
     Integrations(integrations::Command),
+    /// Execute an agent directly with verified shims, without a Herdr session.
+    Agent {
+        #[arg(last = true, required = true)]
+        argv: Vec<std::ffi::OsString>,
+    },
     /// Start a local agent with verified build shims in Herdr Core.
     #[command(subcommand)]
     Herdr(puffkip::herdr::Command),
@@ -147,6 +152,9 @@ fn run() -> io::Result<i32> {
         puffkip::legacy::check()?;
     }
     match cli.command {
+        Action::Agent { argv } => {
+            puffkip::herdr::execute(puffkip::herdr::Command::Exec { argv }, cli.json)
+        }
         Action::Herdr(command) => puffkip::herdr::execute(command, cli.json),
         Action::Install { digest } => distribution::install(&digest),
         Action::Update(opts) => distribution::update(opts, cli.json, false),

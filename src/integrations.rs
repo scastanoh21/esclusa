@@ -35,6 +35,8 @@ pub enum Client {
     Codex,
     Opencode,
     Pi,
+    #[value(alias = "antigravity")]
+    Agy,
     All,
 }
 #[derive(Args, Debug, Default)]
@@ -319,6 +321,18 @@ impl Plan {
                 profile.join("AGENTS.md"),
             ));
         }
+        let agy = home.join(".gemini/config/mcp_config.json");
+        let detected = home.join(".gemini/antigravity-cli").is_dir()
+            || env::split_paths(&env::var_os("PATH").unwrap_or_default())
+                .any(|p| p.join("agy").is_file());
+
+        targets.insert(
+            "agy.mcp".into(),
+            Target {
+                path: agy,
+                kind: Kind::Mcp(Client::Agy),
+            },
+        );
         for (client, name, path, guide) in rows {
             let detected = name == "codex-active"
                 || path.exists()
@@ -341,6 +355,7 @@ impl Plan {
                 },
             );
         }
+        clients.push((Client::Agy, "agy".into(), detected));
         for (name, path, dest) in [
             (
                 "claude",
@@ -638,6 +653,15 @@ impl Plan {
     fn lines(&self) -> Vec<String> {
         let mut list = self.notes.clone();
         for (_, name, detected) in &self.clients {
+            if name == "agy" {
+                list.push(format!(
+                    "agy · Antigravity CLI · {} · MCP {} · shared skill {}",
+                    if *detected { "detected" } else { "absent" },
+                    self.status("agy.mcp"),
+                    self.status("shared.skill")
+                ));
+                continue;
+            }
             let link = format!("{name}.link");
             list.push(format!(
                 "{name} · {} · MCP {} · instructions {}{}",
@@ -761,10 +785,19 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
         Command::Disable(s) => (s, false, false, None),
     };
     let mut plan = Plan::open()?;
+    if selection.client == Client::Agy && selection.instructions {
+        return Err(io::Error::other(
+            "agy uses the shared skill, no instruction file",
+        ));
+    }
     let names = plan
         .clients
         .iter()
-        .filter(|(c, _, _)| selection.client == Client::All || selection.client == *c)
+        .filter(|(c, _, _)| {
+            selection.client == *c
+                || (selection.client == Client::All
+                    && (*c != Client::Agy || (!enable && !selection.instructions)))
+        })
         .map(|(_, n, _)| n.clone())
         .collect::<Vec<_>>();
     plan.select(
@@ -884,7 +917,7 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
             names = plan
                 .clients
                 .iter()
-                .filter(|(_, _, d)| *d)
+                .filter(|(c, _, d)| *d && *c != Client::Agy)
                 .map(|(_, n, _)| n.clone())
                 .collect();
         }

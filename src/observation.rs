@@ -14,7 +14,7 @@ use std::{
 #[cfg(any(test, target_os = "linux"))]
 mod linux;
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 
 struct Process {
     id: Identity,
@@ -79,11 +79,27 @@ fn coverage(path: &OsStr, dir: &Path, binary: &Path) -> &'static str {
     "missing"
 }
 
+fn build_profile(argv: &[OsString]) -> Option<crate::calibration::Profile> {
+    argv.split_first().and_then(|(tool, args)| {
+        let name = base(tool);
+        if matches!(name, "node" | "nodejs")
+            && let Some((script, rest)) = args.split_first()
+        {
+            match base(script) {
+                "pnpm" | "pnpm.cjs" | "pnpm.js" => return adapters::profile("pnpm", rest),
+                "tsc" => return adapters::profile("tsc", rest),
+                _ => return adapters::profile("node", args),
+            }
+        }
+        adapters::profile(name, args)
+    })
+}
 fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[u8]>) -> Process {
     let agent = agent_name(argv);
+    let build = build_profile(argv);
     let mut path = "unknown";
     let mut herdr = "unknown";
-    if agent.is_some()
+    if (agent.is_some() || build.is_some())
         && let Some(data) = environ
     {
         herdr = "no";
@@ -99,19 +115,6 @@ fn process(id: Identity, argv: &[OsString], rss: Option<u64>, environ: Option<&[
             }
         }
     }
-    let build = argv.split_first().and_then(|(tool, args)| {
-        let name = base(tool);
-        if matches!(name, "node" | "nodejs")
-            && let Some((script, rest)) = args.split_first()
-        {
-            match base(script) {
-                "pnpm" | "pnpm.cjs" | "pnpm.js" => return adapters::profile("pnpm", rest),
-                "tsc" => return adapters::profile("tsc", rest),
-                _ => return adapters::profile("node", args),
-            }
-        }
-        adapters::profile(name, args)
-    });
     Process {
         id,
         agent,
@@ -169,6 +172,7 @@ fn summarize(rows: Vec<Process>, managed: &[Identity], mut partial: bool) -> Vec
     let rows: BTreeMap<_, _> = rows.into_iter().map(|p| (p.id.pid, p)).collect();
     let mut agents = Vec::new();
     let mut builds = BTreeMap::new();
+    let mut lost = std::collections::BTreeSet::new();
     'row: for p in rows.values() {
         if p.agent.is_none() && p.build.is_none() {
             continue;
@@ -176,6 +180,7 @@ fn summarize(rows: Vec<Process>, managed: &[Identity], mut partial: bool) -> Vec
         let mut current = p;
         let mut top = p;
         let mut owner = "unknown";
+        let mut agent_pid = None;
         for depth in 0..64 {
             if managed.iter().any(|r| {
                 same_process(r, &current.id)
@@ -194,6 +199,7 @@ fn summarize(rows: Vec<Process>, managed: &[Identity], mut partial: bool) -> Vec
                 && owner == "unknown"
             {
                 owner = name;
+                agent_pid = Some(current.id.pid);
             }
             if current.id.parent <= 1 {
                 break;
@@ -215,9 +221,14 @@ fn summarize(rows: Vec<Process>, managed: &[Identity], mut partial: bool) -> Vec
             current = parent;
         }
         if let Some(agent) = p.agent {
-            agents.push(format!("agent={agent} path={} herdr={}", p.path, p.herdr));
+            agents.push((p.id.pid, agent, p.path, p.herdr));
         }
         if let Some(profile) = p.build {
+            if let Some(pid) = agent_pid
+                && matches!(p.path, "missing" | "broken")
+            {
+                lost.insert(pid);
+            }
             // Sum RSS only for matched processes in the same build tree.
             let (_, _, rss) = builds.entry(top.id.pid).or_insert((
                 top.build.unwrap_or(profile),
@@ -248,7 +259,16 @@ fn summarize(rows: Vec<Process>, managed: &[Identity], mut partial: bool) -> Vec
             agent
         )
     }));
-    out.extend(agents.into_iter().take(64));
+    for (pid, agent, path, herdr) in agents.into_iter().take(64) {
+        if lost.contains(&pid) && path == "covered" {
+            out.push(format!("warning=child_path_lost agent={agent}"));
+            out.push(format!(
+                "agent={agent} path=broken herdr={herdr} launch_path=covered"
+            ));
+        } else {
+            out.push(format!("agent={agent} path={path} herdr={herdr}"));
+        }
+    }
     out
 }
 

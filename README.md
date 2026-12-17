@@ -12,6 +12,8 @@ Each execution host owns its queue. A Mac running Herdr schedules its own builds
 
 With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.6.0 development branch.
 
+For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agent -- agy` after enabling Standard shims. The shared skill and optional host-pinned MCP connection are independent of process interception.
+
 ## Watch the queue
 
 Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live readings. The pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. The adjacent label and diagnostics remain available without color. Small terminals prioritize queue details. Use `e` for observed external builds and agent PATH coverage, `d` for diagnostics and `?` for help.

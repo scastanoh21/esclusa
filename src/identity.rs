@@ -405,7 +405,7 @@ pub(crate) mod linux {
         })
     }
 
-    pub(super) fn list_pids_in(root: &Path) -> io::Result<Vec<u32>> {
+    pub(crate) fn list_pids_in(root: &Path) -> io::Result<Vec<u32>> {
         let mut pids = Vec::new();
         for entry in fs::read_dir(root)? {
             let entry = entry?;

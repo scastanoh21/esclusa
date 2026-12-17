@@ -18,6 +18,7 @@ use std::{
 };
 
 struct Queue {
+    usage: crate::usage::Tracker,
     observations: BTreeMap<usize, crate::calibration::Observation>,
     state: State,
     streams: BTreeMap<usize, UnixStream>,
@@ -124,6 +125,16 @@ impl Queue {
             ticket,
             requested: bytes,
         });
+        if let Some(e) = &mut decision.evidence {
+            let field = |key: &str| {
+                self.reading
+                    .diagnostics
+                    .iter()
+                    .find_map(|s| s.strip_prefix(key))
+            };
+            e.cpu_bp = field("cpu_bp=").and_then(|v| v.parse().ok());
+            e.pressure = field("pressure_reason=").map(str::to_owned);
+        }
         if self.state.draining && bytes > 0 {
             decision.reasons.push(policy::Reason::Draining);
             if decision.outcome == Outcome::Grant {
@@ -289,6 +300,12 @@ impl Queue {
                                 });
                                 format!("head_memory_blocked={blocked}")
                             }),
+                    )
+                    .chain(
+                        jobs.iter()
+                            .filter(|j| j.phase == Phase::Running)
+                            .take(32)
+                            .map(|j| self.usage.diagnostic(j.ticket)),
                     )
                     .chain(self.reading.sample.into_iter().flat_map(|sample| {
                         let age = (self.start.elapsed().as_millis() as u64)
@@ -614,12 +631,18 @@ pub fn serve(
     let (_lock, listener) = runtime::bind(dir)?;
     listener.set_nonblocking(true)?;
     let start = Instant::now();
+    let mut metrics = crate::metrics::Meter::default();
+    let mut reading = monitor.read(0);
+    if monitor.native() {
+        reading.diagnostics.extend(metrics.read(0));
+    }
     let mut queue = Queue {
+        usage: Default::default(),
         observations: BTreeMap::new(),
         state: State::open(dir)?,
         streams: BTreeMap::new(),
         issued: BTreeMap::new(),
-        reading: monitor.read(0),
+        reading,
         start,
         margin,
     };
@@ -627,7 +650,26 @@ pub fn serve(
     while !stop.load(Ordering::Acquire) {
         let now = start.elapsed().as_millis() as u64;
         if now - last >= 500 {
+            if monitor.native() && std::env::var_os("PUFFKIP_NO_PROCESS_SCAN").is_none() {
+                let roots = queue
+                    .state
+                    .jobs
+                    .iter()
+                    .filter(|j| j.phase == Phase::Running)
+                    .filter_map(|j| {
+                        queue
+                            .state
+                            .launches
+                            .get(&j.ticket)
+                            .map(|l| (j.ticket, l.leader.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                queue.usage.tick(&roots);
+            }
             queue.reading = monitor.read(now);
+            if monitor.native() {
+                queue.reading.diagnostics.extend(metrics.read(now));
+            }
             last = now;
         }
         queue.accept(&listener)?;
@@ -651,6 +693,7 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            usage: Default::default(),
             observations: BTreeMap::new(),
             state,
             streams: BTreeMap::from([(index, server)]),

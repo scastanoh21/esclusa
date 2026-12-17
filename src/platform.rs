@@ -20,6 +20,10 @@ pub struct Reading {
 }
 
 pub trait Sampler {
+    /// Synthetic samplers never inspect the host.
+    fn native(&self) -> bool {
+        false
+    }
     /// Linux only. Zero disables the swap floor.
     fn new(swap_floor_bytes: u64) -> Self;
     /// Use the caller's monotonic clock, including for Sample::measured_ms.

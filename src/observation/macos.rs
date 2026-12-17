@@ -278,7 +278,44 @@ fn read_bsdinfo(pid: c_int) -> io::Result<Option<ProcBsdInfo>> {
     Ok(Some(info))
 }
 
-fn read_resident_bytes(pid: c_int) -> io::Result<Option<u64>> {
+pub(crate) fn usage_pids() -> io::Result<Vec<u32>> {
+    let (pids, partial) = list_pids()?;
+    if partial {
+        return Err(io::Error::other("process list truncated"));
+    }
+    Ok(pids)
+}
+pub(crate) fn owned(pid: u32) -> bool {
+    read_bsdinfo(pid as c_int)
+        .ok()
+        .flatten()
+        .is_some_and(|info| info.pbi_uid == unsafe { libc::geteuid() })
+}
+pub(crate) fn task_usage(pid: u32) -> Option<(u64, Option<u64>)> {
+    let info = task_info(pid as c_int).ok()??;
+    // proc_taskinfo counts Mach ticks. Use the hardware clock frequency.
+    let mut hz = 0u64;
+    let mut size = size_of::<u64>();
+    // SAFETY: sysctl receives writable storage and no replacement value.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.tbfrequency".as_ptr(),
+            from_mut(&mut hz).cast(),
+            &mut size,
+            null_mut(),
+            0,
+        )
+    };
+    let ns = (|| {
+        if rc != 0 || size != size_of::<u64>() {
+            return None;
+        }
+        let ticks = info.pti_total_user.checked_add(info.pti_total_system)?;
+        u64::try_from((u128::from(ticks) * 1_000_000_000).checked_div(u128::from(hz))?).ok()
+    })();
+    Some((info.pti_resident_size, ns))
+}
+fn task_info(pid: c_int) -> io::Result<Option<ProcTaskInfo>> {
     let expected = c_int::try_from(size_of::<ProcTaskInfo>())
         .map_err(|_| invalid_data("task info structure is too large"))?;
     let mut info: ProcTaskInfo = unsafe { zeroed() };
@@ -305,7 +342,7 @@ fn read_resident_bytes(pid: c_int) -> io::Result<Option<u64>> {
     if result != expected {
         return Err(invalid_data("task info returned unexpected size"));
     }
-    Ok(Some(info.pti_resident_size))
+    Ok(Some(info))
 }
 
 pub(super) fn executable(pid: c_int) -> Option<std::path::PathBuf> {
@@ -369,8 +406,8 @@ pub(super) fn scan() -> io::Result<(Vec<super::Process>, bool)> {
             break;
         }
 
-        let rss = match read_resident_bytes(pid_c) {
-            Ok(Some(bytes)) => Some(bytes),
+        let rss = match task_info(pid_c) {
+            Ok(Some(info)) => Some(info.pti_resident_size),
             Ok(None) => None,
             Err(_) => {
                 partial = true;

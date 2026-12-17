@@ -17,6 +17,8 @@ MCP supports inspection only. Pin the host, use numeric tickets for why, and kee
 
 For a new local Herdr Core agent with Standard shims already enabled, use `puffkip herdr check -- claude` and `puffkip herdr run -- claude`. A template can invoke the absolute Puffkip executable with `herdr exec -- opencode`. Check pnpm resolution in the child shell. Inspect external builds in `puffkip doctor` or the dashboard's `e` view. Treat unknown coverage as unverified.
 
+For Antigravity CLI with Standard shims, launch a new agent using `puffkip agent -- agy`. Inspect the child shell's PATH if doctor reports `child_path_lost`. Use plan and why to compare requested bytes with the remaining budget and review pressure evidence. Unknown CPU or RSS is unavailable data.
+
 ## Build adapters
 
 Use `puffkip plan -- pnpm exec tsc -b` before a TypeScript build. Recognized work includes pnpm typecheck, build and run build, known Node compiler entries, tsc, vite build, vitest run and Docker Compose build or up --build. Leave watchers and servers outside the queue. Treat Compose builds as external. Do not start them inside another grant.

@@ -121,3 +121,7 @@ On macOS arm64, formatting, strict Clippy and 387 regular Rust tests passed. A s
 Pressure tests cover interrupted recovery, strict boundaries and missing measurements without inducing real pressure. macOS argument parsing used fixtures and the executable identity check inspected the test process only. Live third-party agents and existing sessions were outside local acceptance. No scheduler policy thresholds changed.
 
 The hosted macOS install fixture exceeded the Unix socket path limit. Local macOS reproduced the failure during offline update with a 179-byte TMPDIR. Both install and release fixtures passed with that same TMPDIR after anchoring their temporary roots in `/tmp`. The synthetic home names retain spaces and the install case retains punctuation. All assertions remain intact.
+
+## R15 · Resource visibility and Antigravity
+
+On Apple Silicon the coordinator ran formatting, strict Clippy, 408 regular Rust tests, five dashboard PTY cases and the isolated integration and setup scripts under the installed scheduler with one Cargo job and a 1536 MiB reservation. The workers supplied metrics, native parsing and UI changes without running builds. The integrated collector uses a single bounded metadata pass and reads detailed counters only for matching descendants. Linux parsers use synthetic fixtures here. Missing PSI, inaccessible counters and initial deltas stay unknown. Tests use synthetic agents and disposable homes. Real Antigravity connections are outside this gate.

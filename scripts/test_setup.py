@@ -21,7 +21,7 @@ def exercise(home):
     entry.parent.mkdir(parents=True)
     entry.symlink_to(BINARY)
     env = dict(HOME=str(home), TERM="xterm-256color", PATH=str(tools), SHELL="/bin/bash",
-               PUFFKIP_ADAPTER_MIB="32", NO_COLOR="1")
+               PUFFKIP_NO_PROCESS_SCAN="1", PUFFKIP_ADAPTER_MIB="32", NO_COLOR="1")
     for tool, body in {
         "systemctl": 'echo invoked > "$HOME/started"',
         "launchctl": 'echo invoked > "$HOME/started"\necho "state = running"',

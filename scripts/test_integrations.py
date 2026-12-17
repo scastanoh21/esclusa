@@ -35,6 +35,24 @@ def check(home):
     links = [home / ".claude/skills/puffkip", home / ".pi/agent/skills/puffkip"]
     assert "Pending local host" in cli("init", "--auto", "--dry-run")
     assert not list(home.iterdir())
+    agy = home / ".gemini/config/mcp_config.json"
+    write(agy, '{"other":true,"mcpServers":{"foreign":{"command":"keep"}}}')
+    (home / ".gemini/antigravity-cli").mkdir()
+    assert "agy · Antigravity CLI · detected" in cli("doctor")
+    assert "agy.mcp" not in cli("init", "--auto", "--host", HOST, "--dry-run")
+    cli("integrations", "enable", "agy", "--host", HOST, "--yes")
+    cfg = json.loads(agy.read_text())
+    assert cfg["mcpServers"]["puffkip"] == dict(command=str(BIN), args=["mcp","--host",HOST])
+    assert skill.is_file()
+    cfg["mcpServers"]["puffkip"]["args"] = ["edited"]
+    original = agy.read_bytes()
+    agy.write_text(json.dumps(cfg))
+    cli("integrations","disable","agy","--yes",ok=False)
+    assert json.loads(agy.read_text()) == cfg
+    agy.write_bytes(original)
+    cli("integrations","disable","antigravity","--yes")
+    assert json.loads(agy.read_text()) == {"other":True,"mcpServers":{"foreign":{"command":"keep"}}}
+    assert not skill.exists()
     cli("init", "--non-interactive", "--skill", "--yes")
     v1 = home / ".config/puffkip/setup-state.json"
     assert json.loads(v1.read_text())["version"] == 1

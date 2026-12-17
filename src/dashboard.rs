@@ -78,6 +78,10 @@ const DEMO_SAMPLES: [(u64, bool); 17] = [
     (8500, false),
     (8620, false),
 ];
+const DEMO_CPU_BP: [u64; 17] = [
+    1842, 2210, 2650, 3120, 4580, 5210, 4890, 4320, 3780, 4100, 4720, 5340, 6120, 7480, 8210, 7640,
+    6920,
+];
 
 /// Run the interactive read-only dashboard against the caller's query function.
 pub fn run(mut query: impl FnMut(Request) -> io::Result<Response>) -> io::Result<()> {
@@ -358,6 +362,43 @@ struct ExternalBuildInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct JobUsage {
+    ticket: u64,
+    cpu_bp: Option<u64>,
+    rss_bytes: Option<u64>,
+    root_cpu_bp: Option<u64>,
+    root_rss_bytes: Option<u64>,
+}
+
+fn parse_usage_line(line: &str) -> Option<JobUsage> {
+    let mut ticket = None;
+    let mut cpu_bp = None;
+    let mut rss_bytes = None;
+    let mut root_cpu_bp = None;
+    let mut root_rss_bytes = None;
+    for token in line.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "usage_ticket" => ticket = parse_u64_unknown(value),
+            "cpu_bp" => cpu_bp = parse_u64_unknown(value),
+            "rss_bytes" => rss_bytes = parse_u64_unknown(value),
+            "root_cpu_bp" => root_cpu_bp = parse_u64_unknown(value),
+            "root_rss_bytes" => root_rss_bytes = parse_u64_unknown(value),
+            _ => {}
+        }
+    }
+    Some(JobUsage {
+        ticket: ticket?,
+        cpu_bp,
+        rss_bytes,
+        root_cpu_bp,
+        root_rss_bytes,
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct DiagnosticView {
     daemon_version: Option<String>,
     swap_total_bytes: Option<u64>,
@@ -367,6 +408,7 @@ struct DiagnosticView {
     process_scan: ProcessScan,
     agents: Vec<AgentInfo>,
     externals: Vec<ExternalBuildInfo>,
+    usages: Vec<JobUsage>,
 }
 
 fn parse_u64_unknown(value: &str) -> Option<u64> {
@@ -454,9 +496,27 @@ impl DiagnosticView {
                 && let Some(build) = parse_external_line(line)
             {
                 view.externals.push(build);
+            } else if line.starts_with("usage_ticket=")
+                && let Some(usage) = parse_usage_line(line)
+            {
+                view.usages.push(usage);
             }
         }
         view
+    }
+
+    fn usage_for(&self, ticket: u64) -> Option<&JobUsage> {
+        self.usages
+            .iter()
+            .rev()
+            .find(|usage| usage.ticket == ticket)
+    }
+
+    fn broken_agents(&self) -> Vec<&AgentInfo> {
+        self.agents
+            .iter()
+            .filter(|agent| matches!(agent.path.as_str(), "missing" | "broken"))
+            .collect()
     }
 
     fn daemon_version_label(&self) -> &str {
@@ -498,6 +558,13 @@ struct Metrics {
     pressure_closed: Option<bool>,
     sample_age: Option<u64>,
     head_memory_blocked: bool,
+    cpu_bp: Option<u64>,
+    load1: Option<u64>,
+    load5: Option<u64>,
+    load15: Option<u64>,
+    psi_cpu_bp: Option<u64>,
+    psi_memory_bp: Option<u64>,
+    psi_io_bp: Option<u64>,
 }
 
 impl Metrics {
@@ -532,6 +599,20 @@ impl Metrics {
                 .and_then(|value| value.parse::<u64>().ok())
             {
                 metrics.sample_age = Some(value);
+            } else if let Some(value) = diagnostic.strip_prefix("cpu_bp=") {
+                metrics.cpu_bp = parse_u64_unknown(value);
+            } else if let Some(value) = diagnostic.strip_prefix("load1=") {
+                metrics.load1 = parse_u64_unknown(value);
+            } else if let Some(value) = diagnostic.strip_prefix("load5=") {
+                metrics.load5 = parse_u64_unknown(value);
+            } else if let Some(value) = diagnostic.strip_prefix("load15=") {
+                metrics.load15 = parse_u64_unknown(value);
+            } else if let Some(value) = diagnostic.strip_prefix("psi_cpu_bp=") {
+                metrics.psi_cpu_bp = parse_u64_unknown(value);
+            } else if let Some(value) = diagnostic.strip_prefix("psi_memory_bp=") {
+                metrics.psi_memory_bp = parse_u64_unknown(value);
+            } else if let Some(value) = diagnostic.strip_prefix("psi_io_bp=") {
+                metrics.psi_io_bp = parse_u64_unknown(value);
             }
         }
         metrics
@@ -542,6 +623,7 @@ impl Metrics {
 struct SamplePoint {
     available: Option<u64>,
     pressure_closed: Option<bool>,
+    cpu_bp: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -892,7 +974,8 @@ fn refresh(
 }
 
 fn record_sample(app: &mut App, metrics: Metrics) {
-    if metrics.available.is_none() && metrics.pressure_closed.is_none() {
+    if metrics.available.is_none() && metrics.pressure_closed.is_none() && metrics.cpu_bp.is_none()
+    {
         return;
     }
     if app.history.len() >= HISTORY_LIMIT {
@@ -901,6 +984,7 @@ fn record_sample(app: &mut App, metrics: Metrics) {
     app.history.push_back(SamplePoint {
         available: metrics.available,
         pressure_closed: metrics.pressure_closed,
+        cpu_bp: metrics.cpu_bp,
     });
 }
 
@@ -977,10 +1061,8 @@ struct DemoFrame {
     draining: bool,
     degraded: bool,
     available_bytes: u64,
-    total_mib: u64,
-    protected_mib: u64,
+    #[cfg(test)]
     pressure_closed: bool,
-    sample_age: u64,
     jobs: Vec<Job>,
     total: usize,
     decisions: Vec<(String, Option<Decision>)>,
@@ -998,9 +1080,11 @@ fn demo_frame(scene: usize) -> DemoFrame {
     let sample_ms = 120 + scene as u64 * 20;
     let history = DEMO_SAMPLES[..prefix]
         .iter()
-        .map(|&(mib, closed)| SamplePoint {
+        .zip(DEMO_CPU_BP[..prefix].iter())
+        .map(|(&(mib, closed), &cpu_bp)| SamplePoint {
             available: Some(mib * MIB),
             pressure_closed: Some(closed),
+            cpu_bp: Some(cpu_bp),
         })
         .collect();
     let jobs = match scene {
@@ -1044,6 +1128,7 @@ fn demo_frame(scene: usize) -> DemoFrame {
                 (
                     id.to_owned(),
                     Some(Decision {
+                        evidence: None,
                         outcome: Outcome::Wait,
                         reasons,
                         pending_growth: 512 * MIB,
@@ -1056,6 +1141,7 @@ fn demo_frame(scene: usize) -> DemoFrame {
             (
                 "typecheck".to_owned(),
                 Some(Decision {
+                    evidence: None,
                     outcome: Outcome::Wait,
                     reasons: vec![Reason::Pressure, Reason::InsufficientMemory],
                     pending_growth: 512 * MIB,
@@ -1065,6 +1151,7 @@ fn demo_frame(scene: usize) -> DemoFrame {
             (
                 "vitest".to_owned(),
                 Some(Decision {
+                    evidence: None,
                     outcome: Outcome::Wait,
                     reasons: vec![Reason::Pressure, Reason::BehindHead],
                     pending_growth: 0,
@@ -1076,6 +1163,7 @@ fn demo_frame(scene: usize) -> DemoFrame {
             (
                 "vitest".to_owned(),
                 Some(Decision {
+                    evidence: None,
                     outcome: Outcome::Wait,
                     reasons: vec![Reason::InsufficientMemory],
                     pending_growth: 512 * MIB,
@@ -1085,6 +1173,7 @@ fn demo_frame(scene: usize) -> DemoFrame {
             (
                 "docker-compose".to_owned(),
                 Some(Decision {
+                    evidence: None,
                     outcome: Outcome::Wait,
                     reasons: vec![Reason::BehindHead, Reason::InsufficientMemory],
                     pending_growth: 512 * MIB,
@@ -1132,6 +1221,20 @@ fn demo_frame(scene: usize) -> DemoFrame {
         "process_scan={}",
         if scene == 2 { "partial" } else { "complete" }
     ));
+    diagnostics.push(format!("cpu_bp={}", DEMO_CPU_BP[prefix - 1]));
+    diagnostics.push(format!("load1={}", 96 + scene as u64 * 17));
+    diagnostics.push(format!("load5={}", 84 + scene as u64 * 9));
+    diagnostics.push(format!("load15={}", 72 + scene as u64 * 5));
+    diagnostics.push(format!("psi_cpu_bp={}", 64 + scene as u64 * 21));
+    diagnostics.push(format!(
+        "psi_memory_bp={}",
+        if pressure_closed {
+            285
+        } else {
+            36 + scene as u64 * 4
+        }
+    ));
+    diagnostics.push(format!("psi_io_bp={}", 42 + scene as u64 * 11));
     diagnostics.push("agent=claude path=covered herdr=yes".into());
     diagnostics.push("agent=codex path=partial herdr=unknown".into());
     diagnostics.push("agent=opencode path=unknown herdr=no".into());
@@ -1144,15 +1247,33 @@ fn demo_frame(scene: usize) -> DemoFrame {
             256 * MIB
         ));
     }
+    for job in &jobs {
+        if !matches!(job.phase, Phase::Running | Phase::Uncertain) {
+            continue;
+        }
+        let (cpu_bp, rss_bytes, root_cpu_bp, root_rss_bytes) = match job.id.as_str() {
+            "build-web" => (11850, 420 * MIB, 8890, 210 * MIB),
+            "docker-compose" => (1250, 96 * MIB, 980, 0),
+            "typecheck" => (6420, 260 * MIB, 4890, 120 * MIB),
+            _ => (2450, 128 * MIB, 1850, 64 * MIB),
+        };
+        let root_rss = if root_rss_bytes == 0 {
+            "unknown".to_owned()
+        } else {
+            root_rss_bytes.to_string()
+        };
+        diagnostics.push(format!(
+            "usage_ticket={} cpu_bp={cpu_bp} rss_bytes={rss_bytes} root_cpu_bp={root_cpu_bp} root_rss_bytes={root_rss}",
+            job.ticket
+        ));
+    }
     DemoFrame {
         host: DEMO_HOST.to_owned(),
         draining: scene == 4,
         degraded: scene == 2,
         available_bytes: available_mib * MIB,
-        total_mib,
-        protected_mib,
+        #[cfg(test)]
         pressure_closed,
-        sample_age: 12,
         total: jobs.len(),
         jobs,
         decisions,
@@ -1218,14 +1339,9 @@ impl DemoSource {
         if app.selected != selected {
             app.detail_scroll = 0;
         }
-        let metrics = Metrics {
-            available: Some(frame.available_bytes),
-            total_bytes: Some(frame.total_mib * MIB),
-            protected_mib: Some(frame.protected_mib),
-            pressure_closed: Some(frame.pressure_closed),
-            sample_age: Some(frame.sample_age),
-            head_memory_blocked: matches!(scene, 2 | 3),
-        };
+        let mut metrics =
+            Metrics::from_diagnostics(Some(frame.available_bytes), &frame.diagnostics);
+        metrics.head_memory_blocked = matches!(scene, 2 | 3);
         app.status = Some(StatusView {
             draining: frame.draining,
             total: frame.total,
@@ -1349,7 +1465,8 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     let remaining_after_header = area.height.saturating_sub(header_h + footer_h);
     let show_vitals = area.width >= 56 && area.height >= 18 && remaining_after_header >= 12;
     let vitals_h = if show_vitals {
-        5.min(remaining_after_header.saturating_sub(4))
+        let inner_target = if area.height >= 28 { 5 } else { 4 };
+        (inner_target + 2).min(remaining_after_header.saturating_sub(4))
     } else {
         0
     };
@@ -1595,6 +1712,22 @@ fn append_header_warnings(lines: &mut Vec<Line<'static>>, app: &App, width: usiz
             theme.amber_bold(),
         )));
     }
+    let broken = app.diagnostic_view.broken_agents();
+    if !broken.is_empty() {
+        let mut statuses: Vec<&str> = broken.iter().map(|agent| agent.path.as_str()).collect();
+        statuses.sort_unstable();
+        statuses.dedup();
+        let names: Vec<&str> = broken.iter().map(|agent| agent.name.as_str()).collect();
+        let text = format!(
+            " ⚠ agent PATH {}: {} · press e for details",
+            statuses.join("/"),
+            names.join(", ")
+        );
+        lines.push(Line::from(Span::styled(
+            fit_chars(&text, width),
+            theme.amber_bold(),
+        )));
+    }
 }
 
 fn status_chip(
@@ -1794,6 +1927,26 @@ fn format_optional_rate(value: Option<u64>) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
+fn format_bp_percent(value: u64) -> String {
+    format!("{}.{:02}%", value / 100, value % 100)
+}
+
+fn format_optional_bp(value: Option<u64>) -> String {
+    value
+        .map(format_bp_percent)
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn format_centi(value: u64) -> String {
+    format!("{}.{:02}", value / 100, value % 100)
+}
+
+fn format_optional_centi(value: Option<u64>) -> String {
+    value
+        .map(format_centi)
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 fn swap_summary(view: &DiagnosticView) -> String {
     format!(
         "total: {} · free: {} · swapout: {}",
@@ -1831,7 +1984,7 @@ fn render_vitals(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let mut title_spans = vec![Span::styled(" Vitals ".to_owned(), theme.cyan_bold())];
     if !compact_title {
         title_spans.push(Span::styled(
-            "· memory & pressure history  ".to_owned(),
+            "· memory, CPU, load & PSI  ".to_owned(),
             theme.muted(),
         ));
     } else {
@@ -1878,17 +2031,28 @@ fn render_vitals(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         .iter()
         .filter_map(|point| point.pressure_closed)
         .collect();
+    let cpu_values: Vec<u64> = app
+        .history
+        .iter()
+        .filter_map(|point| point.cpu_bp)
+        .collect();
     let mut lines = vec![memory_bar_line(theme, app.metrics, width)];
-    if content.height >= 2 {
+    if content.height >= 5 {
         lines.push(memory_history_line(theme, &memory_values, width));
     }
-    if content.height >= 3 {
+    if lines.len() < usize::from(content.height) {
         lines.push(pressure_history_line(
             theme,
             &pressure_values,
             app.metrics.sample_age,
             width,
         ));
+    }
+    if lines.len() < usize::from(content.height) {
+        lines.push(cpu_load_line(theme, &cpu_values, app.metrics, width));
+    }
+    if lines.len() < usize::from(content.height) {
+        lines.push(psi_line(theme, app.metrics, width));
     }
     frame.render_widget(Paragraph::new(lines), content);
 }
@@ -2000,6 +2164,87 @@ fn sparkline_string(values: &[u64]) -> String {
         out.push(SPARK_BLOCKS[level.min(SPARK_BLOCKS.len() - 1)]);
     }
     out
+}
+
+fn cpu_sparkline_string(values: &[u64]) -> String {
+    let mut out = String::new();
+    for &value in values {
+        let capped = value.min(10_000);
+        let level = ((u128::from(capped) * 7) / 10_000) as usize;
+        out.push(SPARK_BLOCKS[level.min(SPARK_BLOCKS.len() - 1)]);
+    }
+    out
+}
+
+fn cpu_load_line(theme: Theme, values: &[u64], metrics: Metrics, width: usize) -> Line<'static> {
+    let mut spans = vec![vital_label(theme, "CPU"), Span::raw("  ")];
+    let prefix_len = 11;
+    let load_summary = format!(
+        "load 1/5/15 {} {} {}",
+        format_optional_centi(metrics.load1),
+        format_optional_centi(metrics.load5),
+        format_optional_centi(metrics.load15)
+    );
+    let load_values = format!(
+        "{} {} {}",
+        format_optional_centi(metrics.load1),
+        format_optional_centi(metrics.load5),
+        format_optional_centi(metrics.load15)
+    );
+    let latest = metrics.cpu_bp;
+    let mut summary = match latest {
+        Some(bp) if width >= 76 => format!(
+            "{} · {} · {load_summary}",
+            format_bp_percent(bp),
+            sample_count(values.len())
+        ),
+        Some(bp) => format!("{} · {load_summary}", format_bp_percent(bp)),
+        None => format!("unknown · load {load_values}"),
+    };
+    let spark_capacity =
+        |summary: &str| width.saturating_sub(prefix_len + 2 + summary.chars().count());
+    if let Some(bp) = latest
+        && spark_capacity(&summary) < 4
+    {
+        summary = format!("{} · load {load_values}", format_bp_percent(bp));
+    }
+    let capacity = spark_capacity(&summary);
+    if latest.is_some() && capacity >= 4 {
+        let shown = &values[values.len().saturating_sub(capacity)..];
+        spans.push(Span::styled(cpu_sparkline_string(shown), theme.cyan_bold()));
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(summary, theme.text()));
+    } else {
+        summary = fit_chars(&summary, width.saturating_sub(prefix_len));
+        spans.push(Span::styled(summary, theme.muted()));
+    }
+    Line::from(spans)
+}
+
+fn psi_line(theme: Theme, metrics: Metrics, width: usize) -> Line<'static> {
+    let mut spans = vec![vital_label(theme, "PSI"), Span::raw("  ")];
+    let full = format!(
+        "cpu {} · mem {} · io {}",
+        format_optional_bp(metrics.psi_cpu_bp),
+        format_optional_bp(metrics.psi_memory_bp),
+        format_optional_bp(metrics.psi_io_bp)
+    );
+    let compact = format!(
+        "cpu {} mem {} io {}",
+        format_optional_bp(metrics.psi_cpu_bp),
+        format_optional_bp(metrics.psi_memory_bp),
+        format_optional_bp(metrics.psi_io_bp)
+    );
+    let summary = if 11 + full.chars().count() <= width {
+        full
+    } else {
+        compact
+    };
+    spans.push(Span::styled(
+        fit_chars(&summary, width.saturating_sub(11)),
+        theme.text(),
+    ));
+    Line::from(spans)
 }
 
 fn pressure_history_line(
@@ -2201,6 +2446,12 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "Memory bar is available / total GiB. Sparklines record real observed samples; missing values are not invented.",
     ));
     lines.push(Line::from(
+        "Host CPU sparkline, load 1/5/15 and PSI CPU/memory/IO come from doctor diagnostics; scaled values are divided by 100 and unknown stays unknown.",
+    ));
+    lines.push(Line::from(
+        "Selected job usage comes from active usage_ticket readings: tree then root CPU and RSS; CPU may exceed 100%.",
+    ));
+    lines.push(Line::from(
         "Blockers explain admission waits in plain language; the host margin is never overridden.",
     ));
     lines.push(Line::from(
@@ -2210,7 +2461,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "Swap total, free and swap-out rate come from doctor diagnostics, and unknown values stay unknown.",
     ));
     lines.push(Line::from(
-        "An amber warning appears on the main view when external builds are detected; press e for agent PATH coverage, Herdr status and per-build RSS.",
+        "An amber warning appears on the main view when external builds are detected or an agent PATH is missing/broken; press e for agent PATH coverage, Herdr status and per-build RSS.",
     ));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
@@ -2961,12 +3212,83 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
     render_selected_lines(app, &mut lines);
+    append_active_usage(app, &mut lines);
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "e agents · d diagnostics · ? help".to_owned(),
         theme.slate(),
     )));
     lines
+}
+
+fn push_usage_lines(theme: Theme, usage: &JobUsage, lines: &mut Vec<Line<'static>>) {
+    let tree = Line::from(vec![
+        Span::styled("Usage tree: CPU ".to_owned(), theme.muted()),
+        Span::styled(format_optional_bp(usage.cpu_bp), theme.text_bold()),
+        Span::styled(" · RSS ".to_owned(), theme.muted()),
+        Span::styled(format_optional_bytes(usage.rss_bytes), theme.text_bold()),
+    ]);
+    let root = Line::from(vec![
+        Span::styled("Usage root: CPU ".to_owned(), theme.muted()),
+        Span::styled(format_optional_bp(usage.root_cpu_bp), theme.text_bold()),
+        Span::styled(" · RSS ".to_owned(), theme.muted()),
+        Span::styled(
+            format_optional_bytes(usage.root_rss_bytes),
+            theme.text_bold(),
+        ),
+    ]);
+    lines.push(tree);
+    lines.push(root);
+}
+
+fn append_active_usage(app: &App, lines: &mut Vec<Line<'static>>) {
+    let Some(status) = &app.status else {
+        return;
+    };
+    let selected_ticket = app
+        .selected
+        .and_then(|index| status.jobs.get(index))
+        .map(|job| job.ticket);
+    let entries: Vec<(&Job, &JobUsage)> = status
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
+        .filter(|job| Some(job.ticket) != selected_ticket)
+        .filter_map(|job| {
+            app.diagnostic_view
+                .usage_for(job.ticket)
+                .map(|usage| (job, usage))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Active job usage".to_owned(),
+        app.theme.mint_bold(),
+    )));
+    for (job, usage) in entries {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {}  ", job.id), app.theme.cyan_bold()),
+            Span::styled("tree CPU ".to_owned(), app.theme.muted()),
+            Span::styled(format_optional_bp(usage.cpu_bp), app.theme.text_bold()),
+            Span::styled(" · RSS ".to_owned(), app.theme.muted()),
+            Span::styled(
+                format_optional_bytes(usage.rss_bytes),
+                app.theme.text_bold(),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("    root CPU ".to_owned(), app.theme.muted()),
+            Span::styled(format_optional_bp(usage.root_cpu_bp), app.theme.text_bold()),
+            Span::styled(" · RSS ".to_owned(), app.theme.muted()),
+            Span::styled(
+                format_optional_bytes(usage.root_rss_bytes),
+                app.theme.text_bold(),
+            ),
+        ]));
+    }
 }
 
 fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
@@ -3009,6 +3331,9 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
             "Reservation: {} MiB",
             format_mib(job.bytes)
         )));
+        if let Some(usage) = app.diagnostic_view.usage_for(job.ticket) {
+            push_usage_lines(app.theme, usage, lines);
+        }
         match &why.decision {
             Some(decision) => {
                 lines.push(Line::from(format!(
@@ -3033,6 +3358,25 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                     "Pending growth: {} MiB",
                     format_mib(decision.pending_growth)
                 )));
+                if let Some(e) = &decision.evidence {
+                    lines.push(Line::from(format!(
+                        "Slots {} / {} · head #{}",
+                        e.active, e.limit, e.head
+                    )));
+                    lines.push(Line::from(format!(
+                        "Available {} · margin {} MiB",
+                        format_optional_bytes(e.available),
+                        format_mib(e.margin)
+                    )));
+                    lines.push(Line::from(format!(
+                        "CPU {} · sample {}",
+                        format_optional_bp(e.cpu_bp),
+                        e.age_ms.map_or("unknown".into(), |age| format!("{age} ms"))
+                    )));
+                    if let Some(reason) = &e.pressure {
+                        lines.push(Line::from(reason.replace('_', " ")));
+                    }
+                }
             }
             None => lines.push(Line::from(Span::styled(
                 "Decision: no admission decision (job is not queued)".to_owned(),
@@ -3066,6 +3410,9 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
             "Reservation: {} MiB",
             format_mib(listed.bytes)
         )));
+        if let Some(usage) = app.diagnostic_view.usage_for(listed.ticket) {
+            push_usage_lines(app.theme, usage, lines);
+        }
     }
 }
 
@@ -3153,6 +3500,9 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
                 ));
             }
             lines.push(Line::from(first));
+            if doctor.diagnostics.is_empty() {
+                lines.push(Line::from("Diagnostics: none"));
+            }
             let mut second = Vec::new();
             if let Some(mib) = app.metrics.protected_mib {
                 second.push(Span::styled(
@@ -3227,6 +3577,16 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
                 format_optional_bytes(app.diagnostic_view.swap_free_bytes),
                 format_optional_rate(app.diagnostic_view.swapout_bytes_per_sec)
             )));
+            lines.push(Line::from(format!(
+                "CPU: {}  ·  Load 1/5/15: {} {} {}  ·  PSI CPU/memory/IO: {} / {} / {}",
+                format_optional_bp(app.metrics.cpu_bp),
+                format_optional_centi(app.metrics.load1),
+                format_optional_centi(app.metrics.load5),
+                format_optional_centi(app.metrics.load15),
+                format_optional_bp(app.metrics.psi_cpu_bp),
+                format_optional_bp(app.metrics.psi_memory_bp),
+                format_optional_bp(app.metrics.psi_io_bp)
+            )));
             if app.diagnostic_view.has_external_builds() {
                 lines.push(Line::from(Span::styled(
                     "  ⚠ external builds detected — press e for details".to_owned(),
@@ -3234,16 +3594,49 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
                 )));
             }
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "RAW DIAGNOSTICS".to_owned(),
-                theme.mint_bold(),
-            )));
-            if doctor.diagnostics.is_empty() {
-                lines.push(Line::from("Diagnostics: none"));
-            } else {
+            if !doctor.diagnostics.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "RAW DIAGNOSTICS".to_owned(),
+                    theme.mint_bold(),
+                )));
                 lines.push(Line::from("Diagnostics:"));
                 for diagnostic in &doctor.diagnostics {
                     lines.push(Line::from(format!("- {diagnostic}")));
+                }
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "ACTIVE JOB USAGE".to_owned(),
+                theme.mint_bold(),
+            )));
+            if app.diagnostic_view.usages.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No active job usage reported.".to_owned(),
+                    theme.muted(),
+                )));
+            } else {
+                for usage in &app.diagnostic_view.usages {
+                    let name = app
+                        .status
+                        .as_ref()
+                        .and_then(|status| {
+                            status.jobs.iter().find(|job| job.ticket == usage.ticket)
+                        })
+                        .map(|job| job.id.clone());
+                    let label = name
+                        .map(|name| format!("#{} {name}", usage.ticket))
+                        .unwrap_or_else(|| format!("#{}", usage.ticket));
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {label}: "), theme.cyan_bold()),
+                        Span::styled("tree CPU ".to_owned(), theme.muted()),
+                        Span::styled(format_optional_bp(usage.cpu_bp), theme.text()),
+                        Span::styled(" · RSS ".to_owned(), theme.muted()),
+                        Span::styled(format_optional_bytes(usage.rss_bytes), theme.text()),
+                        Span::styled("  ·  root CPU ".to_owned(), theme.muted()),
+                        Span::styled(format_optional_bp(usage.root_cpu_bp), theme.text()),
+                        Span::styled(" · RSS ".to_owned(), theme.muted()),
+                        Span::styled(format_optional_bytes(usage.root_rss_bytes), theme.text()),
+                    ]));
                 }
             }
         }
@@ -3412,9 +3805,21 @@ fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
                 theme.muted(),
             )));
         } else {
+            let broken = view.broken_agents();
+            if !broken.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  ⚠ {} agent PATH missing or broken — check coverage below",
+                        broken.len()
+                    ),
+                    theme.amber_bold(),
+                )));
+            }
             for agent in &view.agents {
                 let path_style = if agent.path == "covered" {
                     theme.mint()
+                } else if matches!(agent.path.as_str(), "missing" | "broken") {
+                    theme.amber_bold()
                 } else {
                     theme.amber()
                 };
@@ -3754,6 +4159,7 @@ mod tests {
             (
                 "E42".to_owned(),
                 Some(Decision {
+                    evidence: None,
                     outcome: Outcome::Wait,
                     reasons: vec![Reason::InsufficientMemory, Reason::BehindHead],
                     pending_growth: 512 * MIB,
@@ -4039,6 +4445,7 @@ mod tests {
         let mut fixture = Fixture::new(jobs).with_decision(
             "J01",
             Some(Decision {
+                evidence: None,
                 outcome: Outcome::Wait,
                 reasons: vec![Reason::InsufficientMemory],
                 pending_growth: 64 * MIB,
@@ -5236,5 +5643,212 @@ mod tests {
             assert!(agents.contains("EXTERNAL BUILDS"));
             assert!(agents.contains("RSS 312 MiB"));
         }
+    }
+
+    #[test]
+    fn host_cpu_load_and_psi_parse_render_and_keep_unknowns() {
+        let metrics = Metrics::from_diagnostics(
+            None,
+            &[
+                "cpu_bp=12550".to_owned(),
+                "load1=156".to_owned(),
+                "load5=112".to_owned(),
+                "load15=98".to_owned(),
+                "psi_cpu_bp=234".to_owned(),
+                "psi_memory_bp=0".to_owned(),
+                "psi_io_bp=unknown".to_owned(),
+            ],
+        );
+        assert_eq!(metrics.cpu_bp, Some(12550));
+        assert_eq!(metrics.load1, Some(156));
+        assert_eq!(metrics.load5, Some(112));
+        assert_eq!(metrics.load15, Some(98));
+        assert_eq!(metrics.psi_cpu_bp, Some(234));
+        assert_eq!(metrics.psi_memory_bp, Some(0));
+        assert_eq!(metrics.psi_io_bp, None);
+        assert_eq!(format_bp_percent(10_000), "100.00%");
+        assert_eq!(format_bp_percent(12550), "125.50%");
+        assert_eq!(format_bp_percent(0), "0.00%");
+        assert_eq!(format_centi(156), "1.56");
+        assert_eq!(format_optional_bp(None), "unknown");
+        assert_eq!(format_optional_centi(None), "unknown");
+        assert_eq!(cpu_sparkline_string(&[0, 5000, 10_000]), "▁▄█");
+
+        let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+        fixture.available = None;
+        fixture.diagnostics = vec![
+            "cpu_bp=12550".to_owned(),
+            "load1=156".to_owned(),
+            "load5=112".to_owned(),
+            "load15=98".to_owned(),
+            "psi_cpu_bp=234".to_owned(),
+            "psi_memory_bp=0".to_owned(),
+            "psi_io_bp=unknown".to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("host vitals refresh");
+        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.history[0].cpu_bp, Some(12550));
+        let compact = render_text(&mut app, 80, 24);
+        assert!(compact.contains("CPU"));
+        assert!(compact.contains("load 1/5/15"));
+        assert!(compact.contains("1.56"));
+        assert!(compact.contains("1.12"));
+        assert!(compact.contains("0.98"));
+        assert!(compact.contains("125.50%"));
+        assert!(compact.contains("PSI"));
+        assert!(compact.contains("cpu 2.34%"));
+        assert!(compact.contains("mem 0.00%"));
+        assert!(compact.contains("io unknown"));
+        assert!(!compact.contains("12550"));
+
+        let wide = render_text(&mut app, 120, 36);
+        assert!(wide.contains("CPU"));
+        assert!(wide.contains("load 1/5/15 1.56 1.12 0.98"));
+        assert!(wide.contains("1 sample"));
+        assert!(wide.contains("cpu 2.34% · mem 0.00% · io unknown"));
+    }
+
+    #[test]
+    fn cpu_history_is_bounded_and_never_invents_missing_samples() {
+        let mut fixture = Fixture::new(vec![]);
+        fixture.available = None;
+        let mut app = App::default();
+        for value in 100..(100 + HISTORY_LIMIT as u64 + 5) {
+            fixture.diagnostics = vec![format!("cpu_bp={value}")];
+            run_refresh(&mut app, &mut fixture).expect("cpu refresh");
+        }
+        assert_eq!(app.history.len(), HISTORY_LIMIT);
+        let expected_first = 100 + 5;
+        assert_eq!(app.history[0].cpu_bp, Some(expected_first));
+        assert_eq!(
+            app.history[HISTORY_LIMIT - 1].cpu_bp,
+            Some(100 + HISTORY_LIMIT as u64 + 4)
+        );
+        assert_eq!(app.metrics.psi_cpu_bp, None);
+
+        fixture.diagnostics = vec!["cpu_bp=unknown".to_owned()];
+        run_refresh(&mut app, &mut fixture).expect("unknown cpu refresh");
+        assert_eq!(app.history.len(), HISTORY_LIMIT);
+        assert_eq!(app.metrics.cpu_bp, None);
+        let text = render_text(&mut app, 80, 24);
+        assert!(text.contains("load unknown unknown unknown"));
+    }
+
+    #[test]
+    fn job_usage_is_parsed_and_rendered_tree_then_root() {
+        let view = DiagnosticView::parse(&[
+            "usage_ticket=1 cpu_bp=12550 rss_bytes=314572800 root_cpu_bp=5000 root_rss_bytes=unknown"
+                .to_owned(),
+            "usage_ticket=unknown cpu_bp=1".to_owned(),
+        ]);
+        assert_eq!(view.usages.len(), 1);
+        assert_eq!(
+            view.usages[0],
+            JobUsage {
+                ticket: 1,
+                cpu_bp: Some(12550),
+                rss_bytes: Some(300 * MIB),
+                root_cpu_bp: Some(5000),
+                root_rss_bytes: None,
+            }
+        );
+
+        let mut fixture = Fixture::new(vec![
+            job("build", 1, 6144, Phase::Running),
+            job("check", 2, 5120, Phase::Uncertain),
+        ]);
+        fixture.diagnostics = vec![
+            "usage_ticket=1 cpu_bp=12550 rss_bytes=314572800 root_cpu_bp=5000 root_rss_bytes=unknown".to_owned(),
+            "usage_ticket=2 cpu_bp=unknown rss_bytes=123 root_cpu_bp=unknown root_rss_bytes=100".to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("usage refresh");
+        assert_eq!(app.selected, Some(0));
+        let text = render_text(&mut app, 120, 36);
+        assert!(text.contains("Usage tree: CPU 125.50% · RSS 300 MiB"));
+        assert!(text.contains("Usage root: CPU 50.00% · RSS unknown"));
+        let tree = text.find("Usage tree:").expect("tree usage line");
+        let root = text.find("Usage root:").expect("root usage line");
+        assert!(tree < root);
+        assert!(text.contains("Active job usage"));
+        assert!(text.contains("check"));
+        assert!(text.contains("123 B"));
+        assert!(text.contains("100 B"));
+        let compact = render_text(&mut app, 80, 24);
+        assert!(compact.contains("125.50%"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        let diagnostics = render_text(&mut app, 120, 36);
+        assert!(diagnostics.contains("ACTIVE JOB USAGE"));
+        assert!(diagnostics.contains("- usage_ticket=1 cpu_bp=12550"));
+        assert!(diagnostics.contains("root CPU 50.00%"));
+    }
+
+    #[test]
+    fn agent_path_missing_or_broken_alerts_on_main_and_agents_view() {
+        let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+        fixture.diagnostics = vec![
+            "agent=claude path=covered herdr=yes".to_owned(),
+            "agent=codex path=missing herdr=no".to_owned(),
+            "agent=opencode path=broken herdr=no".to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("agent alert refresh");
+        let main = render_text(&mut app, 80, 24);
+        assert!(main.contains("agent PATH"));
+        assert!(main.contains("missing"));
+        assert!(main.contains("broken"));
+        assert!(main.contains("codex, opencode"));
+        assert!(!main.contains("AGENT PATH COVERAGE"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        );
+        let agents = render_text(&mut app, 100, 40);
+        assert!(agents.contains("AGENT PATH COVERAGE"));
+        assert!(agents.contains("2 agent PATH missing or broken"));
+        assert!(agents.contains("PATH covered"));
+        assert!(agents.contains("PATH missing"));
+        assert!(agents.contains("PATH broken"));
+    }
+
+    #[test]
+    fn demo_exposes_host_vitals_sparkline_and_active_job_usage() {
+        let frames: Vec<DemoFrame> = (0..DEMO_SCENES).map(demo_frame).collect();
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.history.iter().all(|point| point.cpu_bp.is_some()))
+        );
+        let wide = snapshot(120, 36).expect("wide demo snapshot");
+        assert!(wide.contains("CPU"));
+        assert!(wide.contains("load 1/5/15 1.30 1.02 0.82"));
+        assert!(wide.contains("PSI"));
+        assert!(wide.contains("cpu 1.06% · mem 2.85% · io 0.64%"));
+        assert!(wide.contains("Active job usage"));
+        assert!(wide.contains("118.50%"));
+        assert!(wide.contains("12.50%"));
+        let compact = snapshot(80, 24).expect("compact demo snapshot");
+        assert!(compact.contains("CPU"));
+        assert!(compact.contains("load 1/5/15"));
+        assert!(compact.contains("PSI"));
+        assert!(compact.contains("cpu 1.06%"));
+        assert!(compact.contains("mem 2.85%"));
+        assert!(compact.contains("io 0.64%"));
+
+        let mut app = App::new(Theme::plain());
+        app.demo = true;
+        let mut source = DemoSource::new();
+        source
+            .load(DEMO_SNAPSHOT_SCENE, &mut app)
+            .expect("demo load");
+        assert_eq!(app.metrics.cpu_bp, Some(7480));
+        assert_eq!(app.metrics.load1, Some(130));
+        assert_eq!(app.metrics.psi_memory_bp, Some(285));
     }
 }

@@ -11,6 +11,7 @@ use super::{Decision, Input, Outcome, Reason, Sample};
 pub fn decide(input: Input<'_>) -> Decision {
     if input.requested == 0 {
         return Decision {
+            evidence: None,
             outcome: Outcome::Bypass,
             reasons: Vec::new(),
             pending_growth: 0,
@@ -86,6 +87,20 @@ pub fn decide(input: Input<'_>) -> Decision {
     };
 
     Decision {
+        evidence: Some(super::Evidence {
+            requested: input.requested,
+            margin: input.margin,
+            available: fresh_sample.map(|s| s.available),
+            ancestor_free: fresh_sample.and_then(|s| s.ancestor_free),
+            age_ms: input
+                .sample
+                .and_then(|s| input.now_ms.checked_sub(s.measured_ms)),
+            active: input.active.len(),
+            limit: input.max_active,
+            head: input.head_ticket,
+            cpu_bp: None,
+            pressure: None,
+        }),
         outcome,
         reasons,
         pending_growth,

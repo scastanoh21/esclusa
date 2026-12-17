@@ -59,4 +59,20 @@ pub struct Decision {
     pub reasons: Vec<Reason>,
     pub pending_growth: u64,
     pub budget: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    pub requested: u64,
+    pub margin: u64,
+    pub available: Option<u64>,
+    pub ancestor_free: Option<u64>,
+    pub age_ms: Option<u64>,
+    pub active: usize,
+    pub limit: usize,
+    pub head: u64,
+    pub cpu_bp: Option<u64>,
+    pub pressure: Option<String>,
 }

@@ -997,6 +997,23 @@ fn write_decision(out: &mut impl Write, decision: &crate::policy::Decision) -> i
         }
         writeln!(out)?;
     }
+    if let Some(e) = &decision.evidence {
+        let value = |v: Option<u64>| v.map_or_else(|| "unknown".into(), |x| x.to_string());
+        writeln!(
+            out,
+            "requested={} available={} margin={} ancestor_free={} active={}/{} head={} sample_age_ms={} cpu_bp={} pressure_reason={}",
+            e.requested,
+            value(e.available),
+            e.margin,
+            value(e.ancestor_free),
+            e.active,
+            e.limit,
+            e.head,
+            value(e.age_ms),
+            value(e.cpu_bp),
+            e.pressure.as_deref().unwrap_or("unknown")
+        )?;
+    }
     writeln!(out, "pending_growth: {}", decision.pending_growth)?;
     writeln!(out, "budget: {}", decision.budget)
 }

@@ -1050,14 +1050,15 @@ exec /bin/sh -c 'pnpm exec tsc -b && pnpm typecheck'"#,
     for agent in ["claude", "opencode", "agy"] {
         call(&["herdr", "run", "--", agent, "literal $() ; *", ""], true);
     }
+    call(&["agent", "--", "agy", "literal $() ; *", ""], true);
     assert_eq!(
         fs::read_to_string(home.join("calls")).unwrap(),
-        "exec tsc -b\ntypecheck\n".repeat(3)
+        "exec tsc -b\ntypecheck\n".repeat(4)
     );
     let Reply::Status { jobs, .. } = h.call(Request::Status).result else {
         panic!()
     };
-    assert_eq!(jobs.len(), 6);
+    assert_eq!(jobs.len(), 8);
     assert!(
         jobs.iter()
             .all(|j| j.bytes == 5120 << 20 && j.phase == Phase::Finished(0))
@@ -1067,4 +1068,40 @@ exec /bin/sh -c 'pnpm exec tsc -b && pnpm typecheck'"#,
         &["herdr", "exec", "--", "claude", "literal $() ; *", ""],
         false,
     );
+}
+
+#[test]
+fn wait_exposes_local_budget_and_old_decisions_deserialize() {
+    let h = Host::new();
+    let mut active = h.submit(1);
+    grant(&mut active, 1);
+    let mut queued = h.submit(2);
+    h.call(Request::Drain);
+    let why = h.call(Request::Why { id: "2".into() });
+    let Reply::Job {
+        decision: Some(decision),
+        ..
+    } = why.result
+    else {
+        panic!()
+    };
+    assert!(
+        decision
+            .reasons
+            .contains(&puffkip::policy::Reason::Draining)
+    );
+    let evidence = decision.evidence.unwrap();
+    assert_eq!(
+        (evidence.requested, evidence.margin, evidence.available),
+        (1 << 20, 2048 << 20, Some(8394 << 20))
+    );
+    assert_eq!(evidence.cpu_bp, None);
+    let old: puffkip::policy::Decision = serde_json::from_str(
+        r#"{"outcome":"Wait","reasons":["BehindHead"],"pending_growth":1,"budget":2}"#,
+    )
+    .unwrap();
+    assert!(old.evidence.is_none());
+    h.call(Request::Cancel { id: "2".into() });
+    assert!(matches!(reply(&mut queued), Reply::Job { .. }));
+    finish(&mut active, 1);
 }

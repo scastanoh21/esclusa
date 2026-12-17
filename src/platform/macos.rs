@@ -75,6 +75,9 @@ impl Drop for Monitor {
 }
 
 impl Sampler for Monitor {
+    fn native(&self) -> bool {
+        true
+    }
     fn new(swap_floor_bytes: u64) -> Self {
         Monitor::new(swap_floor_bytes)
     }

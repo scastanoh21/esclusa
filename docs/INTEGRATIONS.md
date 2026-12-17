@@ -44,6 +44,21 @@ puffkip shims disable --yes
 
 Standard covers pnpm, cargo, tsc, vite, vitest, docker and docker-compose. Extended adds node and rustc. Omit `--shell` to leave startup files unchanged. Set `--shell bash` or `--shell zsh` for a managed PATH block. Open a new shell after changes. In CI and SSH sessions use `shims exec` on the execution host after enabling a profile. It prepends `~/.local/share/puffkip/shims` for that command. PATH order after the shims selects the real tool, including mise. Absolute tool paths and clients that reset PATH can bypass shims. Use explicit `puffkip run` where needed. Nested commands still require the daemon's identity checks.
 
+## Antigravity CLI
+
+Antigravity CLI (`agy`) discovers the shared `~/.agents/skills/puffkip/SKILL.md`. Install only the shared skill with `puffkip init --non-interactive --skill --yes`. To connect the local read-only MCP server too, explicitly select agy in the setup checklist or preview, apply and later remove its registration.
+
+```sh
+puffkip integrations enable agy --dry-run
+puffkip integrations enable agy --yes
+puffkip doctor
+puffkip integrations disable agy --yes
+```
+
+[Antigravity's global MCP configuration](https://antigravity.google/docs/mcp/) is shared with other Google clients. Puffkip manages only `mcpServers.puffkip` in `~/.gemini/config/mcp_config.json`. It uses local stdio, an absolute executable and the selected daemon's host ID. Inspect it with `agy mcp list`. Automatic setup and bulk enable skip this shared Google registration. No global instruction file is created. Disable removes the owned registration and releases a managed skill when no other managed client needs it. Local edits and foreign entries are protected. Uninstall also checks ownership.
+
+After enabling Standard shims, run `puffkip agent -- agy` directly or `puffkip herdr run -- agy` through Core. Both validate the executable and real pnpm and put shims first without booking the agent. A recognized external child with missing pnpm coverage under a covered launcher triggers `warning=child_path_lost`. This is sampled evidence, so a short command or unreadable child environment may go unnoticed. Verify PATH inside the actual build shell.
+
 ## Herdr Core launch
 
 A running Core may have inherited PATH before shims were enabled. New interactive shell settings do not repair that environment. On the execution machine, enable Standard once and check the local agent and pnpm toolchain.

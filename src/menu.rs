@@ -315,9 +315,11 @@ impl App {
             .collect();
         let shell = shell.filter(|s| !s.is_empty()).map(str::to_owned);
         let mut items = Vec::new();
-        for index in 0..entries.len() {
+        for (index, entry) in entries.iter().enumerate() {
             items.push(Item::Connect(index));
-            items.push(Item::Guidance(index));
+            if entry.name != "agy" {
+                items.push(Item::Guidance(index));
+            }
         }
         if offline {
             items.push(Item::Service);

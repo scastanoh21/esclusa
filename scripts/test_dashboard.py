@@ -46,6 +46,7 @@ def session(width, height, color):
             else:
                 assert b"38;2;" not in frame and b"48;2;" not in frame
             assert b"daemon" in header and b"external" in frame
+            assert b"CPU" in frame and b"PSI" in frame and b"load" in frame
             assert b"Swap" in frame and b"swapout" in frame
             os.write(master, b"e")
             until(b"External builds:")

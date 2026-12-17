@@ -250,6 +250,14 @@ Use `export PUFFKIP_ADAPTER_MIB=512` only for a small test session with known re
 
 `dashboard` requires an interactive terminal. Shell adapters change only the current shell and provide `puffkip_adapters_cleanup`. For a local MCP server use executable `puffkip` with `mcp --host HOST`, where `HOST` is the 32-character hex value from `status --json`. Keep stdout reserved for JSON-RPC.
 
+## Reading live usage
+
+Run `puffkip top` on the execution host. Use the arrow keys to select a job and Page Up or Page Down for details. Press `d` for doctor readings and `e` to investigate external builds and agent coverage. The sparklines retain up to 32 observations in memory. Load averages are runnable demand over 1, 5 and 15 minutes. Linux PSI is the percentage of the last ten seconds with some tasks stalled on CPU, memory or I/O, reported as the kernel's avg10. Memory admission separately uses full PSI. macOS has no Linux PSI.
+
+`puffkip doctor --json` reports CPU and PSI in basis points, load in hundredths and resident memory in bytes. Host CPU is a fraction of total capacity. Job CPU is measured in cores, so 150% means about one and a half cores. Tree readings include the root. Do not add them together. RSS may include shared pages. A process must match boot and start identity and have verified ancestry. Very short or reparented work can be missed. First samples, stale readings, missing permissions and unavailable counters can yield unknown. No sample history or process arguments are written to scheduler state.
+
+Use `puffkip plan --mib 512 --json` or `puffkip why ID --json` to inspect the requested bytes, available and protected memory, constrained ancestor headroom, sample age, active slots, pending growth, pressure and budget. Older daemons may omit evidence. A plan is advisory and does not reserve anything.
+
 ## Linux pressure and swap recovery
 
 Use `puffkip why ID` to distinguish a pressure hold from insufficient budget, a drain or a job ahead. Check `puffkip doctor` on that same host. The first swap counter sample establishes a baseline. Missing required inputs block admission. Full memory PSI avg10 at or above 1% closes immediately. Swap-out at or above 8 MiB/s for 5 seconds also closes admission. On machines with configured swap, free swap below the configured floor (default 1 GiB) closes immediately. With no configured swap this floor does not apply.

@@ -235,6 +235,9 @@ pub struct Monitor {
 }
 
 impl Sampler for Monitor {
+    fn native(&self) -> bool {
+        true
+    }
     fn new(swap_floor_bytes: u64) -> Self {
         let raw_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page_size = u64::try_from(raw_page_size).ok().filter(|value| *value > 0);

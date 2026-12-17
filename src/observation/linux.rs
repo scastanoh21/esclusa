@@ -46,7 +46,7 @@ fn read(root: &Path, pid: u32) -> io::Result<Option<Process>> {
         .split(|b| *b == 0)
         .map(|s| OsString::from_vec(s.to_vec()))
         .collect();
-    let env = if agent_name(&argv).is_some() {
+    let env = if agent_name(&argv).is_some() || super::build_profile(&argv).is_some() {
         bounded(&dir.join("environ")).ok()
     } else {
         None
@@ -142,6 +142,18 @@ mod tests {
         fixture(root, 14, 21, &["pnpm", "typecheck"]);
         fixture(root, 15, 13, &["pnpm", "exec", "tsc", "--watch"]);
         fixture(root, 16, 1, &["agy"]);
+        let (mut lost, _) = scan(root).unwrap();
+        for r in &mut lost {
+            match r.id.pid {
+                10 => r.path = "covered",
+                11 => r.path = "missing",
+                _ => {}
+            }
+        }
+        assert!(
+            summarize(lost, &[], false)
+                .contains(&"warning=child_path_lost agent=claude".to_owned())
+        );
         let (rows, partial) = scan(root).unwrap();
         assert!(!partial);
         let mut leader = rows.iter().find(|r| r.id.pid == 11).unwrap().id.clone();
