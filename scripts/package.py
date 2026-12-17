@@ -1,4 +1,4 @@
-"""Build, check and stage a native Esclusa archive. No installation or upload."""
+"""Build, check and stage a native Puffkip archive. No installation or upload."""
 
 import argparse
 import gzip
@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "target/dist"
 FILES = (
     "README.md",
+    "assets/puffkip.svg",
     "docs/CALIBRATION.md",
     "docs/COMPARISON.md",
     "docs/DESIGN.md",
@@ -22,7 +23,7 @@ FILES = (
     "docs/OPERATIONS.md",
     "docs/ROADMAP.md",
     "docs/THREAT_MODEL.md",
-    "skills/esclusa/SKILL.md",
+    "skills/puffkip/SKILL.md",
 )
 
 
@@ -30,11 +31,11 @@ def build(target):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
     ))
-    version = next(p["version"] for p in metadata["packages"] if p["name"] == "esclusa")
+    version = next(p["version"] for p in metadata["packages"] if p["name"] == "puffkip")
     rustc = subprocess.check_output(["rustc", "-vV"], text=True)
     host = next(line.split()[1] for line in rustc.splitlines() if line.startswith("host: "))
     home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
-    flags = [f"--remap-path-prefix={ROOT}=/esclusa", f"--remap-path-prefix={home}=/cargo"]
+    flags = [f"--remap-path-prefix={ROOT}=/puffkip", f"--remap-path-prefix={home}=/cargo"]
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
     env.pop("CARGO_BUILD_TARGET", None)
     env.setdefault("CARGO_BUILD_JOBS", "2")
@@ -45,12 +46,12 @@ def build(target):
         env["CARGO_TARGET_" + target.upper().replace("-", "_") + "_LINKER"] = str(linker)
         extra = ["--target", target]
     messages = subprocess.check_output(
-        ["cargo", "build", "--release", "--locked", "--bin", "esclusa",
+        ["cargo", "build", "--release", "--locked", "--bin", "puffkip",
          "--target-dir", "target", "--message-format=json-render-diagnostics", *extra], env=env
     )
     targets = [Path(m["executable"]) for m in map(json.loads, messages.splitlines())
-               if m.get("executable") and m["target"]["name"] == "esclusa"]
-    if targets != [ROOT / "target" / (target or "") / "release/esclusa"]:
+               if m.get("executable") and m["target"]["name"] == "puffkip"]
+    if targets != [ROOT / "target" / (target or "") / "release/puffkip"]:
         raise ValueError("expected one native release build without a target override")
     binary = targets[0].read_bytes()
     if any(os.fsencode(path) in binary for path in (ROOT, home)):
@@ -64,7 +65,7 @@ def pack(name, files):
         with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as tar:
             for path, content in sorted(files.items()):
                 entry = tarfile.TarInfo(f"{name}/{path}")
-                entry.mode = 0o755 if path == "bin/esclusa" else 0o644
+                entry.mode = 0o755 if path == "bin/puffkip" else 0o644
                 entry.size = len(content)
                 tar.addfile(entry, io.BytesIO(content))
     return output.getvalue()
@@ -85,18 +86,18 @@ def verify(data, name, files, version, directory, emulator=None):
 
     def cli(*args):
         return subprocess.run(
-            ([emulator] if emulator else []) + [directory / "bin/esclusa", *args], cwd=directory,
-            env={"HOME": str(directory), "ESCLUSA_HOME": str(directory), "PATH": str(directory / "bin")},
+            ([emulator] if emulator else []) + [directory / "bin/puffkip", *args], cwd=directory,
+            env={"HOME": str(directory), "PUFFKIP_HOME": str(directory), "PATH": str(directory / "bin")},
             capture_output=True, timeout=10, text=True, stdin=subprocess.DEVNULL,
         )
 
     result = cli("--version")
-    if result.returncode or result.stdout.strip() != f"esclusa {version}":
+    if result.returncode or result.stdout.strip() != f"puffkip {version}":
         raise ValueError("packaged version mismatch")
     for command in ("daemon", "run", "mcp", "dashboard", "adapters", "recover", "init", "service", "update", "uninstall", "rollback"):
         cli(command, "--help").check_returncode()
     frame = cli("top", "--demo", "--snapshot", "80x24")
-    if frame.returncode or "DEMO" not in frame.stdout:
+    if frame.returncode or not all(text in frame.stdout for text in ("DEMO", "Puffkip", "Check jobs", "age 12 ms")):
         raise ValueError("packaged demo failed")
     if emulator:
         # QEMU user-mode cannot faithfully exercise native process identity and IPC.
@@ -117,8 +118,8 @@ def main():
     parser.add_argument("--target", choices=["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"])
     parser.add_argument("--emulator", help="absolute path to the user-mode emulator for smoke tests")
     args = parser.parse_args()
-    version, host, files["bin/esclusa"] = build(args.target)
-    name = f"esclusa-{version}-{host}"
+    version, host, files["bin/puffkip"] = build(args.target)
+    name = f"puffkip-{version}-{host}"
     data = pack(name, files)
     if data != pack(name, files):
         raise ValueError("non-deterministic archive")

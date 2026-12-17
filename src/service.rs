@@ -1,7 +1,7 @@
 //! User-scoped launchd (macOS) and systemd user (Linux) service management.
 //!
 //! The service always runs this user's daemon with an explicit, absolute
-//! `ESCLUSA_HOME`. Definitions are written atomically and only when the target
+//! `PUFFKIP_HOME`. Definitions are written atomically and only when the target
 //! is absent or is a previously managed definition for this service. Foreign
 //! files, symlinks and unexpected directories are refused.
 
@@ -135,7 +135,7 @@ impl Spec {
         validate_identifier(SLUG, "slug")?;
         validate_identifier(SERVICE, "service")?;
         require_absolute(&home, "HOME")?;
-        require_absolute(&state_home, "ESCLUSA_HOME")?;
+        require_absolute(&state_home, "PUFFKIP_HOME")?;
         require_absolute(&current_exe, "current executable")?;
         path_text(&home)?;
         path_text(&state_home)?;
@@ -721,11 +721,11 @@ fn append_install_steps(steps: &mut Vec<String>, spec: &Spec, state: DefinitionS
     let state_home = spec.state_home.display();
     match spec.kind {
         Kind::Launchd => steps.push(format!(
-            "write launchd definition {definition} for {binary} with ESCLUSA_HOME={state_home}"
+            "write launchd definition {definition} for {binary} with PUFFKIP_HOME={state_home}"
         )),
         Kind::Systemd => {
             steps.push(format!(
-                "write systemd user unit {definition} for {binary} with ESCLUSA_HOME={state_home}"
+                "write systemd user unit {definition} for {binary} with PUFFKIP_HOME={state_home}"
             ));
             steps.push("reload systemd user manager".to_string());
         }
@@ -817,8 +817,8 @@ WantedBy=default.target\n"
 
 fn marker_line(kind: Kind) -> String {
     match kind {
-        Kind::Launchd => format!("<!-- esclusa-managed: {SERVICE} -->"),
-        Kind::Systemd => format!("# esclusa-managed: {SERVICE}"),
+        Kind::Launchd => format!("<!-- puffkip-managed: {SERVICE} -->"),
+        Kind::Systemd => format!("# puffkip-managed: {SERVICE}"),
     }
 }
 
@@ -1189,7 +1189,7 @@ mod tests {
         Spec::build(
             kind,
             home.to_path_buf(),
-            home.join(".esclusa"),
+            home.join(".puffkip"),
             exe.to_path_buf(),
             current_uid(),
         )
@@ -1356,24 +1356,24 @@ mod tests {
     fn stable_link_used_only_when_it_points_to_current_exe() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let release = home.join("opt/esclusa-1/bin/esclusa");
+        let release = home.join("opt/puffkip-1/bin/puffkip");
         fs::create_dir_all(release.parent().unwrap()).unwrap();
         fs::write(&release, b"binary").unwrap();
-        let link = home.join(".local/bin/esclusa");
+        let link = home.join(".local/bin/puffkip");
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(&release, &link).unwrap();
 
         let spec = Spec::build(
             Kind::Launchd,
             home.to_path_buf(),
-            home.join(".esclusa"),
+            home.join(".puffkip"),
             release.clone(),
             current_uid(),
         )
         .unwrap();
         assert_eq!(spec.binary, link);
 
-        let other = home.join("other/esclusa");
+        let other = home.join("other/puffkip");
         fs::create_dir_all(other.parent().unwrap()).unwrap();
         fs::write(&other, b"other").unwrap();
         fs::remove_file(&link).unwrap();
@@ -1381,12 +1381,12 @@ mod tests {
         let spec = Spec::build(
             Kind::Launchd,
             home.to_path_buf(),
-            home.join(".esclusa"),
+            home.join(".puffkip"),
             release,
             current_uid(),
         )
         .unwrap();
-        assert_eq!(spec.binary, home.join("opt/esclusa-1/bin/esclusa"));
+        assert_eq!(spec.binary, home.join("opt/puffkip-1/bin/puffkip"));
         assert_eq!(fs::read_link(&link).unwrap(), other);
     }
 
@@ -1394,7 +1394,7 @@ mod tests {
     fn launchd_definition_escapes_paths_and_has_explicit_state_home() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let exe = home.join("bin/esclusa");
+        let exe = home.join("bin/puffkip");
         let state_home = home.join("state & < > \" '");
         let spec = Spec::build(
             Kind::Launchd,
@@ -1406,10 +1406,10 @@ mod tests {
         .unwrap();
         assert!(
             spec.definition_path
-                .ends_with("Library/LaunchAgents/io.esclusa.daemon.plist")
+                .ends_with("Library/LaunchAgents/io.puffkip.daemon.plist")
         );
         assert!(spec.content.contains("&amp; &lt; &gt; &quot; &apos;"));
-        assert!(spec.content.contains("<key>ESCLUSA_HOME</key>"));
+        assert!(spec.content.contains("<key>PUFFKIP_HOME</key>"));
         assert!(spec.content.contains("<string>daemon</string>"));
         assert!(spec.content.contains("<key>Label</key>"));
         assert!(is_owned_definition(Kind::Launchd, &spec.content));
@@ -1419,7 +1419,7 @@ mod tests {
     fn systemd_definition_escapes_exec_and_environment() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let exe = home.join("bin dir/esclusa $100% \"q\" \\x");
+        let exe = home.join("bin dir/puffkip $100% \"q\" \\x");
         let state_home = home.join("state \"q\" % \\ $");
         let spec = Spec::build(
             Kind::Systemd,
@@ -1431,7 +1431,7 @@ mod tests {
         .unwrap();
         assert!(
             spec.definition_path
-                .ends_with(".config/systemd/user/io.esclusa.daemon.service")
+                .ends_with(".config/systemd/user/io.puffkip.daemon.service")
         );
         let exe_text = exe.to_str().unwrap();
         let expected_exec = exe_text
@@ -1450,7 +1450,7 @@ mod tests {
             .replace('%', "%%");
         assert!(
             spec.content
-                .contains(&format!("Environment=\"ESCLUSA_HOME={expected_env}\""))
+                .contains(&format!("Environment=\"PUFFKIP_HOME={expected_env}\""))
         );
         assert!(is_owned_definition(Kind::Systemd, &spec.content));
     }
@@ -1459,12 +1459,12 @@ mod tests {
     fn rejects_relative_and_control_paths() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().to_path_buf();
-        let exe = home.join("bin/esclusa");
+        let exe = home.join("bin/puffkip");
         assert!(
             Spec::build(
                 Kind::Systemd,
                 PathBuf::from("relative"),
-                home.join(".esclusa"),
+                home.join(".puffkip"),
                 exe.clone(),
                 current_uid()
             )
@@ -1496,7 +1496,7 @@ mod tests {
     fn dry_run_prints_plan_with_no_side_effects_or_commands() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let spec = spec_for(Kind::Systemd, home, &home.join("bin/esclusa"));
+        let spec = spec_for(Kind::Systemd, home, &home.join("bin/puffkip"));
         let mut runner = FakeRunner::new();
         for action in [
             Action::Start,
@@ -1515,7 +1515,7 @@ mod tests {
         }
         assert!(runner.calls.is_empty());
         assert!(!home.join(".config").exists());
-        assert!(!home.join(".esclusa").exists());
+        assert!(!home.join(".puffkip").exists());
 
         let mut output: Vec<u8> = Vec::new();
         let mut manager = SystemManager::new(Kind::Systemd, &mut runner);
@@ -1540,7 +1540,7 @@ mod tests {
     fn injected_manager_orchestrates_actions() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let spec = spec_for(Kind::Systemd, home, &home.join("bin/esclusa"));
+        let spec = spec_for(Kind::Systemd, home, &home.join("bin/puffkip"));
         let mut manager = FakeManager::new(DefinitionState::Outdated);
 
         let mut output: Vec<u8> = Vec::new();
@@ -1607,7 +1607,7 @@ mod tests {
     fn systemd_lifecycle_updates_and_removes_installed_file() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let spec = spec_for(Kind::Systemd, home, &home.join("bin/esclusa"));
+        let spec = spec_for(Kind::Systemd, home, &home.join("bin/puffkip"));
         let unit = spec.systemd_unit();
         let mut runner = FakeRunner::new();
 
@@ -1674,7 +1674,7 @@ mod tests {
             Kind::Systemd,
             home.to_path_buf(),
             home.join("other-state"),
-            home.join("bin/esclusa"),
+            home.join("bin/puffkip"),
             current_uid(),
         )
         .unwrap();
@@ -1777,7 +1777,7 @@ mod tests {
     fn launchd_lifecycle_uses_loaded_state_without_disrupting_start() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let spec = spec_for(Kind::Launchd, home, &home.join("bin/esclusa"));
+        let spec = spec_for(Kind::Launchd, home, &home.join("bin/puffkip"));
         let target = spec.launchd_target();
         let domain = spec.launchd_domain();
         let path = spec.definition_path.to_str().unwrap().to_string();
@@ -1911,7 +1911,7 @@ mod tests {
     fn foreign_overwrites_and_symlinks_are_refused() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let systemd = spec_for(Kind::Systemd, home, &home.join("bin/esclusa"));
+        let systemd = spec_for(Kind::Systemd, home, &home.join("bin/puffkip"));
         fs::create_dir_all(systemd.definition_path.parent().unwrap()).unwrap();
         fs::write(&systemd.definition_path, b"foreign definition").unwrap();
         let mut runner = FakeRunner::new();
@@ -1933,7 +1933,7 @@ mod tests {
         );
         assert!(runner.calls.is_empty());
 
-        let launchd = spec_for(Kind::Launchd, home, &home.join("bin/esclusa"));
+        let launchd = spec_for(Kind::Launchd, home, &home.join("bin/puffkip"));
         fs::create_dir_all(launchd.definition_path.parent().unwrap()).unwrap();
         let target = home.join("outside-target");
         fs::write(&target, b"keep").unwrap();
@@ -1968,7 +1968,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let spec = spec_for(Kind::Launchd, home, &home.join("bin/esclusa"));
+        let spec = spec_for(Kind::Launchd, home, &home.join("bin/puffkip"));
         symlink(outside.path(), home.join("Library")).unwrap();
         let mut runner = FakeRunner::new();
         let mut manager = SystemManager::new(Kind::Launchd, &mut runner);
@@ -1987,7 +1987,7 @@ mod tests {
         assert!(
             !outside
                 .path()
-                .join("LaunchAgents/io.esclusa.daemon.plist")
+                .join("LaunchAgents/io.puffkip.daemon.plist")
                 .exists()
         );
     }

@@ -1,4 +1,4 @@
-//! Read-only terminal dashboard for one pinned Esclusa host.
+//! Read-only terminal dashboard for one pinned Puffkip host.
 
 use std::{
     collections::VecDeque,
@@ -23,6 +23,7 @@ use ratatui::{
 };
 
 use crate::{
+    mascot::{self, Mood},
     policy::{Decision, Outcome, Reason},
     protocol::{Job, Phase, Reply, Request, Response},
 };
@@ -49,10 +50,10 @@ const SIGNATURE: [char; 4] = ['▂', '▄', '▆', '█'];
 const GIB: u64 = 1024 * MIB;
 
 const DEMO_HOST: &str = "a17c9e42d1b84f06a17c9e42d1b84f06";
-const DEMO_SCENES: usize = 4;
+const DEMO_SCENES: usize = 6;
 const DEMO_SNAPSHOT_SCENE: usize = 2;
 const DEMO_BASE_SAMPLES: usize = 12;
-const DEMO_SAMPLES: [(u64, bool); 15] = [
+const DEMO_SAMPLES: [(u64, bool); 17] = [
     (6840, true),
     (6612, true),
     (6730, true),
@@ -65,9 +66,11 @@ const DEMO_SAMPLES: [(u64, bool); 15] = [
     (8342, false),
     (8370, false),
     (8394, false),
-    (8260, false),
+    (8260, true),
     (7980, true),
     (8394, false),
+    (8500, false),
+    (8620, false),
 ];
 
 /// Run the interactive read-only dashboard against the caller's query function.
@@ -169,18 +172,20 @@ fn interactive_loop(app: &mut App, source: &mut impl Source) -> io::Result<()> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
-    let mut next_refresh = Instant::now();
+    let start = Instant::now();
+    let mut next_refresh = start;
     loop {
         if Instant::now() >= next_refresh {
             source.refresh(app)?;
             next_refresh = Instant::now() + source.interval();
         }
+        app.tick = (start.elapsed().as_millis() / 500) as u64;
         terminal.draw(|frame| render(frame, app))?;
         if app.quit {
             break;
         }
         let timeout = next_refresh.saturating_duration_since(Instant::now());
-        if event::poll(timeout)? {
+        if event::poll(timeout.min(Duration::from_millis(500)))? {
             match event::read()? {
                 Event::Key(key) if is_action_key(&key) => match handle_key(app, key) {
                     KeyOutcome::Quit => break,
@@ -313,6 +318,7 @@ struct Metrics {
     protected_mib: Option<u64>,
     pressure_closed: Option<bool>,
     sample_age: Option<u64>,
+    head_memory_blocked: bool,
 }
 
 impl Metrics {
@@ -322,7 +328,9 @@ impl Metrics {
             ..Self::default()
         };
         for diagnostic in diagnostics {
-            if let Some(value) = diagnostic
+            if diagnostic == "head_memory_blocked=true" {
+                metrics.head_memory_blocked = true;
+            } else if let Some(value) = diagnostic
                 .strip_prefix("total_bytes=")
                 .and_then(|value| value.parse::<u64>().ok())
             {
@@ -365,6 +373,7 @@ struct WhyView {
 }
 
 struct App {
+    tick: u64,
     theme: Theme,
     demo: bool,
     pinned_host: Option<String>,
@@ -394,6 +403,7 @@ impl App {
     fn new(theme: Theme) -> Self {
         Self {
             theme,
+            tick: 0,
             demo: false,
             pinned_host: None,
             status: None,
@@ -726,6 +736,8 @@ fn demo_frame(scene: usize) -> DemoFrame {
         })
         .collect();
     let jobs = match scene {
+        5 => vec![],
+        4 => vec![make_job("typecheck", 2, 5120, Phase::Running)],
         0 | 1 => vec![
             make_job("build-web", 1, 6144, Phase::Running),
             make_job("typecheck", 2, 5120, Phase::Queued),
@@ -748,26 +760,30 @@ fn demo_frame(scene: usize) -> DemoFrame {
         ],
     };
     let decisions = match scene {
-        0 | 1 => vec![
-            (
-                "typecheck".to_owned(),
-                Some(Decision {
-                    outcome: Outcome::Wait,
-                    reasons: vec![Reason::InsufficientMemory],
-                    pending_growth: 512 * MIB,
-                    budget: 2048 * MIB,
-                }),
-            ),
-            (
-                "vitest".to_owned(),
-                Some(Decision {
-                    outcome: Outcome::Wait,
-                    reasons: vec![Reason::BehindHead],
-                    pending_growth: 0,
-                    budget: 2048 * MIB,
-                }),
-            ),
-        ],
+        4 | 5 => Vec::new(),
+        0 | 1 => ["typecheck", "vitest"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let mut reasons = Vec::new();
+                if pressure_closed {
+                    reasons.push(Reason::Pressure);
+                }
+                if index != 0 {
+                    reasons.push(Reason::BehindHead);
+                }
+                reasons.push(Reason::AtCapacity);
+                (
+                    id.to_owned(),
+                    Some(Decision {
+                        outcome: Outcome::Wait,
+                        reasons,
+                        pending_growth: 512 * MIB,
+                        budget: (available_mib - protected_mib - 512) * MIB,
+                    }),
+                )
+            })
+            .collect(),
         2 => vec![
             (
                 "typecheck".to_owned(),
@@ -827,7 +843,7 @@ fn demo_frame(scene: usize) -> DemoFrame {
     diagnostics.push("sample_age=12 ms".into());
     DemoFrame {
         host: DEMO_HOST.to_owned(),
-        draining: false,
+        draining: scene == 4,
         degraded: scene == 2,
         available_bytes: available_mib * MIB,
         total_mib,
@@ -905,6 +921,7 @@ impl DemoSource {
             protected_mib: Some(frame.protected_mib),
             pressure_closed: Some(frame.pressure_closed),
             sample_age: Some(frame.sample_age),
+            head_memory_blocked: matches!(scene, 2 | 3),
         };
         app.status = Some(StatusView {
             draining: frame.draining,
@@ -932,6 +949,9 @@ impl DemoSource {
 }
 
 impl Source for DemoSource {
+    fn interval(&self) -> Duration {
+        Duration::from_secs(3)
+    }
     fn refresh(&mut self, app: &mut App) -> io::Result<()> {
         let scene = self.next_scene.min(DEMO_SCENES - 1);
         self.load(scene, app)
@@ -966,6 +986,46 @@ impl Source for DemoSource {
     }
 }
 
+// This is an explanation of the last observed host state. Animation ticks
+// neither poll the daemon nor advance the measurement history.
+fn mood(app: &App) -> (Mood, &'static str) {
+    let (draining, running, queued, uncertain, _) = summary(app);
+    if draining {
+        return (Mood::Drain, "Draining");
+    }
+    if uncertain > 0 {
+        return (Mood::Alert, "Check jobs");
+    }
+    let pressure = app.metrics.pressure_closed;
+    if pressure == Some(true) {
+        return if queued > 0 && running == 0 {
+            (Mood::Alert, "On hold")
+        } else {
+            (Mood::Puffy, "Pressure")
+        };
+    }
+    if pressure.is_none() || app.metrics.available.is_none() {
+        return (Mood::Alert, "No reading");
+    }
+    if app
+        .history
+        .iter()
+        .rev()
+        .nth(1)
+        .is_some_and(|p| p.pressure_closed == Some(true))
+    {
+        return (Mood::Recovering, "Recovering");
+    }
+    if queued > 0 && (running == 0 || app.metrics.head_memory_blocked) {
+        return (Mood::Alert, "Waiting");
+    }
+    if running > 0 {
+        (Mood::Swimming, "Swimming")
+    } else {
+        (Mood::Idle, "Sleeping")
+    }
+}
+
 fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -975,7 +1035,10 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
         render_tiny(frame, app, area);
         return;
     }
-    let header_content = header_lines(app, area.width);
+    let fish = area.width >= 80 && area.height >= 20;
+    let panel_width = if fish { area.width - 18 } else { area.width };
+    let mut header_content = header_lines(app, panel_width);
+    header_content[0] = header_brand_line(app, area.width);
     let footer_h = 1u16;
     let max_header = area.height.saturating_sub(footer_h + 2).max(1);
     let header_h = (header_content.len() as u16).min(max_header);
@@ -988,7 +1051,7 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     };
     let body_h = remaining_after_header.saturating_sub(vitals_h);
     let header_area = Rect::new(area.x, area.y, area.width, header_h);
-    let vitals_area = Rect::new(area.x, area.y + header_h, area.width, vitals_h);
+    let vitals_area = Rect::new(area.x, area.y + header_h, panel_width, vitals_h);
     let body_area = Rect::new(area.x, area.y + header_h + vitals_h, area.width, body_h);
     let footer_area = Rect::new(
         area.x,
@@ -1001,6 +1064,22 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     }
     if vitals_h > 0 {
         render_vitals(frame, app, vitals_area);
+        if fish {
+            let state = mood(app).0;
+            let warning = state == Mood::Alert && app.metrics.pressure_closed == Some(true);
+            let shape = if warning { Mood::Puffy } else { state };
+            let sprite = mascot::sprite(shape, app.tick, app.theme.color);
+            let fish_area = Rect::new(area.right() - 17, vitals_area.y - 1, 16, 6);
+            frame.render_widget(Paragraph::new(sprite), fish_area);
+            if warning {
+                // Keep the pressure silhouette while signalling a blocked queue.
+                let style = app.theme.fg(Color::Rgb(255, 129, 105));
+                frame.render_widget(
+                    Paragraph::new("█\n▀\n▀").style(style),
+                    Rect::new(fish_area.right() - 1, fish_area.y, 1, 3),
+                );
+            }
+        }
     }
     if body_h > 0 {
         render_body(frame, app, body_area);
@@ -1221,6 +1300,31 @@ fn header_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let host = app.pinned_host.as_deref().unwrap_or("connecting");
     let short = short_host(host);
     let (draining, active, queued, uncertain, _total) = summary(app);
+    if (62..76).contains(&width) {
+        let mode = if draining {
+            "▼ draining"
+        } else {
+            "▲ accepting"
+        };
+        let row = Line::from(vec![
+            Span::styled(format!(" {short} "), theme.mint_bold()),
+            Span::styled(
+                mode,
+                if draining {
+                    theme.amber_bold()
+                } else {
+                    theme.mint()
+                },
+            ),
+            Span::styled(format!("  ● {active} running"), theme.mint()),
+            Span::styled(format!("  ○ {queued} queued"), theme.cyan()),
+            Span::styled(format!("  ◐ {uncertain} uncertain"), theme.amber()),
+        ]);
+        if row.width() <= width_usize {
+            lines.push(row);
+            return lines;
+        }
+    }
     let (host_spans, host_len) = host_mode_spans(theme, &short, draining);
     let chips = status_chips(theme, active, queued, uncertain);
     let chips_len: usize =
@@ -1341,11 +1445,18 @@ fn render_vitals(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     } else {
         title_spans.push(Span::styled("doctor connecting ".to_owned(), theme.muted()));
     }
+    let (state, label) = mood(app);
+    let accent = match state {
+        Mood::Alert | Mood::Puffy | Mood::Drain => theme.amber_bold(),
+        Mood::Idle | Mood::Recovering => theme.cyan_bold(),
+        Mood::Swimming => theme.mint_bold(),
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme.border())
-        .title(Line::from(title_spans));
+        .title(Line::from(title_spans))
+        .title(Line::styled(format!(" {label} "), accent).right_aligned());
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -1401,11 +1512,25 @@ fn memory_bar_line(theme: Theme, metrics: Metrics, width: usize) -> Line<'static
         34
     } else if width >= 68 {
         22
-    } else if width >= 48 {
+    } else if width >= 62 {
         14
     } else {
         8
     };
+
+    let text = match (metrics.available, metrics.total_bytes) {
+        (Some(available), Some(total)) => {
+            format!("{} / {} GiB", format_gib(available), format_gib(total))
+        }
+        (Some(available), None) => format!("{} GiB available", format_gib(available)),
+        (None, Some(total)) => format!("unknown / {} GiB", format_gib(total)),
+        (None, None) => "available unknown".to_owned(),
+    };
+    let margin = metrics
+        .protected_mib
+        .map(|mib| format!("  {} GiB margin", format_gib(mib.saturating_mul(MIB))))
+        .unwrap_or_default();
+    let bar_width = bar_width.min(width.saturating_sub(13 + text.len() + margin.len()));
     let filled = memory_bar_fill(metrics, bar_width);
     let mut spans = vec![vital_label(theme, "Memory"), Span::raw("  ")];
     if filled > 0 {
@@ -1418,22 +1543,8 @@ fn memory_bar_line(theme: Theme, metrics: Metrics, width: usize) -> Line<'static
         ));
     }
     spans.push(Span::raw("  "));
-    let text = match (metrics.available, metrics.total_bytes) {
-        (Some(available), Some(total)) => {
-            format!("{} / {} GiB", format_gib(available), format_gib(total))
-        }
-        (Some(available), None) => format!("{} GiB available", format_gib(available)),
-        (None, Some(total)) => format!("unknown / {} GiB", format_gib(total)),
-        (None, None) => "available unknown".to_owned(),
-    };
     spans.push(Span::styled(text, theme.text_bold()));
-    if let Some(mib) = metrics.protected_mib {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            format!("{} GiB margin", format_gib(mib.saturating_mul(MIB))),
-            theme.muted(),
-        ));
-    }
+    spans.push(Span::styled(margin, theme.muted()));
     Line::from(spans)
 }
 
@@ -1506,6 +1617,19 @@ fn pressure_history_line(
             sample_count(values.len())
         ),
         None => "no samples yet".to_owned(),
+    };
+    let base_summary = if width < 68 && latest.is_some() {
+        format!(
+            "{} · {closed_count}/{} held",
+            if latest == Some(true) {
+                "closed"
+            } else {
+                "open"
+            },
+            values.len()
+        )
+    } else {
+        base_summary
     };
     let suffix = sample_age.map(|ms| format!(" · age {ms} ms"));
     let full_summary = match &suffix {
@@ -1650,6 +1774,9 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "READING THE BOARD".to_owned(),
         theme.mint_bold(),
     )));
+    lines.push(Line::from(
+        "Puffkip sleeps at idle, swims during work, inflates under pressure and alerts on holds. Recovery follows a closed reading. Drain takes precedence.",
+    ));
     lines.push(Line::from(
         "Active = running and uncertain jobs. Queue = FIFO waiting jobs; the head is never behind itself.",
     ));
@@ -2267,9 +2394,9 @@ fn render_tiny(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme;
     let mut lines = Vec::new();
     let brand_text = if app.demo {
-        "▂▄▆█ Esclusa DEMO".to_owned()
+        "▂▄▆█ Puffkip DEMO".to_owned()
     } else {
-        "▂▄▆█ Esclusa".to_owned()
+        "▂▄▆█ Puffkip".to_owned()
     };
     lines.push(Line::from(Span::styled(brand_text, theme.cyan_bold())));
     let host = app
@@ -2882,7 +3009,7 @@ mod tests {
 
         let text = render_text(&mut app, 110, 30);
         assert!(text.contains("▂▄▆█"));
-        assert!(text.contains("Esclusa"));
+        assert!(text.contains("Puffkip"));
         assert!(text.contains("READ-ONLY"));
         assert!(text.contains(&short_host(HOST)));
         assert!(!text.contains(HOST));
@@ -3304,7 +3431,7 @@ mod tests {
         assert_eq!(wide.lines().count(), 36);
         assert_eq!(wide, snapshot(120, 36).expect("repeat snapshot"));
         assert!(wide.contains("▂▄▆█"));
-        assert!(wide.contains("Esclusa"));
+        assert!(wide.contains("Puffkip"));
         assert!(wide.contains("control room"));
         assert!(wide.contains("DEMO · synthetic"));
         assert!(wide.contains("a17c9e42"));
@@ -3326,8 +3453,8 @@ mod tests {
         assert!(wide.contains('█'));
         assert!(wide.contains('░'));
         assert!(wide.contains("Pressure"));
-        assert!(wide.contains("Pressure   ████▂▂▂▂▂▂▂▂▂█"));
-        assert!(wide.contains("closed · 5 closed / 14 samples"));
+        assert!(wide.contains("Pressure   ████▂▂▂▂▂▂▂▂██"));
+        assert!(wide.contains("closed · 6 closed / 14 samples"));
         assert!(wide.contains("age 12 ms"));
         assert!(wide.contains("build-web"));
         assert!(wide.contains("typecheck"));
@@ -3361,7 +3488,7 @@ mod tests {
         let compact = snapshot(80, 24).expect("compact snapshot");
         assert_eq!(compact.lines().count(), 24);
         assert!(compact.contains("▂▄▆█"));
-        assert!(compact.contains("Esclusa"));
+        assert!(compact.contains("Puffkip"));
         assert!(compact.contains("DEMO"));
         assert!(compact.contains("a17c9e42"));
         assert!(!compact.contains(DEMO_HOST));
@@ -3455,6 +3582,43 @@ mod tests {
         assert_eq!(app.metrics.pressure_closed, Some(true));
         assert_eq!(app.metrics.sample_age, Some(12));
         assert_eq!(app.status.as_ref().map(|s| s.jobs.len()), Some(5));
+    }
+
+    #[test]
+    fn fish_tracks_real_signals_and_demo_cycle() {
+        let mut app = App::new(Theme::plain());
+        let mut source = DemoSource::new();
+        for expected in [
+            Mood::Swimming,
+            Mood::Puffy,
+            Mood::Alert,
+            Mood::Recovering,
+            Mood::Drain,
+            Mood::Idle,
+        ] {
+            source.refresh(&mut app).unwrap();
+            assert_eq!(mood(&app).0, expected);
+            let history = app.history.clone();
+            for w in [48, 80, 104, 120] {
+                let frame = render_text(&mut app, w, 24);
+                if w >= 80 {
+                    assert!(frame.contains(mood(&app).1));
+                }
+            }
+            assert_eq!(app.history, history);
+        }
+        app.metrics.pressure_closed = None;
+        assert_eq!(mood(&app).0, Mood::Alert);
+        app.metrics.pressure_closed = Some(true);
+        assert_eq!(mood(&app).0, Mood::Puffy);
+        app.status
+            .as_mut()
+            .unwrap()
+            .jobs
+            .push(job("waiting", 1, 100, Phase::Queued));
+        assert_eq!(mood(&app).0, Mood::Alert);
+        app.status.as_mut().unwrap().draining = true;
+        assert_eq!(mood(&app).0, Mood::Drain);
     }
 
     #[test]
@@ -3655,7 +3819,7 @@ mod tests {
         assert_eq!(app.selected, Some(3));
 
         let plain_app_text = render_text(&mut app, 120, 36);
-        assert!(plain_app_text.contains("Esclusa"));
+        assert!(plain_app_text.contains("Puffkip"));
         assert!(plain_app_text.contains('▁') || plain_app_text.contains('█'));
     }
 }

@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use esclusa::{
+use puffkip::{
     client::{self, ClientCommand},
     daemon, distribution,
     platform::{Monitor, Sampler},
@@ -26,7 +26,7 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Install a verified archive offline or fetch a private GitHub release.
+    /// Install a verified archive offline or fetch a GitHub release.
     Update {
         #[arg(long,alias="archive",conflicts_with_all=["repo","run"])]
         from: Option<std::path::PathBuf>,
@@ -34,7 +34,7 @@ enum Action {
         repo: Option<String>,
         #[arg(long)]
         version: Option<String>,
-        /// Download a private Actions artifact by run ID instead of a release.
+        /// Download an Actions artifact by run ID instead of a release.
         #[arg(long, conflicts_with = "version")]
         run: Option<u64>,
     },
@@ -100,12 +100,12 @@ fn run() -> io::Result<i32> {
         }
         // SAFETY: copy belongs exclusively to this process.
         let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(copy) };
-        if esclusa::ipc::authenticate(&socket)? != unsafe { libc::getppid() } as u32 {
+        if puffkip::ipc::authenticate(&socket)? != unsafe { libc::getppid() } as u32 {
             return Err(io::Error::other("gate peer mismatch"));
         }
         // SAFETY: the original inherited descriptor is no longer needed.
         unsafe { libc::close(fd) };
-        return match esclusa::runner::helper(socket, &args.collect::<Vec<_>>()) {
+        return match puffkip::runner::helper(socket, &args.collect::<Vec<_>>()) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(127),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(126),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(125),
@@ -113,6 +113,22 @@ fn run() -> io::Result<i32> {
         };
     }
     let cli = Cli::parse();
+    // Keep diagnostics, demo, stop and removal available during transition.
+    if matches!(
+        &cli.command,
+        Action::Daemon { .. }
+            | Action::Init(_)
+            | Action::Install { .. }
+            | Action::Update { .. }
+            | Action::Rollback
+            | Action::Service {
+                action: service::Action::Start | service::Action::Restart,
+                ..
+            }
+            | Action::Client(ClientCommand::Doctor)
+    ) {
+        puffkip::legacy::check()?;
+    }
     match cli.command {
         Action::Install { digest } => distribution::install(&digest),
         Action::Update {
@@ -147,27 +163,27 @@ fn run() -> io::Result<i32> {
                 write!(
                     io::stdout().lock(),
                     "{}",
-                    esclusa::dashboard::snapshot(w, h)?
+                    puffkip::dashboard::snapshot(w, h)?
                 )?;
             } else if demo {
-                esclusa::dashboard::demo()?;
+                puffkip::dashboard::demo()?;
             } else {
                 // Check the TTY before opening a socket or reading any host state.
-                esclusa::dashboard::run(status_query)?;
+                puffkip::dashboard::run(status_query)?;
             }
             Ok(0)
         }
         Action::Adapters { shell } => {
             use std::io::Write;
-            let text = esclusa::adapters::script(&shell)?;
+            let text = puffkip::adapters::script(&shell)?;
             let mut output = io::stdout().lock();
             output.write_all(text.as_bytes())?;
             output.flush()?;
             Ok(0)
         }
-        Action::Adapt { tool, args } => esclusa::adapters::execute(&tool, args),
+        Action::Adapt { tool, args } => puffkip::adapters::execute(&tool, args),
         Action::Mcp { host } => {
-            use esclusa::{
+            use puffkip::{
                 ipc, mcp,
                 protocol::{Reply, Request, Response},
             };
@@ -202,6 +218,12 @@ fn run() -> io::Result<i32> {
             margin_mib,
             swap_floor_mib,
         } => {
+            // A daemon must be able to inspect the user's legacy service locations.
+            if std::env::var_os("HOME").is_none() {
+                return Err(io::Error::other(
+                    "HOME is required to check for legacy services",
+                ));
+            }
             let bytes = |n: u64| {
                 n.checked_mul(1 << 20)
                     .ok_or_else(|| io::Error::other("invalid MiB"))
@@ -217,16 +239,16 @@ fn run() -> io::Result<i32> {
         Action::Client(command) => client::execute(command, cli.json),
     }
 }
-fn status_query(request: esclusa::protocol::Request) -> io::Result<esclusa::protocol::Response> {
+fn status_query(request: puffkip::protocol::Request) -> io::Result<puffkip::protocol::Response> {
     let path = runtime::existing_directory()?.join("socket");
     path.symlink_metadata()?;
     let mut socket = std::os::unix::net::UnixStream::connect(path)?;
-    esclusa::ipc::authenticate(&socket)?;
+    puffkip::ipc::authenticate(&socket)?;
     let limit = Some(std::time::Duration::from_secs(3));
     socket.set_read_timeout(limit)?;
     socket.set_write_timeout(limit)?;
-    esclusa::ipc::send(&mut socket, &request)?;
-    esclusa::ipc::receive(&mut socket)
+    puffkip::ipc::send(&mut socket, &request)?;
+    puffkip::ipc::receive(&mut socket)
 }
 
 fn offline(error: &io::Error) -> bool {
@@ -237,7 +259,7 @@ fn offline(error: &io::Error) -> bool {
 }
 
 fn guard_service_change() -> io::Result<()> {
-    use esclusa::protocol::{Phase, Reply, Request};
+    use puffkip::protocol::{Phase, Reply, Request};
     match status_query(Request::Status) {
         Err(e) if offline(&e) => Ok(()),
         Err(e) => Err(e),
@@ -260,18 +282,18 @@ fn guard_service_change() -> io::Result<()> {
 }
 
 fn doctor(json: bool) -> io::Result<i32> {
-    use esclusa::protocol::Request;
+    use puffkip::protocol::Request;
     match status_query(Request::Doctor) {
         Ok(response) => client::print_response(&response, json)?,
         Err(e) if offline(&e) => {
             let home = distribution::home()?;
             let in_path = std::env::var_os("PATH").is_some_and(|paths| {
-                std::env::split_paths(&paths).any(|p| p.join(esclusa::brand::SLUG).is_file())
+                std::env::split_paths(&paths).any(|p| p.join(puffkip::brand::SLUG).is_file())
             });
             let platform = std::env::consts::OS;
-            let version = esclusa::brand::VERSION;
-            let installed = home.join(".local/bin").join(esclusa::brand::SLUG).is_file();
-            let hint = format!("Run {0} service start or {0} daemon", esclusa::brand::SLUG);
+            let version = puffkip::brand::VERSION;
+            let installed = home.join(".local/bin").join(puffkip::brand::SLUG).is_file();
+            let hint = format!("Run {0} service start or {0} daemon", puffkip::brand::SLUG);
             if json {
                 println!(
                     "{}",
@@ -280,7 +302,7 @@ fn doctor(json: bool) -> io::Result<i32> {
             } else {
                 println!(
                     "{} {version} · {platform}\nDaemon offline · host metrics unavailable\nInstalled: {installed} · On PATH: {in_path}\n{hint}",
-                    esclusa::brand::NAME
+                    puffkip::brand::NAME
                 );
             }
         }
@@ -291,7 +313,7 @@ fn doctor(json: bool) -> io::Result<i32> {
 
 fn main() {
     std::process::exit(run().unwrap_or_else(|e| {
-        eprintln!("{}: {e}", esclusa::brand::SLUG);
+        eprintln!("{}: {e}", puffkip::brand::SLUG);
         1
     }))
 }

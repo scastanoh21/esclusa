@@ -10,7 +10,7 @@ import tempfile
 import termios
 import time
 
-BINARY = Path(__file__).resolve().parents[1] / "target/debug/esclusa"
+BINARY = Path(__file__).resolve().parents[1] / "target/debug/puffkip"
 
 
 def session(width, height, color):
@@ -39,8 +39,9 @@ def session(width, height, color):
             frame = until(b"quit")
             header = frame.split(b"\x1b[2;", 1)[0]
             assert b"synthetic" in header and b"READ-ONLY" in header, header
+            assert b"Puffkip" in header and b"Swimming" in frame
             if color:
-                for rgb in (b"105;223;179", b"100;206;231", b"16;54;72"):
+                for rgb in (b"105;223;179", b"100;206;231", b"16;54;72", b"255;247;218", b"255;129;105"):
                     assert rgb in frame, rgb
             else:
                 assert b"38;2;" not in frame and b"48;2;" not in frame
@@ -65,4 +66,5 @@ def session(width, height, color):
 if __name__ == "__main__":
     session(120, 36, True)
     session(104, 28, True)
+    session(80, 24, True)
     session(80, 24, False)

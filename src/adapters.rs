@@ -81,7 +81,7 @@ fn session_mib(value: Option<OsString>) -> io::Result<Option<u64>> {
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "ESCLUSA_ADAPTER_MIB requires a positive whole MiB reservation",
+                        "PUFFKIP_ADAPTER_MIB requires a positive whole MiB reservation",
                     )
                 })
         })
@@ -93,7 +93,7 @@ fn session_mib(value: Option<OsString>) -> io::Result<Option<u64>> {
 /// Recognized expensive compiler or Docker build commands go through the
 /// local scheduler with the exact argument vector. Everything else replaces
 /// this process with the direct `PATH` executable, refusing to recurse if
-/// that executable resolves to Esclusa itself.
+/// that executable resolves to Puffkip itself.
 pub fn execute(tool: &str, args: Vec<OsString>) -> io::Result<i32> {
     if !TOOLS.contains(&tool) {
         return Err(io::Error::new(
@@ -109,7 +109,7 @@ pub fn execute(tool: &str, args: Vec<OsString>) -> io::Result<i32> {
             ClientCommand::Run {
                 id: None,
                 mode: None,
-                mib: session_mib(std::env::var_os("ESCLUSA_ADAPTER_MIB"))?,
+                mib: session_mib(std::env::var_os("PUFFKIP_ADAPTER_MIB"))?,
                 scope: false,
                 argv,
             },
@@ -139,7 +139,7 @@ fn resolve_and_guard(tool: &str, path_env: &OsStr, current_exe: &Path) -> io::Re
     let candidate = resolve_on_path(tool, path_env)?;
     if same_executable(&candidate, current_exe) {
         return Err(io::Error::other(format!(
-            "refusing recursive execution of esclusa through {tool}"
+            "refusing recursive execution of puffkip through {tool}"
         )));
     }
     Ok(candidate)
@@ -589,10 +589,10 @@ mod tests {
         let zsh = script("zsh").expect("zsh script");
         for text in [&bash, &zsh] {
             for tool in TOOLS {
-                let expected = format!("command esclusa adapt {tool} -- \"$@\"");
+                let expected = format!("command puffkip adapt {tool} -- \"$@\"");
                 assert!(text.contains(&expected), "missing {expected}");
             }
-            assert!(text.contains("esclusa_adapters_cleanup"));
+            assert!(text.contains("puffkip_adapters_cleanup"));
             assert!(!text.contains("eval"));
             assert!(!text.contains("PROMPT_COMMAND"));
             assert!(!text.contains("precmd"));
@@ -613,7 +613,7 @@ mod tests {
             let error = script(shell).expect_err("unsupported shell");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
-        for tool in ["", "esclusa", "cargo ", "CARGO", "sh"] {
+        for tool in ["", "puffkip", "cargo ", "CARGO", "sh"] {
             let error = execute(tool, args(&["--version"])).expect_err("unsupported tool");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
@@ -629,41 +629,41 @@ mod tests {
         fs::create_dir(&system).expect("synthetic system directory");
         let shim_cargo = shims.join("cargo");
         let system_cargo = system.join("cargo");
-        let esclusa = dir.path().join("esclusa");
+        let puffkip = dir.path().join("puffkip");
         fake_executable(&shim_cargo);
         fake_executable(&system_cargo);
-        fake_executable(&esclusa);
+        fake_executable(&puffkip);
         let path_env = std::env::join_paths([missing.as_path(), shims.as_path(), system.as_path()])
             .expect("synthetic PATH");
-        let resolved = resolve_and_guard("cargo", path_env.as_os_str(), &esclusa)
+        let resolved = resolve_and_guard("cargo", path_env.as_os_str(), &puffkip)
             .expect("shim earlier on PATH must win");
         assert_eq!(resolved, shim_cargo);
         assert_ne!(resolved, system_cargo);
     }
 
     #[test]
-    fn rejects_symlink_and_hardlink_to_esclusa_but_allows_distinct_tool() {
+    fn rejects_symlink_and_hardlink_to_puffkip_but_allows_distinct_tool() {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let esclusa = dir.path().join("esclusa");
-        fake_executable(&esclusa);
+        let puffkip = dir.path().join("puffkip");
+        fake_executable(&puffkip);
 
         let symlink_dir = dir.path().join("symlink");
         fs::create_dir(&symlink_dir).expect("synthetic symlink directory");
         let cargo_link = symlink_dir.join("cargo");
-        std::os::unix::fs::symlink(&esclusa, &cargo_link).expect("synthetic symlink");
+        std::os::unix::fs::symlink(&puffkip, &cargo_link).expect("synthetic symlink");
         let symlink_path = std::env::join_paths([symlink_dir.as_path()]).expect("synthetic PATH");
-        let error = resolve_and_guard("cargo", symlink_path.as_os_str(), &esclusa)
-            .expect_err("symlink to esclusa must be rejected");
+        let error = resolve_and_guard("cargo", symlink_path.as_os_str(), &puffkip)
+            .expect_err("symlink to puffkip must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::Other);
         assert!(error.to_string().contains("recursive"));
 
         let hardlink_dir = dir.path().join("hardlink");
         fs::create_dir(&hardlink_dir).expect("synthetic hardlink directory");
         let cargo_hard = hardlink_dir.join("cargo");
-        fs::hard_link(&esclusa, &cargo_hard).expect("synthetic hardlink");
+        fs::hard_link(&puffkip, &cargo_hard).expect("synthetic hardlink");
         let hardlink_path = std::env::join_paths([hardlink_dir.as_path()]).expect("synthetic PATH");
-        let error = resolve_and_guard("cargo", hardlink_path.as_os_str(), &esclusa)
-            .expect_err("hardlink to esclusa must be rejected");
+        let error = resolve_and_guard("cargo", hardlink_path.as_os_str(), &puffkip)
+            .expect_err("hardlink to puffkip must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::Other);
 
         let distinct_dir = dir.path().join("distinct");
@@ -671,7 +671,7 @@ mod tests {
         let cargo = distinct_dir.join("cargo");
         fake_executable(&cargo);
         let distinct_path = std::env::join_paths([distinct_dir.as_path()]).expect("synthetic PATH");
-        let resolved = resolve_and_guard("cargo", distinct_path.as_os_str(), &esclusa)
+        let resolved = resolve_and_guard("cargo", distinct_path.as_os_str(), &puffkip)
             .expect("distinct cargo binary must be allowed");
         assert_eq!(resolved, cargo);
     }
@@ -681,11 +681,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary directory");
         let bin = dir.path().join("bin");
         fs::create_dir(&bin).expect("synthetic bin directory");
-        let esclusa = dir.path().join("esclusa");
-        fake_executable(&esclusa);
+        let puffkip = dir.path().join("puffkip");
+        fake_executable(&puffkip);
         let path_env = std::env::join_paths([bin.as_path()]).expect("synthetic PATH");
 
-        let error = resolve_and_guard("rustc", path_env.as_os_str(), &esclusa)
+        let error = resolve_and_guard("rustc", path_env.as_os_str(), &puffkip)
             .expect_err("missing tool must fail");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
@@ -696,7 +696,7 @@ mod tests {
             .permissions();
         permissions.set_mode(0o644);
         fs::set_permissions(&cargo, permissions).expect("synthetic permissions");
-        let error = resolve_and_guard("cargo", path_env.as_os_str(), &esclusa)
+        let error = resolve_and_guard("cargo", path_env.as_os_str(), &puffkip)
             .expect_err("non-executable tool must fail");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }

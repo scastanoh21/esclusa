@@ -387,7 +387,7 @@ impl SignalHub {
             return Err(error);
         }
         let spawned = thread::Builder::new()
-            .name("esclusa-signal-forward".into())
+            .name("puffkip-signal-forward".into())
             .spawn(move || signal_loop(read_fd));
         match spawned {
             Ok(_handle) => Ok(Self { write_fd }),

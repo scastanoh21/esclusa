@@ -1,5 +1,5 @@
-use esclusa::policy::{Input, Outcome, Reason, Reservation, Sample, decide};
-use esclusa::simulation::{Event, ReplayError, SimulationConfig, Simulator, TimedEvent, replay};
+use puffkip::policy::{Input, Outcome, Reason, Reservation, Sample, decide};
+use puffkip::simulation::{Event, ReplayError, SimulationConfig, Simulator, TimedEvent, replay};
 
 const MIB: u64 = 1024 * 1024;
 

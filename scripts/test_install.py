@@ -13,9 +13,9 @@ from package import ROOT, pack
 
 def artifact(directory, binary, target):
     version = subprocess.check_output([binary, "--version"], text=True).split()[1]
-    name = f"esclusa-{version}-{target}"
+    name = f"puffkip-{version}-{target}"
     path = directory / (name + ".tar.gz")
-    data = pack(name, {"bin/esclusa": binary.read_bytes()})
+    data = pack(name, {"bin/puffkip": binary.read_bytes()})
     path.write_bytes(data)
     Path(str(path) + ".sha256").write_text(f"{hashlib.sha256(data).hexdigest()}  {path.name}\n")
     return path
@@ -25,15 +25,15 @@ def test(home):
     native = subprocess.check_output(["rustc", "-vV"], text=True)
     target = next(s.split()[1] for s in native.splitlines() if s.startswith("host: "))
     home.mkdir(mode=0o700)
-    state = home / ".esclusa"
+    state = home / ".puffkip"
     state.mkdir(mode=0o700)
     marker = state / "keep"
     marker.write_text("fixture")
     shim = home / "shims"
     shim.mkdir()
     env = {"HOME": str(home), "PATH": f"{shim}:/usr/bin:/bin", "TMPDIR": str(home),
-           "ESCLUSA_HOME": str(state), "GH_TOKEN": "fixture-must-never-be-printed"}
-    entry = home / ".local/bin/esclusa"
+           "PUFFKIP_HOME": str(state), "GH_TOKEN": "fixture-must-never-be-printed"}
+    entry = home / ".local/bin/puffkip"
     installer = ["/bin/sh", ROOT / "install.sh"]
 
     def invoke(*args, ok=True):
@@ -43,15 +43,50 @@ def test(home):
         assert (result.returncode == 0) == ok, (args, result.stderr, result.stdout)
         return result.stdout
 
-    first = artifact(home, ROOT / "target/debug/esclusa", target)
-    second = artifact(shim, ROOT / "target/release/esclusa", target)
+    first = artifact(home, ROOT / "target/debug/puffkip", target)
+    second = artifact(shim, ROOT / "target/release/puffkip", target)
     gh = shim / "gh"
     gh.write_text("#!/bin/sh\nexit 97\n")
     gh.chmod(0o700)
+    # Fail before touching new directories or invoking a real service manager.
+    old = home / ".esclusa"
+    old.mkdir(mode=0o700)
+    history = old / "state.json"
+    history.write_text("untouched")
+    pristine = home / "other-runtime"
+    env["PUFFKIP_HOME"] = str(pristine)
+    invoke(*installer, "--from", second, ok=False)
+    assert not entry.is_symlink() and not (home / ".local").exists()
+    cli = ROOT / "target/debug/puffkip"
+    env["PATH"] = str(shim)
+    for args in (["daemon"], ["service", "start"], ["service", "restart"],
+                 ["init", "--non-interactive", "--yes", "--skill"], ["doctor"]):
+        invoke(cli, *args, ok=False)
+    assert not pristine.exists() and history.read_text() == "untouched"
+    assert not (home / ".agents").exists()
+    old.rename(home / "retained-backup")
+    env["ESCLUSA_HOME"] = str(home / "retained-backup")
+    invoke(cli, "daemon", ok=False)
+    del env["ESCLUSA_HOME"]
+    env["PUFFKIP_HOME"] = str(old)
+    invoke(cli, "daemon", ok=False)
+    assert not old.exists()
+    env["PUFFKIP_HOME"] = str(pristine)
+    for filename in ["Library/LaunchAgents/io.esclusa.daemon.plist",
+                     ".config/systemd/user/io.esclusa.daemon.service",
+                     ".config/systemd/user/default.target.wants/io.esclusa.daemon.service"]:
+        link = home / filename
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(home / "missing")
+        invoke(cli, "daemon", ok=False)
+        assert not pristine.exists() and link.is_symlink()
+        link.unlink()
+    env["PUFFKIP_HOME"] = str(state)
+    env["PATH"] = f"{shim}:/usr/bin:/bin"
     invoke(*installer, "--from", first)
     assert json.loads(invoke(entry, "doctor", "--json"))["daemon"] == "offline"
     original = entry.resolve(strict=True)
-    assert original.read_bytes() == (ROOT / "target/debug/esclusa").read_bytes()
+    assert original.read_bytes() == (ROOT / "target/debug/puffkip").read_bytes()
     # Corruption, incompatible platforms and untrusted links must fail closed.
     with first.open("ab") as stream:
         stream.write(b"corruption")
@@ -73,9 +108,9 @@ def test(home):
     original.write_bytes(b"changed")
     invoke(entry, "rollback", ok=False)
     assert entry.resolve(strict=True) == updated
-    original.write_bytes((ROOT / "target/debug/esclusa").read_bytes())
+    original.write_bytes((ROOT / "target/debug/puffkip").read_bytes())
     # Fake gh implements both a release and a run in the native artifact layout.
-    env["FIXTURE"] = str(artifact(shim, ROOT / "target/release/esclusa",
+    env["FIXTURE"] = str(artifact(shim, ROOT / "target/release/puffkip",
                                   target.replace("-gnu", "-musl")))
     env["FIXTURE_TAG"] = "v" + invoke(entry, "--version").split()[1]
     gh.write_text("""#!/bin/sh
@@ -101,8 +136,14 @@ cp "$FIXTURE" "$FIXTURE.sha256" "$2/"
     assert rc.read_text() == "export EXAMPLE=yes\n"
     invoke(*setup, "--yes")
     invoke(*setup, "--yes")
-    assert rc.read_text().count(">>> esclusa shell") == 1
-    skill = home / ".agents/skills/esclusa/SKILL.md"
+    assert rc.read_text().count(">>> puffkip shell") == 1
+    skill = home / ".agents/skills/puffkip/SKILL.md"
+    assert "name: puffkip" in skill.read_text()
+    config = home / ".config/puffkip"
+    assert "command puffkip adapt cargo" in (config / "adapters.zsh").read_text()
+    assert json.loads((config / "mcp.json").read_text())["mcpServers"] == {
+        "puffkip": {"command": "puffkip", "args": ["mcp", "--host", "a" * 32]}
+    }
     skill.write_text("edited")
     # Restrict manager lookups to an isolated PATH. No launchctl or systemctl
     # command on the host is reachable even on a failed assertion.
@@ -124,6 +165,8 @@ esac
     assert not definition.exists() and not log.exists()
     invoke(entry, "service", "start")
     assert definition.exists() and log.exists()
+    assert definition.name in {"io.puffkip.daemon.plist", "io.puffkip.daemon.service"}
+    assert "PUFFKIP_HOME" in definition.read_text()
     assert json.loads(invoke(entry, "service", "status", "--json"))["running"]
     invoke(entry, "service", "restart")
     invoke(entry, "service", "stop")
@@ -140,7 +183,7 @@ esac
     entry.symlink_to(marker)
     invoke(*installer, "--from", second, ok=False)
     assert entry.resolve(strict=True) == marker.resolve(strict=True) and marker.read_text() == "fixture"
-    print("Offline update, rollback, private download fixtures and safe uninstall passed")
+    print("Offline update, rollback, legacy guards, download fixtures and safe uninstall passed")
 
 
 if __name__ == "__main__":

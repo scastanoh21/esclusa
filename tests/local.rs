@@ -1,4 +1,4 @@
-use esclusa::{
+use puffkip::{
     daemon, ipc,
     platform::{Reading, Sampler},
     policy::Sample,
@@ -101,11 +101,11 @@ impl Host {
         s
     }
     fn cli(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_esclusa"))
+        Command::new(env!("CARGO_BIN_EXE_puffkip"))
             .current_dir(self.dir.path())
             .env_clear()
             .env("ORCA_CLI_COMMAND", "")
-            .env("ESCLUSA_HOME", self.dir.path())
+            .env("PUFFKIP_HOME", self.dir.path())
             .args(args)
             .output()
             .unwrap()
@@ -134,6 +134,12 @@ fn online_doctor_and_service_guard_use_the_isolated_host() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("drain and resolve"));
     let mut active = host.submit(1);
     grant(&mut active, 1);
+    let waiting = host.submit(2);
+    let health = host.call(Request::Doctor);
+    assert!(
+        matches!(health.result,Reply::Doctor{diagnostics,..} if diagnostics.iter().any(|d| d=="head_memory_blocked=false"))
+    );
+    drop(waiting);
     assert!(matches!(host.call(Request::Drain).result, Reply::Ok));
     let out = host.cli(&["service", "restart"]);
     assert!(!out.status.success());
@@ -147,7 +153,7 @@ fn adapter_generation_reports_a_closed_pipe_without_panicking() {
     let (writer, reader) = UnixStream::pair().unwrap();
     drop(reader);
     let dir = tempfile::tempdir().unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+    let result = Command::new(env!("CARGO_BIN_EXE_puffkip"))
         .current_dir(dir.path())
         .env_clear()
         .args(["adapters", "bash"])
@@ -157,7 +163,7 @@ fn adapter_generation_reports_a_closed_pipe_without_panicking() {
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     let message = String::from_utf8_lossy(&result.stderr);
     assert!(
-        message.contains("esclusa:") && !message.contains("panicked"),
+        message.contains("puffkip:") && !message.contains("panicked"),
         "{message}"
     );
 }
@@ -210,7 +216,7 @@ fn delayed_helper_authenticates_before_release() {
         "-c",
         r#"/bin/sleep 0.05; exec "$@""#,
         "fixture",
-        env!("CARGO_BIN_EXE_esclusa"),
+        env!("CARGO_BIN_EXE_puffkip"),
         "__gate",
         &fd.to_string(),
         "/bin/sh",
@@ -248,11 +254,11 @@ fn noninteractive_dashboard_and_recursive_heavy_shim_fail_closed() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("interactive terminal"));
     let path = h.dir.path();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_esclusa"), path.join("cargo")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_puffkip"), path.join("cargo")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_puffkip"))
         .current_dir(path)
         .env_clear()
-        .env("ESCLUSA_HOME", path)
+        .env("PUFFKIP_HOME", path)
         .env("PATH", path)
         .args(["adapt", "cargo", "--", "build"])
         .output()
@@ -281,7 +287,7 @@ fn shell_adapters_preserve_shims_arguments_and_nested_ownership() {
         let root = h.dir.path();
         let shims = root.join("mise shims");
         fs::create_dir(&shims).unwrap();
-        symlink(env!("CARGO_BIN_EXE_esclusa"), shims.join("esclusa")).unwrap();
+        symlink(env!("CARGO_BIN_EXE_puffkip"), shims.join("puffkip")).unwrap();
         for tool in [
             "cargo",
             "rustc",
@@ -300,9 +306,9 @@ fn shell_adapters_preserve_shims_arguments_and_nested_ownership() {
 test "$MISE_FIXTURE" = active || exit 91
 test -f ./wrappers || exit 92
 case "$1" in
-  typecheck) esclusa adapt tsc -- -b || exit 94
-    if esclusa adapt docker -- compose up --build; then exit 95; fi ;;
-  build) case "$0" in */cargo) esclusa adapt rustc -- nested.rs || exit 93 ;; esac ;;
+  typecheck) puffkip adapt tsc -- -b || exit 94
+    if puffkip adapt docker -- compose up --build; then exit 95; fi ;;
+  build) case "$0" in */cargo) puffkip adapt rustc -- nested.rs || exit 93 ;; esac ;;
   metadata) printf 'fixture-error' >&2; exit 27 ;;
 esac
 printf '<%s>' "$@"
@@ -324,7 +330,7 @@ printf '<%s>' "$@"
                 .env_clear()
                 .env("PATH", &shims)
                 .env("HOME", root)
-                .env("ESCLUSA_HOME", root)
+                .env("PUFFKIP_HOME", root)
                 .env("MISE_FIXTURE", "active")
                 .output()
                 .unwrap();
@@ -332,13 +338,13 @@ printf '<%s>' "$@"
         };
         if shell == "bash" {
             let (check, _) = run(r#"set -e
-file=$(/usr/bin/mktemp "$HOME/esclusa.XXXXXXXX")
+file=$(/usr/bin/mktemp "$HOME/puffkip.XXXXXXXX")
 trap '/bin/rm -f "$file"' EXIT
-esclusa adapters bash > "$file"
+puffkip adapters bash > "$file"
 source "$file"
 declare -F pnpm >/dev/null
 declare -F docker-compose >/dev/null
-esclusa_adapters_cleanup
+puffkip_adapters_cleanup
 ! declare -F pnpm >/dev/null"#);
             assert!(check.status.success(), "{check:?}");
         }
@@ -367,7 +373,7 @@ esclusa_adapters_cleanup
         let (docker, _) = run(". ./wrappers && docker -D build .");
         assert!(docker.status.success(), "{docker:?}");
         let (clean, _) = run(
-            "rustc() { printf kept; }; . ./wrappers && esclusa_adapters_cleanup && rustc && cargo test",
+            "rustc() { printf kept; }; . ./wrappers && puffkip_adapters_cleanup && rustc && cargo test",
         );
         assert_eq!(clean.stdout, b"kept<test>", "{clean:?}");
         assert!(matches!(
@@ -382,7 +388,7 @@ esclusa_adapters_cleanup
 set -e
 . ./wrappers
 . ./wrappers
-export ESCLUSA_ADAPTER_MIB=32
+export PUFFKIP_ADAPTER_MIB=32
 pnpm typecheck
 pnpm exec tsc -b
 pnpm run build
@@ -392,7 +398,7 @@ vite build
 vitest run
 docker --context fixture compose -f 'test file.yml' up --build -d
 docker-compose -p fixture build
-export ESCLUSA_ADAPTER_MIB=0
+export PUFFKIP_ADAPTER_MIB=0
 if pnpm build; then exit 96; fi
 tsc --watch
 vite dev
@@ -401,13 +407,13 @@ pnpm exec tsc -b --watch
 node server.js
 docker compose up -d
 function node { printf user; }
-esclusa_adapters_cleanup
+puffkip_adapters_cleanup
 node
 pnpm build
 "#);
         assert!(web.status.success(), "{shell}: {web:?}");
         assert!(web.stdout.ends_with(b"user<build>"));
-        assert!(String::from_utf8_lossy(&web.stderr).contains("ESCLUSA_ADAPTER_MIB"));
+        assert!(String::from_utf8_lossy(&web.stderr).contains("PUFFKIP_ADAPTER_MIB"));
         let state: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
         let jobs = state["jobs"].as_array().unwrap();
@@ -474,8 +480,8 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
     let h = Host::new();
     let host = h.call(Request::Status).host;
     let mut socket = h.send(Request::Submit {
-        attribution: Some(esclusa::integration::Attribution {
-            source: esclusa::integration::Source::HerdrCore,
+        attribution: Some(puffkip::integration::Attribution {
+            source: puffkip::integration::Source::HerdrCore,
             terminal: Some("a".repeat(32)),
             workspace: None,
             parent: None,
@@ -492,10 +498,10 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
     let before = std::fs::read(h.dir.path().join("state.json")).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_puffkip"))
         .args(["mcp", "--host", &host])
         .env_clear()
-        .env("ESCLUSA_HOME", h.dir.path())
+        .env("PUFFKIP_HOME", h.dir.path())
         .current_dir(h.dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -572,10 +578,10 @@ fn finish(s: &mut UnixStream, ticket: u64) {
 #[test]
 fn wrapper_forwards_term_to_its_own_synthetic_child() {
     let h = Host::new();
-    let mut wrapper = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+    let mut wrapper = Command::new(env!("CARGO_BIN_EXE_puffkip"))
         .current_dir(h.dir.path())
         .env_clear()
-        .env("ESCLUSA_HOME", h.dir.path())
+        .env("PUFFKIP_HOME", h.dir.path())
         .args([
             "run",
             "--mib",
@@ -613,7 +619,7 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
     assert_eq!(host, old.host);
     assert!(matches!(old.result,Reply::Job{job,..} if job.phase==Phase::Uncertain));
     assert!(
-        matches!(h.call(Request::Plan{bytes:1}).result,Reply::Plan(d) if d.outcome==esclusa::policy::Outcome::Wait)
+        matches!(h.call(Request::Plan{bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
     );
     for (ticket, verified_stopped) in [(2, true), (1, false)] {
         assert!(matches!(
@@ -647,7 +653,7 @@ fn nested_membership_reuses_parent_and_rejects_upgrades() {
             "--mib",
             "2",
             "--",
-            env!("CARGO_BIN_EXE_esclusa"),
+            env!("CARGO_BIN_EXE_puffkip"),
             "run",
             "--mib",
             mib,
@@ -734,7 +740,7 @@ fn external_disconnect_retains_live_group_until_verified_recovery() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert!(
-        matches!(h.call(Request::Plan{bytes:1}).result,Reply::Plan(d) if d.outcome==esclusa::policy::Outcome::Wait)
+        matches!(h.call(Request::Plan{bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
     );
     assert!(matches!(recover(), Reply::Ok));
 }
@@ -763,11 +769,11 @@ fn bounded_cli_flow() {
     for base in (0..100).step_by(8) {
         let mut batch = Vec::new();
         for n in base..(base + 8).min(100) {
-            let child = Command::new(env!("CARGO_BIN_EXE_esclusa"))
+            let child = Command::new(env!("CARGO_BIN_EXE_puffkip"))
                 .current_dir(h.dir.path())
                 .env_clear()
                 .env("HOME", h.dir.path())
-                .env("ESCLUSA_HOME", h.dir.path())
+                .env("PUFFKIP_HOME", h.dir.path())
                 .env("PATH", h.dir.path())
                 .args([
                     "run",
@@ -887,5 +893,55 @@ fn disconnected_and_cancelled_waiters_never_receive_permission() {
     finish(&mut one, 1);
     assert!(
         matches!(h.call(Request::Why{id:"2".into()}).result,Reply::Job{job,..} if job.phase==Phase::Cancelled)
+    );
+}
+
+#[test]
+fn transition_preserves_legacy_host_drain_and_ticket_history() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let old = home.path().join(".esclusa");
+    fs::create_dir(&old).unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "a".repeat(32);
+    let state = serde_json::json!({
+        "version":1,"host":id,"draining":true,
+        "jobs":[{"id":"prior","ticket":1,"bytes":1048576,"phase":{"Finished":23}}],
+        "events":[{"seq":1,"ticket":1,"phase":{"Finished":23}}]
+    });
+    fs::write(old.join("state.json"), state.to_string()).unwrap();
+    let new = home.path().join(".puffkip");
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_puffkip"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let refusal = cli(&["doctor"]);
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("Esclusa"));
+    assert!(!new.exists());
+    fs::rename(old, &new).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let worker = thread::spawn(move || daemon::serve(&new, Fixed, 2048 << 20, &flag));
+    let start = Instant::now();
+    let status = loop {
+        let response = cli(&["status", "--json"]);
+        if response.status.success() || start.elapsed() > Duration::from_secs(5) {
+            break response;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap().unwrap();
+    let response: Response = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(response.host, id);
+    assert!(
+        matches!(response.result,Reply::Status{draining:true,jobs,..} if jobs.len()==1 && jobs[0].ticket==1 && jobs[0].phase==Phase::Finished(23))
     );
 }

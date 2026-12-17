@@ -117,7 +117,7 @@ struct HostEnv {
 #[derive(Debug, Clone, Serialize)]
 struct Detection {
     shell: Option<String>,
-    esclusa_on_path: bool,
+    puffkip_on_path: bool,
     tools: Vec<String>,
 }
 
@@ -422,7 +422,7 @@ fn detect(env: &HostEnv) -> Detection {
         }
     });
     let dirs: Vec<PathBuf> = std::env::split_paths(&env.path_env).collect();
-    let esclusa_on_path = find_executable(&dirs, SLUG);
+    let puffkip_on_path = find_executable(&dirs, SLUG);
     let mut tools = Vec::new();
     for tool in DETECTED_TOOLS {
         if find_executable(&dirs, tool) {
@@ -431,7 +431,7 @@ fn detect(env: &HostEnv) -> Detection {
     }
     Detection {
         shell,
-        esclusa_on_path,
+        puffkip_on_path,
         tools,
     }
 }
@@ -550,7 +550,7 @@ fn build_plan(
     }
     if selections.skill {
         let rel = format!(".agents/skills/{SLUG}/SKILL.md");
-        let content = include_str!("../skills/esclusa/SKILL.md")
+        let content = include_str!("../skills/puffkip/SKILL.md")
             .as_bytes()
             .to_vec();
         changes.push(plan_file(
@@ -1162,7 +1162,7 @@ fn write_preview_human(
     writeln!(
         out,
         "{SLUG} on PATH: {}",
-        if detection.esclusa_on_path {
+        if detection.puffkip_on_path {
             "yes"
         } else {
             "no"
@@ -1188,7 +1188,7 @@ fn write_preview_human(
             )?;
         }
     }
-    if !changes.is_empty() && !detection.esclusa_on_path {
+    if !changes.is_empty() && !detection.puffkip_on_path {
         writeln!(
             out,
             "Warning: {SLUG} is not on PATH; shell adapters and MCP expect `{SLUG}` on PATH."
@@ -1377,10 +1377,10 @@ mod tests {
         assert!(out.contains("applied"));
         assert_eq!(mode_of(&home.path().join(".config")), 0o700);
 
-        let adapters = home.path().join(".config/esclusa/adapters.zsh");
-        let skill = home.path().join(".agents/skills/esclusa/SKILL.md");
-        let mcp = home.path().join(".config/esclusa/mcp.json");
-        let manifest = home.path().join(".config/esclusa/setup-state.json");
+        let adapters = home.path().join(".config/puffkip/adapters.zsh");
+        let skill = home.path().join(".agents/skills/puffkip/SKILL.md");
+        let mcp = home.path().join(".config/puffkip/mcp.json");
+        let manifest = home.path().join(".config/puffkip/setup-state.json");
         assert_eq!(mode_of(&adapters), 0o600);
         assert_eq!(mode_of(&skill), 0o600);
         assert_eq!(mode_of(&mcp), 0o600);
@@ -1392,7 +1392,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(&skill).unwrap(),
-            include_str!("../skills/esclusa/SKILL.md")
+            include_str!("../skills/puffkip/SKILL.md")
         );
         let fragment: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
@@ -1458,7 +1458,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let env = env_at(home.path());
 
-        let skill = home.path().join(".agents/skills/esclusa/SKILL.md");
+        let skill = home.path().join(".agents/skills/puffkip/SKILL.md");
         fs::create_dir_all(skill.parent().unwrap()).unwrap();
         fs::write(&skill, "foreign skill\n").unwrap();
         let mut opts = options();
@@ -1491,15 +1491,15 @@ mod tests {
         assert!(!outside_dir.path().join("skills").exists());
         fs::remove_file(home.path().join(".agents")).unwrap();
 
-        fs::create_dir_all(home.path().join(".config/esclusa")).unwrap();
-        fs::write(home.path().join(".config/esclusa/mcp.json"), "{}\n").unwrap();
+        fs::create_dir_all(home.path().join(".config/puffkip")).unwrap();
+        fs::write(home.path().join(".config/puffkip/mcp.json"), "{}\n").unwrap();
         let mut opts = options();
         opts.yes = true;
         opts.mcp = true;
         opts.host = Some(HOST.to_owned());
         assert!(run(&opts, false, &env, "").is_err());
         assert_eq!(
-            fs::read_to_string(home.path().join(".config/esclusa/mcp.json")).unwrap(),
+            fs::read_to_string(home.path().join(".config/puffkip/mcp.json")).unwrap(),
             "{}\n"
         );
     }
@@ -1515,8 +1515,8 @@ mod tests {
         opts.skill = true;
         run(&opts, false, &env, "").unwrap();
 
-        let skill = home.path().join(".agents/skills/esclusa/SKILL.md");
-        let adapters = home.path().join(".config/esclusa/adapters.zsh");
+        let skill = home.path().join(".agents/skills/puffkip/SKILL.md");
+        let adapters = home.path().join(".config/puffkip/adapters.zsh");
         let rc_path = home.path().join(".zshrc");
         fs::write(&skill, "user edited skill\n").unwrap();
         let rc = fs::read_to_string(&rc_path).unwrap();
@@ -1536,7 +1536,7 @@ mod tests {
         assert!(
             !home
                 .path()
-                .join(".config/esclusa/setup-state.json")
+                .join(".config/puffkip/setup-state.json")
                 .exists()
         );
     }
@@ -1555,13 +1555,13 @@ mod tests {
         assert_eq!(code, 0);
         assert!(out.contains("setup preview"));
         assert!(prompt.contains("Apply these changes?"));
-        assert!(!home.path().join(".agents/skills/esclusa/SKILL.md").exists());
+        assert!(!home.path().join(".agents/skills/puffkip/SKILL.md").exists());
 
         let (code, out, prompt) = run(&opts, false, &env, "yes\n").unwrap();
         assert_eq!(code, 0);
         assert!(out.contains("change(s) applied"));
         assert!(prompt.contains("Apply these changes?"));
-        assert!(home.path().join(".agents/skills/esclusa/SKILL.md").exists());
+        assert!(home.path().join(".agents/skills/puffkip/SKILL.md").exists());
 
         let home2 = tempfile::tempdir().unwrap();
         let env2 = env_at(home2.path());
@@ -1572,7 +1572,7 @@ mod tests {
         assert!(
             !home2
                 .path()
-                .join(".agents/skills/esclusa/SKILL.md")
+                .join(".agents/skills/puffkip/SKILL.md")
                 .exists()
         );
     }
@@ -1594,9 +1594,9 @@ mod tests {
         assert!(prompt.contains("Install MCP configuration?"));
         assert!(prompt.contains("Apply these changes?"));
         assert!(out.contains("change(s) applied"));
-        assert!(home.path().join(".config/esclusa/adapters.zsh").exists());
-        assert!(home.path().join(".agents/skills/esclusa/SKILL.md").exists());
-        assert!(!home.path().join(".config/esclusa/mcp.json").exists());
+        assert!(home.path().join(".config/puffkip/adapters.zsh").exists());
+        assert!(home.path().join(".agents/skills/puffkip/SKILL.md").exists());
+        assert!(!home.path().join(".config/puffkip/mcp.json").exists());
     }
 
     #[test]
@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(value["applied"], true);
         assert_eq!(value["host"], HOST);
         let fragment: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(home.path().join(".config/esclusa/mcp.json")).unwrap(),
+            &fs::read_to_string(home.path().join(".config/puffkip/mcp.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1681,7 +1681,7 @@ mod tests {
         let (code, out, _) = run(&opts, false, &env, "").unwrap();
         assert_eq!(code, 0);
         assert!(out.contains("Detected shell: zsh"));
-        assert!(out.contains("esclusa on PATH: no"));
+        assert!(out.contains("puffkip on PATH: no"));
         assert!(out.contains("cargo"));
         assert!(!home.path().join(".config").exists());
     }

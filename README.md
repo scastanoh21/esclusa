@@ -1,24 +1,32 @@
-# Esclusa
+# Puffkip
+
+![Puffkip, a turquoise pufferfish with a cream belly and coral cheeks](assets/puffkip.svg)
 
 A Rust scheduler for memory-intensive commands launched by coding agents.
 
-See [agent integrations](docs/INTEGRATIONS.md) for Herdr, Orca, MCP and SSH, and the [shared skill](skills/esclusa/SKILL.md) for command scheduling.
+See [agent integrations](docs/INTEGRATIONS.md) for Herdr, Orca, MCP and SSH, and the [shared skill](skills/puffkip/SKILL.md) for command scheduling.
 
 Each execution host owns its queue. A Mac running Herdr schedules its own builds. A Linux VPS schedules its own builds. An SSH client can inspect the remote queue without reserving local RAM. Editing and ordinary shell work stay independent.
 
-## Try 0.3.0 without Rust
+## Watch the queue
 
-Use a trusted private Actions artifact for Apple Silicon, Linux amd64 or Linux arm64. From its extracted directory, check the SHA-256 files and install the matching archive. Keep the adjacent checksum. No tag, network or Rust installation is needed for the local path.
+Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live readings. The pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. The adjacent label and diagnostics remain available without color. Small terminals prioritize queue details. Use `d` for diagnostics and `?` for help.
+
+**Coming from Esclusa?** Follow the [transition guide](docs/OPERATIONS.md#transition-from-esclusa) before installing. Puffkip refuses to start a second queue when it detects legacy state or service definitions.
+
+## Try 0.4.0 without Rust
+
+Use a trusted [Puffkip packages artifact](https://github.com/scastanoh21/puffkip/actions/workflows/packages.yml) for Apple Silicon, Linux amd64 or Linux arm64. From its extracted directory, check the SHA-256 files and install the matching archive. Keep the adjacent checksum. No tag, network or Rust installation is needed for the local path.
 
 ```sh
 (shasum -a 256 -c ./*.sha256 || exit 1) && sh install.sh --from ./*.tar.gz
 export PATH="$HOME/.local/bin:$PATH"
-esclusa doctor
-esclusa top --demo
-esclusa init --non-interactive --shell zsh --skill --dry-run
+puffkip doctor
+puffkip top --demo
+puffkip init --non-interactive --shell zsh --skill --dry-run
 ```
 
-See [private downloads and setup](docs/OPERATIONS.md) for authenticated `gh`, Linux checksum tools, opt-in user services, MCP, offline updates and rollback. Installing the executable alone leaves shell startup files and services untouched.
+See [downloads and setup](docs/OPERATIONS.md) for authenticated `gh`, Linux checksum tools, opt-in user services, MCP, offline updates and rollback. Installing the executable alone leaves shell startup files and services untouched.
 
 ## Native packages
 
@@ -31,55 +39,55 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
-cargo build --locked --bin esclusa
+cargo build --locked --bin puffkip
 python3 scripts/test_dashboard.py
 python3 scripts/package.py
 python3 scripts/test_install.py
 (cd target/dist && shasum -a 256 -c *.sha256)
 ```
 
-The script builds one native release with the lockfile, packs the same inputs twice with fixed metadata and compares the bytes. It checks every archive entry and runs the extracted CLI in temporary storage. The checks cover version, help, argv, exit status and refusal to start scheduled work without a daemon. The digest covers the unsigned archive. Reproducibility here applies to packaging identical inputs with the same tools. Independent builds can differ by compiler, SDK, linker and compression library. Push CI discards its test packages. The separate manual Private packages workflow retains access-controlled artifacts for seven days.
+The script builds one native release with the lockfile, packs the same inputs twice with fixed metadata and compares the bytes. It checks every archive entry and runs the extracted CLI in temporary storage. The checks cover version, help, argv, exit status and refusal to start scheduled work without a daemon. The digest covers the unsigned archive. Reproducibility here applies to packaging identical inputs with the same tools. Independent builds can differ by compiler, SDK, linker and compression library. Push CI discards its test packages. The separate manual Puffkip packages workflow retains artifacts for seven days.
 
 ## Local workflow
 
-Build with `cargo build --locked`. Run `target/debug/esclusa daemon` in the foreground on each execution host. Use a private, machine-local home directory. If home is shared, set `ESCLUSA_HOME` to an absolute, private local directory on that machine for both daemon and clients. The default is `~/.esclusa`. Keep this directory between restarts.
+Build with `cargo build --locked`. Run `target/debug/puffkip daemon` in the foreground on each execution host. Use a private, machine-local home directory. If home is shared, set `PUFFKIP_HOME` to an absolute, private local directory on that machine for both daemon and clients. The default is `~/.puffkip`. Keep this directory between restarts.
 
 With the binary on PATH, use a separate shell on the same host.
 
 ```sh
-esclusa plan -- cargo build
-esclusa run --id E43 -- cargo build
-esclusa status --json
-esclusa why E43
+puffkip plan -- cargo build
+puffkip run --id E43 -- cargo build
+puffkip status --json
+puffkip why E43
 ```
 
 Use `run --mib N -- command ...` for explicit reservations. Ordinary commands bypass the daemon. `doctor` shows degraded measurements. `drain` pauses admissions, `resume` reopens them, `cancel E43` removes a queued request and `wait E43` returns the terminal status. IDs are retained, so use a new ID for new work. Status includes active work and up to 32 recent terminal jobs.
 
 ## Terminal dashboard and shell adapters
 
-Open `esclusa top` or `esclusa dashboard` in an interactive terminal. Use `?` for help, `d` for diagnostics or `NO_COLOR=1 esclusa top` for monochrome. Try `esclusa top --demo --snapshot 80x24` without a daemon. Use ↑ and ↓ to select a job, Page Up and Page Down to scroll diagnostics, and q or Esc to leave. The view pins the host on first refresh and only reads status, doctor and why. For scripts use `esclusa status --json`.
+Open `puffkip top` or `puffkip dashboard` in an interactive terminal. Use `?` for help, `d` for diagnostics or `NO_COLOR=1 puffkip top` for monochrome. Try `puffkip top --demo --snapshot 80x24` without a daemon. Use ↑ and ↓ to select a job, Page Up and Page Down to scroll diagnostics, and q or Esc to leave. The view pins the host on first refresh and only reads status, doctor and why. For scripts use `puffkip status --json`.
 
-To opt in for the current session, activate mise first, ensure Esclusa is on PATH and review the generated functions with `esclusa adapters bash` or `esclusa adapters zsh`. In Bash, including macOS Bash 3.2, use a private regular file. Process substitution can return success without installing the functions.
+To opt in for the current session, activate mise first, ensure Puffkip is on PATH and review the generated functions with `puffkip adapters bash` or `puffkip adapters zsh`. In Bash, including macOS Bash 3.2, use a private regular file. Process substitution can return success without installing the functions.
 
 ```bash
-if esclusa_tmp=$(mktemp "${TMPDIR:-/tmp}/esclusa.XXXXXXXX"); then
-  if esclusa adapters bash > "$esclusa_tmp" && source "$esclusa_tmp"; then
+if puffkip_tmp=$(mktemp "${TMPDIR:-/tmp}/puffkip.XXXXXXXX"); then
+  if puffkip adapters bash > "$puffkip_tmp" && source "$puffkip_tmp"; then
     declare -F pnpm
   fi
-  rm -f -- "$esclusa_tmp"
-  unset esclusa_tmp
+  rm -f -- "$puffkip_tmp"
+  unset puffkip_tmp
 fi
 ```
 
-In Zsh use `source <(esclusa adapters zsh)`. Run `esclusa_adapters_cleanup` to remove installed functions. No startup files are modified.
+In Zsh use `source <(puffkip adapters zsh)`. Run `puffkip_adapters_cleanup` to remove installed functions. No startup files are modified.
 
-For a **small measured test project only**, use `export ESCLUSA_ADAPTER_MIB=512` in the test shell. This sets the reservation for every recognized heavy adapter call in that environment, including Docker. Use `unset ESCLUSA_ADAPTER_MIB` afterwards. Invalid or zero values reject heavy calls. The setting leaves the host margin, pressure policy and explicit CLI defaults intact. To limit an override to one job, use `esclusa run --mib 512 -- pnpm exec tsc -b`.
+For a **small measured test project only**, use `export PUFFKIP_ADAPTER_MIB=512` in the test shell. This sets the reservation for every recognized heavy adapter call in that environment, including Docker. Use `unset PUFFKIP_ADAPTER_MIB` afterwards. Invalid or zero values reject heavy calls. The setting leaves the host margin, pressure policy and explicit CLI defaults intact. To limit an override to one job, use `puffkip run --mib 512 -- pnpm exec tsc -b`.
 
-The functions schedule common Cargo builds, tests, checks, Clippy, run, bench, doc and rustc subcommands, compiler inputs, pnpm typecheck and build scripts, tsc, known Node build entries, Vite builds, Vitest runs and Docker builds including Compose. Watchers, development servers and ordinary Compose startup bypass automatic admission. See the [classification matrix](docs/INTEGRATIONS.md#r7-command-coverage). Informational commands go directly to the PATH executable. Existing functions and aliases take precedence. Calls from subprocesses, absolute paths, custom aliases, `command cargo` and other unrecognized forms can bypass the functions. Use explicit `esclusa run` where coverage matters. The [adapter checks](docs/INTEGRATIONS.md#adapter-coverage) describe the measured scope.
+The functions schedule common Cargo builds, tests, checks, Clippy, run, bench, doc and rustc subcommands, compiler inputs, pnpm typecheck and build scripts, tsc, known Node build entries, Vite builds, Vitest runs and Docker builds including Compose. Watchers, development servers and ordinary Compose startup bypass automatic admission. See the [classification matrix](docs/INTEGRATIONS.md#r7-command-coverage). Informational commands go directly to the PATH executable. Existing functions and aliases take precedence. Calls from subprocesses, absolute paths, custom aliases, `command cargo` and other unrecognized forms can bypass the functions. Use explicit `puffkip run` where coverage matters. The [adapter checks](docs/INTEGRATIONS.md#adapter-coverage) describe the measured scope.
 
 ## Dry-run calibration
 
-Label a scheduled build with `esclusa run --mode cold -- cargo build` or `esclusa run --mode incremental -- cargo build`. Choose the mode from the actual cache state. Unlabelled runs leave calibration unchanged. Use `esclusa estimate cargo --mode cold --json` to see the fixed and predicted decisions on the same host. MCP plan returns both sets of estimates alongside the fixed decision.
+Label a scheduled build with `puffkip run --mode cold -- cargo build` or `puffkip run --mode incremental -- cargo build`. Choose the mode from the actual cache state. Unlabelled runs leave calibration unchanged. Use `puffkip estimate cargo --mode cold --json` to see the fixed and predicted decisions on the same host. MCP plan returns both sets of estimates alongside the fixed decision.
 
 The daemon retains the latest 32 successful measurements per tool and mode. The local profiles cargo, rustc, tsc, vite, vitest and build use the kernel's peak RSS from waiting on the main child. This can miss concurrent memory across descendants. Docker stays on its fixed estimate because the CLI footprint excludes the external builder. With fewer than three observations the estimate uses the fixed baseline. Afterwards it uses the 90th percentile plus 20% and the median duration. Predictions never authorize execution.
 
@@ -87,8 +95,8 @@ The daemon retains the latest 32 successful measurements per tool and mode. The 
 
 Update the daemon and CLI together for protocol v2. A scheduled client prepares a separate process group and waits for the daemon to persist the launch identity before releasing the command. Admission expires if the client fails to register the child within ten seconds. A nested request must fit the verified parent reservation. Shell commands that deliberately leave the group may escape tracking.
 
-On Linux, `esclusa run --scope --mib 5120 -- cargo build` requires a systemd user manager, busctl and a cgroup v2 memory controller. It sets MemoryHigh, MemoryMax and MemorySwapMax individually to the requested bytes and checks the resulting files and membership before launch. The swap allowance is separate from RAM. An increased oom_kill counter supplies OOM evidence. A missing counter leaves the cause unknown. macOS limits are advisory.
+On Linux, `puffkip run --scope --mib 5120 -- cargo build` requires a systemd user manager, busctl and a cgroup v2 memory controller. It sets MemoryHigh, MemoryMax and MemorySwapMax individually to the requested bytes and checks the resulting files and membership before launch. The swap allowance is separate from RAM. An increased oom_kill counter supplies OOM evidence. A missing counter leaves the cause unknown. macOS limits are advisory.
 
-Treat Docker builds as external. A scope around the CLI cannot constrain the separate builder. Failed builds or a lost client can leave an uncertain reservation. Check `esclusa status` and independently confirm that the command, descendants and any external builder work have stopped. Then use `esclusa recover E43 --ticket 7 --verified-stopped` with the actual ID and ticket. This records the recovery and cancels the reservation. It cannot stop processes. Never reuse that request ID for new work.
+Treat Docker builds as external. A scope around the CLI cannot constrain the separate builder. Failed builds or a lost client can leave an uncertain reservation. Check `puffkip status` and independently confirm that the command, descendants and any external builder work have stopped. Then use `puffkip recover E43 --ticket 7 --verified-stopped` with the actual ID and ticket. This records the recovery and cancels the reservation. It cannot stop processes. Never reuse that request ID for new work.
 
 See the [implementation ledger](docs/ROADMAP.md) for verified functionality and the [design](docs/DESIGN.md) for planned guarantees.

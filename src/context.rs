@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const DOMAIN_ROOT: &[u8] = b"esclusa.context.v1";
+const DOMAIN_ROOT: &[u8] = b"puffkip.context.v1";
 const DOMAIN_TERMINAL: &[u8] = b"terminal";
 const DOMAIN_PARENT: &[u8] = b"parent";
 const DOMAIN_WORKSPACE: &[u8] = b"workspace";
@@ -738,7 +738,7 @@ fn run_bounded(program: &Path, args: &[&str], cwd: &Path) -> CommandResult {
     };
     let (sender, receiver) = mpsc::channel::<io::Result<Vec<u8>>>();
     let reader = std::thread::Builder::new()
-        .name(String::from("esclusa-context"))
+        .name(String::from("puffkip-context"))
         .spawn(move || {
             let mut limited = stdout.take(MAX_OUTPUT_BYTES as u64 + 1);
             let mut buffer = Vec::new();

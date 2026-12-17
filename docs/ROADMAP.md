@@ -14,6 +14,8 @@ Start each round from the previous accepted milestone. Record tests, platform, e
 
 - [x] **R8 · Private distribution and operator setup.** User-local packages, offline lifecycle, explicit integrations, user services and a read-only dashboard with a synthetic demo.
 
+- [x] **R9 · Puffkip.** Rename the product, protect legacy queues, add the pufferfish to the read-only dashboard and enable manual artifacts on the public repository.
+
 For each Rust milestone run formatting, Clippy with warnings denied and the workspace tests. Use platform CI for native coverage. Distinguish skipped tests and pending CI from passing results.
 
 ## R0 evidence
@@ -67,3 +69,15 @@ Version 0.3.0 on macOS arm64 passed formatting, strict Clippy and 259 regular te
 - Operator QA independently confirmed offline installation in a path containing spaces and an ampersand, checksum refusal, idempotent shell, skill and MCP setup, service mocks, a local daemon and uninstall preserving state and shell configuration. PTY feedback drove the second visual pass and final corrections.
 
 No release, tag, deployment, global setup or live service manager changes. Private artifact generation is a separate manual workflow with three independent runners. Linux arm64 smoke testing there uses emulation. Checksums do not authenticate the publisher.
+
+## R9 evidence
+
+Puffkip 0.4.0 replaces Esclusa 0.3.0. Follow the [transition guide](OPERATIONS.md#transition-from-esclusa) separately on each host. A synthetic directory transition retained the host ID, drain flag, ticket and exit code. Temporary fixtures covered legacy state, environment overrides, launchd and systemd definitions and broken symlinks. No legacy data is moved automatically. Custom locations outside the documented checks still require operator verification.
+
+On macOS arm64, formatting, strict Clippy and 280 regular tests passed. The separate bounded queue test completed 100 CLI jobs with at most eight clients in 11.89 seconds.
+
+The 16×6 sprite uses two frames for each of six moods. Animation is independent of host sampling and admission. Captured all six demo states on an 80×24 PTY. RGB and monochrome checks exercised diagnostics, help, quitting and terminal restoration. The wider layouts were checked at 104×28 and 120×36. The README uses a standalone static SVG.
+
+The native archive passed repeat packing, executable smoke checks and checksum verification. Isolated installation checks covered the renamed skill, MCP fragment, shell wrappers, mock services, update, rollback and uninstall.
+
+The public package workflow supports manual builds for Apple Silicon and Linux amd64 and arm64. Public runs cannot execute the private release job. No deployment or release is part of this milestone.

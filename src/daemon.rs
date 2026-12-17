@@ -258,6 +258,23 @@ impl Queue {
                     .iter()
                     .cloned()
                     .chain([format!("protected={} MiB", self.margin >> 20)])
+                    .chain(
+                        jobs.iter()
+                            .find(|job| job.phase == Phase::Queued)
+                            .map(|job| {
+                                let head = self.decision(job.bytes, job.ticket);
+                                let blocked = head.reasons.iter().any(|r| {
+                                    matches!(
+                                        r,
+                                        policy::Reason::InsufficientMemory
+                                            | policy::Reason::StaleSample
+                                            | policy::Reason::MissingSample
+                                            | policy::Reason::Impossible
+                                    )
+                                });
+                                format!("head_memory_blocked={blocked}")
+                            }),
+                    )
                     .chain(self.reading.sample.into_iter().flat_map(|sample| {
                         let age = (self.start.elapsed().as_millis() as u64)
                             .saturating_sub(sample.measured_ms);

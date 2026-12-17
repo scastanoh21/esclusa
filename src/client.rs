@@ -1,4 +1,4 @@
-//! Local CLI client for the Esclusa daemon.
+//! Local CLI client for the Puffkip daemon.
 //!
 //! Only job metadata, never argv, environment or output, is sent to the
 //! daemon. A scheduled command keeps one authenticated connection from
@@ -117,7 +117,7 @@ pub fn execute(command: ClientCommand, json: bool) -> io::Result<i32> {
         json,
         &SystemEnvironment(mode),
         launch_command,
-        || Ok(crate::runtime::directory()?.join("socket")),
+        || Ok(crate::runtime::existing_directory()?.join("socket")),
     )
 }
 
@@ -1658,7 +1658,7 @@ mod tests {
 
     #[test]
     fn parser_accepts_run_and_plan_argv_after_double_dash() {
-        match parse(&["esclusa", "run", "--", "cargo", "build"]) {
+        match parse(&["puffkip", "run", "--", "cargo", "build"]) {
             ClientCommand::Run {
                 mode: None,
                 id,
@@ -1675,7 +1675,7 @@ mod tests {
         }
 
         match parse(&[
-            "esclusa", "run", "--id", "build_1", "--mib", "42", "--scope", "--", "cargo", "test",
+            "puffkip", "run", "--id", "build_1", "--mib", "42", "--scope", "--", "cargo", "test",
         ]) {
             ClientCommand::Run {
                 mode: None,
@@ -1692,7 +1692,7 @@ mod tests {
             other => panic!("unexpected command {other:?}"),
         }
 
-        match parse(&["esclusa", "plan", "--mib", "7"]) {
+        match parse(&["puffkip", "plan", "--mib", "7"]) {
             ClientCommand::Plan { mib, argv } => {
                 assert_eq!(mib, Some(7));
                 assert!(argv.is_empty());
@@ -1700,7 +1700,7 @@ mod tests {
             other => panic!("unexpected command {other:?}"),
         }
 
-        match parse(&["esclusa", "plan", "--", "docker", "buildx", "build", "."]) {
+        match parse(&["puffkip", "plan", "--", "docker", "buildx", "build", "."]) {
             ClientCommand::Plan { mib, argv } => {
                 assert!(mib.is_none());
                 assert_eq!(
@@ -1719,32 +1719,32 @@ mod tests {
 
     #[test]
     fn parser_accepts_control_commands_and_global_json() {
-        let cli = TestCli::try_parse_from(["esclusa", "--json", "status"]).unwrap();
+        let cli = TestCli::try_parse_from(["puffkip", "--json", "status"]).unwrap();
         assert!(cli.json);
         assert!(matches!(cli.command, ClientCommand::Status));
         assert!(matches!(
-            parse(&["esclusa", "doctor"]),
+            parse(&["puffkip", "doctor"]),
             ClientCommand::Doctor
         ));
-        assert!(matches!(parse(&["esclusa", "drain"]), ClientCommand::Drain));
+        assert!(matches!(parse(&["puffkip", "drain"]), ClientCommand::Drain));
         assert!(matches!(
-            parse(&["esclusa", "resume"]),
+            parse(&["puffkip", "resume"]),
             ClientCommand::Resume
         ));
-        match parse(&["esclusa", "why", "job-1"]) {
+        match parse(&["puffkip", "why", "job-1"]) {
             ClientCommand::Why { id } => assert_eq!(id, "job-1"),
             other => panic!("unexpected command {other:?}"),
         }
-        match parse(&["esclusa", "wait", "job_2"]) {
+        match parse(&["puffkip", "wait", "job_2"]) {
             ClientCommand::Wait { id } => assert_eq!(id, "job_2"),
             other => panic!("unexpected command {other:?}"),
         }
-        match parse(&["esclusa", "cancel", "J3"]) {
+        match parse(&["puffkip", "cancel", "J3"]) {
             ClientCommand::Cancel { id } => assert_eq!(id, "J3"),
             other => panic!("unexpected command {other:?}"),
         }
         match parse(&[
-            "esclusa",
+            "puffkip",
             "recover",
             "job-4",
             "--ticket",
@@ -1762,7 +1762,7 @@ mod tests {
             }
             other => panic!("unexpected command {other:?}"),
         }
-        match parse(&["esclusa", "recover", "job-5", "--ticket", "3"]) {
+        match parse(&["puffkip", "recover", "job-5", "--ticket", "3"]) {
             ClientCommand::Recover {
                 id,
                 ticket,
@@ -1780,7 +1780,7 @@ mod tests {
     fn parser_preserves_non_utf8_argv_os_strings() {
         let raw = OsString::from_vec(vec![b'e', b'c', 0xff]);
         let args = vec![
-            OsString::from("esclusa"),
+            OsString::from("puffkip"),
             OsString::from("run"),
             OsString::from("--"),
             OsString::from("tool"),
@@ -1797,29 +1797,29 @@ mod tests {
 
     #[test]
     fn parser_rejects_invalid_job_ids_and_missing_run_argv() {
-        assert!(TestCli::try_parse_from(["esclusa", "run"]).is_err());
-        assert!(TestCli::try_parse_from(["esclusa", "plan"]).is_err());
-        assert!(TestCli::try_parse_from(["esclusa", "run", "--id", "", "--", "true"]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "run"]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "plan"]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "run", "--id", "", "--", "true"]).is_err());
         assert!(
-            TestCli::try_parse_from(["esclusa", "run", "--id", "bad id", "--", "true"]).is_err()
+            TestCli::try_parse_from(["puffkip", "run", "--id", "bad id", "--", "true"]).is_err()
         );
         assert!(
-            TestCli::try_parse_from(["esclusa", "run", "--id", "bad/id", "--", "true"]).is_err()
+            TestCli::try_parse_from(["puffkip", "run", "--id", "bad/id", "--", "true"]).is_err()
         );
         let too_long = "a".repeat(MAX_ID_BYTES + 1);
         assert!(
-            TestCli::try_parse_from(["esclusa", "run", "--id", too_long.as_str(), "--", "true"])
+            TestCli::try_parse_from(["puffkip", "run", "--id", too_long.as_str(), "--", "true"])
                 .is_err()
         );
-        assert!(TestCli::try_parse_from(["esclusa", "why", "bad id"]).is_err());
-        assert!(TestCli::try_parse_from(["esclusa", "wait", ""]).is_err());
-        assert!(TestCli::try_parse_from(["esclusa", "cancel", "bad/id"]).is_err());
-        assert!(TestCli::try_parse_from(["esclusa", "run", "--mib", "12", "cargo"]).is_err());
-        assert!(TestCli::try_parse_from(["esclusa", "recover", "job-1"]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "why", "bad id"]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "wait", ""]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "cancel", "bad/id"]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "run", "--mib", "12", "cargo"]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "recover", "job-1"]).is_err());
         assert!(
-            TestCli::try_parse_from(["esclusa", "recover", "bad id", "--ticket", "1"]).is_err()
+            TestCli::try_parse_from(["puffkip", "recover", "bad id", "--ticket", "1"]).is_err()
         );
-        assert!(TestCli::try_parse_from(["esclusa", "recover", "job-1", "--ticket", "x"]).is_err());
+        assert!(TestCli::try_parse_from(["puffkip", "recover", "job-1", "--ticket", "x"]).is_err());
     }
 
     #[test]

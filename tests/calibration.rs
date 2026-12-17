@@ -1,5 +1,5 @@
-use esclusa::calibration::{Estimate, History, Mode, Profile};
-use esclusa::policy::{Input, Outcome, Reservation, Sample, decide};
+use puffkip::calibration::{Estimate, History, Mode, Profile};
+use puffkip::policy::{Input, Outcome, Reservation, Sample, decide};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 

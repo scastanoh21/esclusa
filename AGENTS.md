@@ -1,4 +1,4 @@
-# Esclusa engineering
+# Puffkip engineering
 
 The coordinator owns integration, acceptance and pushes. The requested coordinator is Codex gpt-6.3-astra. Use Orca orchestration with OpenCode nan/deepseek-v4-flash for all worker tasks. Keep the requested models. No silent fallback.
 

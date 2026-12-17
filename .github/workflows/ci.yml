@@ -24,7 +24,7 @@ jobs:
         run: cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
       - name: Build and verify native archive without publishing
         run: |
-          cargo build --locked --bin esclusa
+          cargo build --locked --bin puffkip
           python3 scripts/test_dashboard.py
           python3 scripts/package.py
           python3 scripts/test_install.py

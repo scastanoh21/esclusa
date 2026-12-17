@@ -11,6 +11,8 @@ pub mod identity;
 pub mod integration;
 pub mod ipc;
 mod javascript;
+pub mod legacy;
+mod mascot;
 pub mod mcp;
 pub mod platform;
 pub mod policy;

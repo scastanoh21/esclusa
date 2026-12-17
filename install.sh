@@ -10,7 +10,7 @@ usage() {
     echo 'Usage: sh install.sh --from ARCHIVE.tar.gz | --repo OWNER/REPO [--version X.Y.Z | --run ID]'
 }
 local_file=
-repo=${ESCLUSA_REPO:-}
+repo=${PUFFKIP_REPO:-}
 version=
 run_id=
 while [ "$#" -gt 0 ]; do
@@ -33,7 +33,7 @@ valid_version() {
     printf '%s' "$1" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' &&
         case "$1" in *[!0-9.]*) return 1;; esac
 }
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/esclusa.XXXXXXXX") || exit 1
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/puffkip.XXXXXXXX") || exit 1
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 1' INT TERM HUP
 if [ -n "$local_file" ]; then
@@ -53,28 +53,28 @@ else
     command -v gh >/dev/null || fail 'Install and authenticate gh or use --from.'
     if [ -n "$run_id" ]; then
         case "$run_id" in *[!0-9]*) fail 'Expected a numeric Actions run ID.' ;; esac
-        gh run download "$run_id" -R "$repo" -n "esclusa-$target" -D "$tmp" >/dev/null 2>&1 ||
+        gh run download "$run_id" -R "$repo" -n "puffkip-$target" -D "$tmp" >/dev/null 2>&1 ||
             fail 'Actions download failed. Check access, run ID and artifact retention.'
-        set -- "$tmp"/esclusa-*-"$target".tar.gz
+        set -- "$tmp"/puffkip-*-"$target".tar.gz
         [ "$#" = 1 ] && [ -f "$1" ] || fail 'Expected one native archive.'
         file=${1##*/}
     else
         if [ -z "$version" ]; then
             tag=$(gh release view -R "$repo" --json tagName --jq .tagName 2>/dev/null) ||
-                fail 'Cannot read private release. Check gh authentication or use --from.'
+                fail 'Cannot read release. Check gh authentication or use --from.'
             version=${tag#v}
         fi
         valid_version "$version" || fail 'Invalid version.'
-        file=esclusa-$version-$target.tar.gz
+        file=puffkip-$version-$target.tar.gz
         gh release download "v$version" -R "$repo" -p "$file" -p "$file.sha256" -D "$tmp" >/dev/null 2>&1 ||
-            fail 'Private download failed. Check gh authentication and release assets.'
+            fail 'Download failed. Check gh authentication and release assets.'
     fi
     mv "$tmp/$file" "$tmp/archive"
     mv "$tmp/$file.sha256" "$tmp/digest"
 fi
-selected=${file#esclusa-}
+selected=${file#puffkip-}
 selected=${selected%-$target.tar.gz}
-valid_version "$selected" && [ "$file" = "esclusa-$selected-$target.tar.gz" ] ||
+valid_version "$selected" && [ "$file" = "puffkip-$selected-$target.tar.gz" ] ||
     fail 'Unexpected archive name or platform.'
 [ -z "$version" ] || [ "$version" = "$selected" ] || fail 'Version mismatch.'
 if command -v sha256sum >/dev/null; then
@@ -85,10 +85,10 @@ fi
 hash=${hash%% *}
 [ "$(cat "$tmp/digest")" = "$hash  $file" ] || fail 'SHA-256 mismatch.'
 # Stream exactly one regular member to a private path. Never unpack arbitrary paths.
-member=${file%.tar.gz}/bin/esclusa
+member=${file%.tar.gz}/bin/puffkip
 tar -tzf "$tmp/archive" > "$tmp/list"
 [ "$(grep -Fxc "$member" "$tmp/list")" = 1 ] || fail 'Missing or duplicate binary.'
-tar -xOzf "$tmp/archive" "$member" > "$tmp/esclusa"
-chmod 700 "$tmp/esclusa"
-[ "$("$tmp/esclusa" --version)" = "esclusa $selected" ] || fail 'Binary version mismatch.'
-"$tmp/esclusa" __install "$hash"
+tar -xOzf "$tmp/archive" "$member" > "$tmp/puffkip"
+chmod 700 "$tmp/puffkip"
+[ "$("$tmp/puffkip" --version)" = "puffkip $selected" ] || fail 'Binary version mismatch.'
+"$tmp/puffkip" __install "$hash"

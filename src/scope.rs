@@ -326,7 +326,7 @@ mod linux_attach {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        format!("esclusa-{pid}-{nanos:x}-{sequence:x}.scope")
+        format!("puffkip-{pid}-{nanos:x}-{sequence:x}.scope")
     }
 
     fn start_scope_args(unit: &str, pid: u32, bytes: u64) -> Vec<OsString> {
@@ -803,7 +803,7 @@ mod tests {
         let command = &state.commands[0];
         assert_eq!(command.program, "/usr/bin/busctl");
         let unit = command.args[7].clone();
-        assert!(unit.starts_with("esclusa-4242-"));
+        assert!(unit.starts_with("puffkip-4242-"));
         assert!(unit.ends_with(".scope"));
         assert!(unit.len() <= 255);
         assert!(unit.bytes().all(|byte| byte.is_ascii_lowercase()

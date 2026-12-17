@@ -1,4 +1,4 @@
-use esclusa::ipc;
+use puffkip::ipc;
 use std::{
     os::unix::net::{UnixListener, UnixStream},
     process::Command,
@@ -6,7 +6,7 @@ use std::{
 
 #[test]
 fn identify_child() {
-    if let Some(path) = std::env::var_os("ESCLUSA_TEST_PEER") {
+    if let Some(path) = std::env::var_os("PUFFKIP_TEST_PEER") {
         let mut connection = UnixStream::connect(path).unwrap();
         assert_eq!(
             ipc::receive::<u32>(&mut connection).unwrap(),
@@ -19,7 +19,7 @@ fn identify_child() {
     let listener = UnixListener::bind(&path).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "identify_child"])
-        .env("ESCLUSA_TEST_PEER", path)
+        .env("PUFFKIP_TEST_PEER", path)
         .spawn()
         .unwrap();
     let (mut socket, _) = listener.accept().unwrap();

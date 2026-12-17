@@ -1,24 +1,24 @@
 # Agent integrations
 
-Run one daemon per execution user on each host. Keep each state directory private and local. The random host ID identifies that scheduler's persisted state, so never copy its state to another host. Use `esclusa status --json` on each machine to obtain the corresponding host value. Record request IDs only in the calling session.
+Run one daemon per execution user on each host. Keep each state directory private and local. The random host ID identifies that scheduler's persisted state, so never copy its state to another host. Use `puffkip status --json` on each machine to obtain the corresponding host value. Record request IDs only in the calling session.
 
 ## Optional installation
 
-Run `esclusa init` on a terminal to select integrations. For a reproducible preview use `esclusa init --non-interactive --shell bash --skill --mcp --host "$host"` with the host ID from the selected daemon. Add `--yes` only after review. The [operations guide](OPERATIONS.md#choose-integrations) lists destinations and how to import the standalone MCP fragment.
+Run `puffkip init` on a terminal to select integrations. For a reproducible preview use `puffkip init --non-interactive --shell bash --skill --mcp --host "$host"` with the host ID from the selected daemon. Add `--yes` only after review. The [operations guide](OPERATIONS.md#choose-integrations) lists destinations and how to import the standalone MCP fragment.
 
 ## Attribution
 
 The client checks Herdr Core's HC_TERMINAL_ID and attempts a matching local `hc get --json` lookup. The optional Herdr TUI adapter reads the current pane only with HERDR_ENV=1 and a safe pane ID. Managed Orca clients use `worktree current --json` and check host and directory membership. Git common directory and worktree or generic shell metadata provide fallbacks. A stale handle can leave degraded attribution. These hints never grant launch rights. The local snapshot contains truncated digests for context, including available parent information. Treat these as linkable metadata.
 
-The [shared skill](../skills/esclusa/SKILL.md) is supplied in the repository. Enable it in the agent of your choice. It covers explicitly wrapped commands only.
+The [shared skill](../skills/puffkip/SKILL.md) is supplied in the repository. Enable it in the agent of your choice. It covers explicitly wrapped commands only.
 
 ## Read-only MCP
 
-Configure a local stdio server with executable `esclusa` and arguments `mcp --host HOST`, replacing HOST with the 32 hexadecimal characters from that scheduler. For a selected SSH destination, use executable `ssh` and arguments as shown below. The destination must already have Esclusa available and the intended daemon running. Keep stdout reserved for newline-delimited JSON-RPC.
+Configure a local stdio server with executable `puffkip` and arguments `mcp --host HOST`, replacing HOST with the 32 hexadecimal characters from that scheduler. For a selected SSH destination, use executable `ssh` and arguments as shown below. The destination must already have Puffkip available and the intended daemon running. Keep stdout reserved for newline-delimited JSON-RPC.
 
 ```sh
-ssh -T build-example 'esclusa status --json'
-ssh -T build-example 'esclusa mcp --host 0123456789abcdef0123456789abcdef'
+ssh -T build-example 'puffkip status --json'
+ssh -T build-example 'puffkip mcp --host 0123456789abcdef0123456789abcdef'
 ```
 
 Replace the example alias and synthetic host ID. A remote MCP connection makes no local reservation. All four tools require a matching host argument. Status returns active and queued tickets, plan accepts cargo, rustc, docker, tsc, vite, vitest or build, and why accepts a positive ticket. Events accepts after (default 0) and limit (1–100). Save the returned host and next sequence together. Advance only after consuming the page and deduplicate by host and sequence. A replaced database requires reselecting the host. Results omit command lines, environment, paths, request names and terminal handles.
@@ -34,7 +34,7 @@ Use a separate authorized SSH shell for execution. Select the destination checko
 ```sh
 cd -- "${destination:?}" &&
   test "$(git rev-parse --verify HEAD)" = "${revision:?}" &&
-  esclusa run --id "${request:?}" -- cargo build
+  puffkip run --id "${request:?}" -- cargo build
 ```
 
 Check for local modifications in that checkout when the build requires a clean revision. On transport failure, inspect the same scheduler and request before deciding how to proceed. MCP cannot execute a command, cancel a job or confirm that an external builder has stopped.
@@ -68,6 +68,6 @@ Node accepts runtime options before known entries such as `node_modules/typescri
 
 Local profiles reserve 5120 MiB and Docker reserves 6144 MiB by default. Labeled local observations are segregated by profile and mode. A launcher peak can underestimate a tree. Docker uses fixed external reservations even for Compose. Attached `up --build` retains its grant through CLI exit. Detached services continue consuming host capacity after release. Builders outside the process group cannot be constrained by the CLI scope. A nested local job must fit its verified parent. Nested external builds are refused.
 
-`export ESCLUSA_ADAPTER_MIB=512` changes the size for all heavy adapter calls in that test shell and its inheriting children. Use a known safe size and unset it afterwards. Explicit `plan` and `run` take `--mib` independently. Bash 3.2 requires the [private-file example](OPERATIONS.md#cli-examples). Confirm installation with `declare -F pnpm` before relying on it.
+`export PUFFKIP_ADAPTER_MIB=512` changes the size for all heavy adapter calls in that test shell and its inheriting children. Use a known safe size and unset it afterwards. Explicit `plan` and `run` take `--mib` independently. Bash 3.2 requires the [private-file example](OPERATIONS.md#cli-examples). Confirm installation with `declare -F pnpm` before relying on it.
 
 Run `cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture` for the isolated 100-client test. It runs up to eight real CLI clients at once, each reserving 32 MiB for a 30 ms sleep against a temporary daemon with synthetic readings. The test checks completed tickets and exclusive FIFO transitions with a 90-second deadline. The regular suite separately exercises 100 outstanding sockets.
