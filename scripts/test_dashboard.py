@@ -45,6 +45,9 @@ def session(width, height, color):
                     assert rgb in frame, rgb
             else:
                 assert b"38;2;" not in frame and b"48;2;" not in frame
+            os.write(master, b"i")
+            until(b"COVERAGE")
+            os.write(master, b"i")
             os.write(master, b"d")
             until(b"MEASUREMENTS")
             os.write(master, b"d?")

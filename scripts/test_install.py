@@ -97,13 +97,26 @@ def test(home):
         invoke(entry, "update", "--from", second, ok=False)
         invoke(entry, "uninstall", "--yes", ok=False)
     assert entry.resolve(strict=True) == original
+    invoke(entry, "integrations", "enable", "pi", "--host", "a" * 32, "--yes")
+    invoke(entry, "shims", "enable", "--yes")
+    managed = home / ".agents/skills/puffkip/SKILL.md"
+    content = managed.read_bytes()
+    managed.write_text("customized")
+    invoke(entry, "update", "--from", second, ok=False)
+    assert managed.read_text() == "customized" and entry.resolve() == original
+    managed.unlink()
     invoke(entry, "update", "--from", second)
+    assert managed.read_bytes() == content
+    assert (home / ".local/share/puffkip/shims/tsc").resolve() == entry.resolve()
+    assert json.loads((home / ".pi/agent/mcp.json").read_text())["mcpServers"]["puffkip"]["command"] == str(entry)
     updated = entry.resolve(strict=True)
     assert updated != original
     invoke(entry, "rollback")
     assert entry.resolve(strict=True) == original
     invoke(entry, "rollback")
     assert entry.resolve(strict=True) == updated
+    invoke(entry, "integrations", "disable", "pi", "--yes")
+    assert not managed.exists()
     # A previous binary modified after installation is never activated.
     original.write_bytes(b"changed")
     invoke(entry, "rollback", ok=False)
@@ -179,6 +192,8 @@ esac
     invoke(entry, "uninstall", "--yes")
     assert not entry.is_symlink() and not updated.exists() and not original.exists()
     assert marker.read_text() == "fixture" and skill.read_text() == "edited"
+    assert not (home / ".local/share/puffkip/shims/tsc").is_symlink()
+    assert not (state / "integrations.json").exists()
     assert rc.read_text() == "export EXAMPLE=yes\n"
     entry.symlink_to(marker)
     invoke(*installer, "--from", second, ok=False)

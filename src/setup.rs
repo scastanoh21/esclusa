@@ -40,6 +40,12 @@ const DETECTED_TOOLS: &[&str] = &[
 /// Command-line options for the setup command.
 #[derive(Debug, Clone, Args)]
 pub struct Options {
+    /// Connect detected clients without enabling instructions or shims.
+    #[arg(long,conflicts_with_all=["shell","skill","mcp"])]
+    pub auto: bool,
+    /// Accept exact R11 registrations during setup.
+    #[arg(long,conflicts_with_all=["shell","skill","mcp"])]
+    pub adopt: bool,
     /// Never prompt; print a preview unless --yes is explicit.
     #[arg(long)]
     pub non_interactive: bool,
@@ -481,7 +487,7 @@ fn resolve_host(
     }
 }
 
-fn validate_host(value: &str) -> io::Result<String> {
+pub(crate) fn validate_host(value: &str) -> io::Result<String> {
     let value = value.trim();
     if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::new(
@@ -492,7 +498,7 @@ fn validate_host(value: &str) -> io::Result<String> {
     Ok(value.to_ascii_lowercase())
 }
 
-fn local_daemon_host(state_dir: Option<&Path>) -> io::Result<String> {
+pub(crate) fn local_daemon_host(state_dir: Option<&Path>) -> io::Result<String> {
     let dir = match state_dir {
         Some(dir) => dir.to_path_buf(),
         None => crate::runtime::existing_directory()?,
@@ -1249,6 +1255,8 @@ mod tests {
 
     fn options() -> Options {
         Options {
+            auto: false,
+            adopt: false,
             non_interactive: true,
             dry_run: false,
             yes: false,

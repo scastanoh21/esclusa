@@ -67,7 +67,15 @@ pub enum ClientCommand {
         argv: Vec<OsString>,
     },
     /// Report scheduler diagnostics and degraded measurement state.
-    Doctor,
+    Doctor {
+        /// Preview repairs to managed integrations.
+        #[arg(long)]
+        fix: bool,
+        #[arg(long, requires = "fix", conflicts_with = "dry_run")]
+        yes: bool,
+        #[arg(long, requires = "fix")]
+        dry_run: bool,
+    },
     /// Explain the state and decision history of one job.
     Why {
         #[arg(value_parser = parse_job_id)]
@@ -107,7 +115,10 @@ pub enum ClientCommand {
 /// Control responses are written to stdout in human or JSON form with the
 /// daemon host always included. `run` keeps stdout and stderr free of client
 /// protocol output so the child owns them, and returns the child status.
-pub fn execute(command: ClientCommand, json: bool) -> io::Result<i32> {
+pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
+    if let ClientCommand::Run { argv, .. } = &mut command {
+        crate::shims::resolve_explicit(argv)?;
+    }
     let mode = match &command {
         ClientCommand::Run { mode, .. } => *mode,
         _ => None,
@@ -189,7 +200,7 @@ where
             print_response(&response, json)?;
             Ok(response_exit_code(&response.result))
         }
-        ClientCommand::Doctor => control(&socket_path()?, Request::Doctor, json),
+        ClientCommand::Doctor { .. } => control(&socket_path()?, Request::Doctor, json),
         ClientCommand::Status => control(&socket_path()?, Request::Status, json),
         ClientCommand::Drain => control(&socket_path()?, Request::Drain, json),
         ClientCommand::Resume => control(&socket_path()?, Request::Resume, json),
@@ -1724,7 +1735,7 @@ mod tests {
         assert!(matches!(cli.command, ClientCommand::Status));
         assert!(matches!(
             parse(&["puffkip", "doctor"]),
-            ClientCommand::Doctor
+            ClientCommand::Doctor { .. }
         ));
         assert!(matches!(parse(&["puffkip", "drain"]), ClientCommand::Drain));
         assert!(matches!(

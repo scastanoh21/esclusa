@@ -146,6 +146,46 @@ impl Install {
         Ok(())
     }
 
+    fn activate(&self, next: &Path) -> io::Result<()> {
+        if !crate::integrations::tracked()? {
+            return self.switch(next);
+        }
+        if next
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .starts_with("puffkip-0.4.")
+        {
+            return Err(invalid(
+                "disable managed integrations, instructions and shims before rollback to 0.4",
+            ));
+        }
+        let current = self.target(&self.link)?;
+        let previous = self.target(&self.previous)?;
+        self.switch(next)?;
+        // Refresh from the selected version, including during rollback. The
+        // new process sees the stable link and uses its own embedded assets.
+        let result = Command::new(&self.link)
+            .args(["doctor", "--fix", "--yes"])
+            .status();
+        if result.is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+        if current.as_deref() != Some(next) {
+            match current {
+                Some(old) => self.point(&self.link, &old)?,
+                None => fs::remove_file(&self.link)?,
+            }
+            match previous {
+                Some(old) => self.point(&self.previous, &old)?,
+                None if self.previous.is_symlink() => fs::remove_file(&self.previous)?,
+                None => (),
+            }
+        }
+        Err(invalid(
+            "integration refresh failed, installation links restored",
+        ))
+    }
     fn switch(&self, next: &Path) -> io::Result<()> {
         self.verify(next)?;
         let current = self.target(&self.link)?;
@@ -194,7 +234,7 @@ pub fn install(archive_hash: &str) -> io::Result<i32> {
         fs::remove_file(tmp)?;
         result?;
     }
-    install.switch(&dest)?;
+    install.activate(&dest)?;
     println!(
         "Installed {SLUG} {VERSION} at {}\nArchive SHA-256 {archive_hash}\nRun {SLUG} init to preview integrations.",
         install.link.display()
@@ -208,7 +248,7 @@ pub fn rollback() -> io::Result<i32> {
     let next = install
         .target(&install.previous)?
         .ok_or_else(|| invalid("no previous version"))?;
-    install.switch(&next)?;
+    install.activate(&next)?;
     println!("Restored {}", next.display());
     Ok(0)
 }
@@ -247,6 +287,7 @@ pub fn uninstall(apply: bool) -> io::Result<i32> {
         install.link.display()
     );
     if !apply {
+        crate::integrations::cleanup(false)?;
         crate::setup::cleanup(true)?;
         println!("Preview only. Use --yes to uninstall.");
         return Ok(0);
@@ -263,6 +304,7 @@ pub fn uninstall(apply: bool) -> io::Result<i32> {
             return Err(invalid("run service remove before uninstalling"));
         }
     }
+    crate::integrations::cleanup(true)?;
     crate::setup::cleanup(false)?;
     fs::remove_file(&install.link)?;
     if previous.is_some() {

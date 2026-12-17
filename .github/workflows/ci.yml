@@ -26,6 +26,9 @@ jobs:
         run: |
           cargo build --locked --bin puffkip
           python3 scripts/test_dashboard.py
+          python3 scripts/test_integrations.py
+          python3 scripts/test_setup.py
+          python3 scripts/test_shims.py
           python3 scripts/package.py
           python3 scripts/test_install.py
           python3 scripts/test_release.py

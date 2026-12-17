@@ -87,3 +87,13 @@ The public package workflow supports manual builds for Apple Silicon and Linux a
 ## R10 evidence
 
 Puffkip 0.4.0 retains the Rust CLI and embeds the public installer. The archive build checks the installer pin against Cargo. Isolated tests cover anonymous downloads, explicit versions, truncated input, malformed checksums, minimal offline PATH, GitHub CLI fixtures and rollback. Synthetic artifacts exercise rejection of a mismatched tag, installer, checksum and unexpected files before staging the eight release assets. The release workflow checks the public repository and tag commit before publication. Local tests do not publish or verify a live release.
+
+## R11 and R12 evidence
+
+Operator QA confirmed two independently managed 0.4.0 hosts. R12 targets 0.5.0. Its local inventory and reversible manifest manage registrations by client and host, optional guidance separately, and links to the shared skill. The checklist includes a separate service preview. Standard and Extended shims use the existing admission and nesting rules. Doctor previews repairs and the dashboard reads coverage on demand.
+
+The coordinator scheduled local Cargo checks, tests, Clippy and native packaging through the installed 0.4.0 CLI, one build at a time with CARGO_BUILD_JOBS=1. The incremental suite used a 1536 MiB reservation. Plan granted it with the original host margin and why confirmed completion on the same host. The successful regular suite peaked at about 470 MiB maximum process RSS on macOS arm64. Workers performed source and fixture work only. No queue identifiers are recorded here.
+
+The first complete local pass included 320 regular tests plus 100 bounded CLI completions with up to eight clients in 15.18 seconds. PTY checks used a private daemon and simulated service managers. A synthetic pnpm build invoked nested tsc under one reservation. An explicit Compose build reached a fake Docker executable once. Ten debug timing samples gave medians of 3.94 ms direct, 5.91 ms via an installed shim and 8.04 ms via shims exec. These are local observations. CI checks behavior without a timing threshold.
+
+Temporary fixtures cover exact R11 adoption, v1 skill ownership, both Codex profiles, inactive profile isolation, missing and edited resources, writable ancestors, reversible instructions and injected transaction failure. Separate operator QA reported four connected Pi tools and OpenCode v2 loading the local entry. Real user services and global agent files are outside automated acceptance.

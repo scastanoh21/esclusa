@@ -50,6 +50,12 @@ const SIGNATURE: [char; 4] = ['▂', '▄', '▆', '█'];
 const GIB: u64 = 1024 * MIB;
 
 const DEMO_HOST: &str = "a17c9e42d1b84f06a17c9e42d1b84f06";
+const DEMO_INTEGRATIONS: &[&str] = &[
+    "Shell adapters · installed (synthetic)",
+    "MCP server · configured (synthetic)",
+    "Agent skill · installed (synthetic)",
+    "User service · not installed (synthetic)",
+];
 const DEMO_SCENES: usize = 6;
 const DEMO_SNAPSHOT_SCENE: usize = 2;
 const DEMO_BASE_SAMPLES: usize = 12;
@@ -396,6 +402,11 @@ struct App {
     diagnostics: bool,
     diagnostics_scroll: u16,
     diagnostics_max_scroll: u16,
+    integrations: bool,
+    integrations_lines: Vec<String>,
+    integrations_error: bool,
+    integrations_scroll: u16,
+    integrations_max_scroll: u16,
     quit: bool,
 }
 
@@ -425,6 +436,11 @@ impl App {
             diagnostics: false,
             diagnostics_scroll: 0,
             diagnostics_max_scroll: 0,
+            integrations: false,
+            integrations_lines: Vec::new(),
+            integrations_error: false,
+            integrations_scroll: 0,
+            integrations_max_scroll: 0,
             quit: false,
         }
     }
@@ -448,6 +464,14 @@ fn is_action_key(key: &KeyEvent) -> bool {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
+    handle_key_with_coverage(app, key, crate::integrations::coverage)
+}
+
+fn handle_key_with_coverage(
+    app: &mut App,
+    key: KeyEvent,
+    coverage: impl FnOnce() -> io::Result<Vec<String>>,
+) -> KeyOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
@@ -472,6 +496,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
             }
             KeyOutcome::Unchanged
         }
+        KeyCode::Char('i') | KeyCode::Char('I') if !ctrl => {
+            toggle_integrations(app, coverage);
+            KeyOutcome::Unchanged
+        }
         KeyCode::Up | KeyCode::Char('k') if !ctrl => move_selection(app, -1),
         KeyCode::Down | KeyCode::Char('j') if !ctrl => move_selection(app, 1),
         KeyCode::Home | KeyCode::Char('g') if !ctrl => move_selection_to(app, 0),
@@ -486,6 +514,33 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
         }
         _ => KeyOutcome::Unchanged,
     }
+}
+
+fn toggle_integrations(app: &mut App, coverage: impl FnOnce() -> io::Result<Vec<String>>) {
+    if app.integrations {
+        app.integrations = false;
+        return;
+    }
+    app.help = false;
+    app.diagnostics = false;
+    app.integrations_scroll = 0;
+    app.integrations_max_scroll = 0;
+    app.integrations_error = false;
+    if app.demo {
+        app.integrations_lines = DEMO_INTEGRATIONS
+            .iter()
+            .map(|&line| line.to_owned())
+            .collect();
+    } else {
+        match coverage() {
+            Ok(lines) => app.integrations_lines = lines,
+            Err(_) => {
+                app.integrations_lines.clear();
+                app.integrations_error = true;
+            }
+        }
+    }
+    app.integrations = true;
 }
 
 fn move_selection(app: &mut App, delta: i32) -> KeyOutcome {
@@ -540,6 +595,11 @@ fn scroll_details(app: &mut App, delta: i32) {
     if app.diagnostics {
         let requested = (i32::from(app.diagnostics_scroll) + delta).max(0);
         app.diagnostics_scroll = requested.min(i32::from(app.diagnostics_max_scroll)) as u16;
+        return;
+    }
+    if app.integrations {
+        let requested = (i32::from(app.integrations_scroll) + delta).max(0);
+        app.integrations_scroll = requested.min(i32::from(app.integrations_max_scroll)) as u16;
         return;
     }
     let requested = (i32::from(app.detail_scroll) + delta).max(0);
@@ -1095,6 +1155,10 @@ fn render_body(frame: &mut ratatui::Frame<'_>, app: &mut App, body_area: Rect) {
     }
     if app.diagnostics {
         render_diagnostics(frame, app, body_area);
+        return;
+    }
+    if app.integrations {
+        render_integrations(frame, app, body_area);
         return;
     }
     if body_area.width >= 76 && body_area.height >= 8 {
@@ -1670,17 +1734,17 @@ fn pressure_history_line(
 fn footer_text(width: u16, demo: bool) -> String {
     let candidates: &[&str] = if demo {
         &[
-            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · d diagnostics · ? help · q quit · read-only",
-            "DEMO · synthetic · ↑↓/PgUp/PgDn · d diagnostics · ? help · q quit · read-only",
-            "DEMO · synthetic · d diagnostics · ? help · q quit · read-only",
-            "DEMO · d diagnostics · ? help · q quit",
+            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · d diagnostics · ? help · q quit · read-only",
+            "DEMO · synthetic · ↑↓/PgUp/PgDn · i integrations · d diagnostics · ? help · q quit · read-only",
+            "DEMO · synthetic · i integrations · d diagnostics · ? help · q quit · read-only",
+            "DEMO · i integrations · d diagnostics · ? help · q quit",
         ]
     } else {
         &[
-            "↑↓ select · j/k move · PgUp/PgDn scroll · d diagnostics · ? help · q quit · read-only",
-            "↑↓ select · PgUp/PgDn scroll · d diagnostics · ? help · q quit · read-only",
-            "↑↓ select · PgUp/PgDn · d diagnostics · ? help · q quit · read-only",
-            "d diagnostics · ? help · q quit",
+            "↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · d diagnostics · ? help · q quit · read-only",
+            "↑↓ select · PgUp/PgDn scroll · i integrations · d diagnostics · ? help · q quit · read-only",
+            "↑↓ select · PgUp/PgDn · i integrations · d diagnostics · ? help · q quit · read-only",
+            "i integrations · d diagnostics · ? help · q quit",
         ]
     };
     let width = usize::from(width);
@@ -1744,6 +1808,13 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         Span::styled("q / Esc / Ctrl-C".to_owned(), theme.cyan_bold()),
         Span::styled("  quit".to_owned(), theme.text()),
     ]));
+    lines.push(Line::from(vec![
+        Span::styled("i".to_owned(), theme.cyan_bold()),
+        Span::styled(
+            "  integrations overview (read-only; nothing is installed or changed)".to_owned(),
+            theme.text(),
+        ),
+    ]));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "STATUS LEGEND".to_owned(),
@@ -1796,6 +1867,9 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     ));
     lines.push(Line::from(
         "Only Status, Doctor and Why queries are sent. Host identity stays pinned; a different host closes the view.",
+    ));
+    lines.push(Line::from(
+        "The integrations overview reads local coverage only when i is pressed; the demo uses synthetic status.",
     ));
     lines.push(Line::from(
         "NO_COLOR disables color accents. No argv, environment, credentials or output are displayed.",
@@ -2746,6 +2820,95 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
         app.diagnostics_scroll = max_scroll;
     }
     let scroll = app.diagnostics_scroll;
+    let paragraph = paragraph.scroll((scroll, 0));
+    frame.render_widget(paragraph, content);
+}
+
+fn render_integrations(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = app.theme;
+    let bordered = area.width >= 12 && area.height >= 3;
+    let inner = if bordered {
+        let mut title = vec![Span::styled(" Integrations ", theme.cyan_bold())];
+        if area.width >= 48 {
+            title.push(Span::styled("· read-only coverage ", theme.muted()));
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.border())
+            .title(Line::from(title));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let content = inset_h(inner, 1);
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let mut lines = Vec::new();
+    if app.demo {
+        lines.push(Line::from(Span::styled(
+            "DEMO · synthetic integration status — no live configuration was read".to_owned(),
+            theme.amber_bold(),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Detected on demand. Read-only: nothing is installed, changed or started.".to_owned(),
+            theme.muted(),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "i close overview  ·  PgUp/PgDn scroll  ·  ? help",
+        theme.slate(),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "COVERAGE".to_owned(),
+        theme.mint_bold(),
+    )));
+    if app.integrations_error {
+        lines.push(Line::from(Span::styled(
+            "Integration status is unavailable right now.".to_owned(),
+            theme.amber_bold(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Close with i and open this overview again to retry.".to_owned(),
+            theme.muted(),
+        )));
+    } else if app.integrations_lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No integration status reported.".to_owned(),
+            theme.muted(),
+        )));
+    } else {
+        for line in &app.integrations_lines {
+            if line.is_empty() {
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("  • ".to_owned(), theme.cyan()),
+                    Span::styled(line.clone(), theme.text()),
+                ]));
+            }
+        }
+    }
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_rows = u16::try_from(paragraph.line_count(content.width)).unwrap_or(u16::MAX);
+    let visible = content.height.max(1);
+    let max_scroll = total_rows.saturating_sub(visible);
+    app.integrations_max_scroll = max_scroll;
+    if app.integrations_scroll > max_scroll {
+        app.integrations_scroll = max_scroll;
+    }
+    let scroll = app.integrations_scroll;
     let paragraph = paragraph.scroll((scroll, 0));
     frame.render_widget(paragraph, content);
 }
@@ -3821,5 +3984,198 @@ mod tests {
         let plain_app_text = render_text(&mut app, 120, 36);
         assert!(plain_app_text.contains("Puffkip"));
         assert!(plain_app_text.contains('▁') || plain_app_text.contains('█'));
+    }
+
+    #[test]
+    fn integrations_overview_loads_on_keypress_only_and_is_path_free() {
+        fn no_load() -> io::Result<Vec<String>> {
+            panic!("coverage must load only when opening the overview");
+        }
+
+        let temp = tempfile::tempdir().expect("synthetic temporary directory");
+        let coverage_path = temp.path().join("coverage.txt");
+        let mut lines = vec![
+            "Shell adapters: installed".to_owned(),
+            "MCP server: configured".to_owned(),
+            "Agent skill: missing".to_owned(),
+            "User service: not installed".to_owned(),
+        ];
+        for index in 0..18 {
+            lines.push(format!("Adapter {index:02}: status line {index:02}"));
+        }
+        std::fs::write(&coverage_path, lines.join("\n")).expect("synthetic coverage fixture");
+        let hidden_path = temp.path().to_string_lossy().into_owned();
+
+        let mut fixture = rich_fixture();
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("synthetic refresh");
+        let requests_before = fixture.requests.clone();
+        let mut loads = 0usize;
+        let outcome = handle_key_with_coverage(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            || {
+                loads += 1;
+                let text = std::fs::read_to_string(&coverage_path)?;
+                Ok(text.lines().map(str::to_owned).collect())
+            },
+        );
+        assert_eq!(outcome, KeyOutcome::Unchanged);
+        assert_eq!(loads, 1);
+        assert!(app.integrations);
+        assert_eq!(fixture.requests, requests_before);
+        assert_eq!(fixture.mutations, 0);
+
+        let text = render_text(&mut app, 100, 28);
+        assert!(text.contains("Integrations"));
+        assert!(text.contains("read-only coverage"));
+        assert!(text.contains("COVERAGE"));
+        assert!(text.contains("Shell adapters: installed"));
+        assert!(text.contains("MCP server: configured"));
+        assert!(text.contains("Agent skill: missing"));
+        assert!(text.contains("i close overview"));
+        assert!(!text.contains("coverage.txt"));
+        assert!(!text.contains(&hidden_path));
+
+        for _ in 0..12 {
+            assert_eq!(
+                handle_key_with_coverage(
+                    &mut app,
+                    KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                    no_load,
+                ),
+                KeyOutcome::Unchanged
+            );
+            let _ = render_text(&mut app, 100, 28);
+        }
+        assert!(app.integrations_scroll > 0);
+        let scrolled = render_text(&mut app, 100, 28);
+        assert!(scrolled.contains("Adapter 17: status line 17"));
+        let scrolled_to = app.integrations_scroll;
+        handle_key_with_coverage(
+            &mut app,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            no_load,
+        );
+        assert!(app.integrations_scroll < scrolled_to);
+        assert_eq!(
+            handle_key_with_coverage(
+                &mut app,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                no_load,
+            ),
+            KeyOutcome::SelectionChanged
+        );
+        assert_eq!(app.selected, Some(1));
+        assert_eq!(fixture.mutations, 0);
+
+        let outcome = handle_key_with_coverage(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE),
+            no_load,
+        );
+        assert_eq!(outcome, KeyOutcome::Unchanged);
+        assert!(!app.integrations);
+        let main = render_text(&mut app, 100, 28);
+        assert!(!main.contains("COVERAGE"));
+        assert!(main.contains("Selected job"));
+    }
+
+    #[test]
+    fn integrations_overview_demo_error_and_empty_status_are_safe() {
+        fn live_forbidden() -> io::Result<Vec<String>> {
+            panic!("demo must not read live integrations");
+        }
+
+        let mut demo_app = App::new(Theme::plain());
+        demo_app.demo = true;
+        let mut source = DemoSource::new();
+        source
+            .load(DEMO_SNAPSHOT_SCENE, &mut demo_app)
+            .expect("demo state");
+        handle_key_with_coverage(
+            &mut demo_app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            live_forbidden,
+        );
+        assert!(demo_app.integrations);
+        let demo_text = render_text(&mut demo_app, 100, 28);
+        assert!(demo_text.contains("DEMO · synthetic integration status"));
+        assert!(demo_text.contains("no live configuration was read"));
+        assert!(demo_text.contains("Shell adapters · installed (synthetic)"));
+        assert!(!demo_text.contains(DEMO_HOST));
+
+        let temp = tempfile::tempdir().expect("synthetic temporary directory");
+        let temp_path = temp.path().to_string_lossy().into_owned();
+        let hidden = temp
+            .path()
+            .join("missing-coverage")
+            .to_string_lossy()
+            .into_owned();
+        let mut app = App::default();
+        handle_key_with_coverage(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            || {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("unable to read {hidden}"),
+                ))
+            },
+        );
+        assert!(app.integrations);
+        assert!(app.integrations_error);
+        let error_text = render_text(&mut app, 100, 28);
+        assert!(error_text.contains("Integration status is unavailable right now."));
+        assert!(!error_text.contains("missing-coverage"));
+        assert!(!error_text.contains("unable to read"));
+        assert!(!error_text.contains(&temp_path));
+
+        handle_key_with_coverage(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            || -> io::Result<Vec<String>> { panic!("closing must not reload") },
+        );
+        assert!(!app.integrations);
+        handle_key_with_coverage(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            || -> io::Result<Vec<String>> { Ok(Vec::new()) },
+        );
+        let empty_text = render_text(&mut app, 100, 28);
+        assert!(empty_text.contains("No integration status reported."));
+        assert!(!app.integrations_error);
+    }
+
+    #[test]
+    fn integrations_shortcut_appears_in_help_footer_and_navigation() {
+        let mut fixture = rich_fixture();
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("synthetic refresh");
+        let main = render_text(&mut app, 120, 30);
+        assert!(main.contains("i integrations"));
+        assert!(main.contains("d diagnostics"));
+        assert!(main.contains("? help"));
+        assert!(main.contains("read-only"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        );
+        let help = render_text(&mut app, 120, 36);
+        assert!(help.contains("NAVIGATION"));
+        assert!(help.contains("integrations overview"));
+        assert!(help.contains("nothing is installed or changed"));
+        assert!(help.contains("? or h  toggle help"));
+        for _ in 0..10 {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            );
+            let _ = render_text(&mut app, 120, 36);
+        }
+        let bottom = render_text(&mut app, 120, 36);
+        assert!(bottom.contains("READ-ONLY & PRIVACY"));
+        assert!(bottom.contains("only when i is pressed"));
     }
 }

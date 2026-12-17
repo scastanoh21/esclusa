@@ -101,10 +101,14 @@ pub fn execute(tool: &str, args: Vec<OsString>) -> io::Result<i32> {
             format!("unsupported adapter tool {tool:?}"),
         ));
     }
-    let argv = adapter_argv(tool, args);
+    let mut argv = adapter_argv(tool, args);
     let path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from(DEFAULT_PATH));
     let executable = resolve_and_guard(tool, path.as_os_str(), &std::env::current_exe()?)?;
     if is_expensive(tool, &argv[1..]) {
+        // Schedule the resolved executable so the gated child cannot re-enter
+        // the managed shim directory for the same tool. Nested tools still
+        // resolve through PATH shims and are verified by the daemon.
+        argv[0] = executable.as_os_str().to_os_string();
         return client::execute(
             ClientCommand::Run {
                 id: None,
@@ -136,7 +140,17 @@ fn direct_execute(tool: &str, argv: &[OsString], executable: &Path) -> io::Resul
 }
 
 fn resolve_and_guard(tool: &str, path_env: &OsStr, current_exe: &Path) -> io::Result<PathBuf> {
-    let candidate = resolve_on_path(tool, path_env)?;
+    let managed = crate::shims::managed_directory();
+    resolve_and_guard_in(tool, path_env, current_exe, managed.as_deref())
+}
+
+fn resolve_and_guard_in(
+    tool: &str,
+    path_env: &OsStr,
+    current_exe: &Path,
+    managed_dir: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let candidate = resolve_on_path(tool, path_env, managed_dir)?;
     if same_executable(&candidate, current_exe) {
         return Err(io::Error::other(format!(
             "refusing recursive execution of puffkip through {tool}"
@@ -145,7 +159,11 @@ fn resolve_and_guard(tool: &str, path_env: &OsStr, current_exe: &Path) -> io::Re
     Ok(candidate)
 }
 
-fn resolve_on_path(tool: &str, path_env: &OsStr) -> io::Result<PathBuf> {
+fn resolve_on_path(
+    tool: &str,
+    path_env: &OsStr,
+    managed_dir: Option<&Path>,
+) -> io::Result<PathBuf> {
     let mut denied = false;
     for entry in path_env.as_bytes().split(|byte| *byte == b':') {
         let directory = if entry.is_empty() {
@@ -153,6 +171,9 @@ fn resolve_on_path(tool: &str, path_env: &OsStr) -> io::Result<PathBuf> {
         } else {
             Path::new(OsStr::from_bytes(entry))
         };
+        if managed_dir.is_some_and(|managed| directory == managed) {
+            continue;
+        }
         let candidate = directory.join(tool);
         match fs::metadata(&candidate) {
             Ok(metadata) if metadata.is_file() => {
@@ -181,11 +202,11 @@ fn resolve_on_path(tool: &str, path_env: &OsStr) -> io::Result<PathBuf> {
     }
 }
 
-fn is_executable(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_executable(metadata: &fs::Metadata) -> bool {
     metadata.permissions().mode() & 0o111 != 0
 }
 
-fn same_executable(candidate: &Path, current_exe: &Path) -> bool {
+pub(crate) fn same_executable(candidate: &Path, current_exe: &Path) -> bool {
     if let (Ok(candidate_canonical), Ok(current_canonical)) =
         (fs::canonicalize(candidate), fs::canonicalize(current_exe))
         && candidate_canonical == current_canonical
@@ -639,6 +660,67 @@ mod tests {
             .expect("shim earlier on PATH must win");
         assert_eq!(resolved, shim_cargo);
         assert_ne!(resolved, system_cargo);
+    }
+
+    #[test]
+    fn skips_exact_managed_shim_directory_and_preserves_mise_order() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let managed = dir.path().join("home/.local/share/puffkip/shims");
+        let mise = dir.path().join("mise shims");
+        let system = dir.path().join("system");
+        for path in [&managed, &mise, &system] {
+            fs::create_dir_all(path).expect("synthetic directory");
+        }
+        let puffkip = dir.path().join("puffkip");
+        fake_executable(&puffkip);
+        symlink(&puffkip, managed.join("cargo")).expect("synthetic managed shim");
+        let mise_cargo = mise.join("cargo");
+        let system_cargo = system.join("cargo");
+        fake_executable(&mise_cargo);
+        fake_executable(&system_cargo);
+
+        let path_env = std::env::join_paths([managed.as_path(), mise.as_path(), system.as_path()])
+            .expect("synthetic PATH");
+        let resolved = resolve_and_guard_in(
+            "cargo",
+            path_env.as_os_str(),
+            &puffkip,
+            Some(managed.as_path()),
+        )
+        .expect("managed shim directory skipped in favor of mise shim");
+        assert_eq!(resolved, mise_cargo);
+        assert_ne!(resolved, system_cargo);
+
+        // Only the exact managed directory is skipped. A different directory
+        // named shims containing a link to Puffkip is rejected as recursion.
+        let foreign = dir.path().join("foreign shims");
+        fs::create_dir_all(&foreign).expect("synthetic foreign directory");
+        symlink(&puffkip, foreign.join("cargo")).expect("synthetic foreign shim");
+        let foreign_path =
+            std::env::join_paths([foreign.as_path(), system.as_path()]).expect("synthetic PATH");
+        let error = resolve_and_guard_in(
+            "cargo",
+            foreign_path.as_os_str(),
+            &puffkip,
+            Some(managed.as_path()),
+        )
+        .expect_err("foreign self symlink must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("recursive"));
+
+        // Non-shim tools still resolve after the managed directory.
+        let rustc = mise.join("rustc");
+        fake_executable(&rustc);
+        let resolved = resolve_and_guard_in(
+            "rustc",
+            path_env.as_os_str(),
+            &puffkip,
+            Some(managed.as_path()),
+        )
+        .expect("mise rustc resolved");
+        assert_eq!(resolved, rustc);
     }
 
     #[test]

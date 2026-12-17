@@ -195,11 +195,14 @@ pub fn prepare(argv: &[OsString]) -> io::Result<Gated> {
             "missing command",
         ));
     }
-    let executable = std::env::current_exe()?;
+    // macOS can return the invoking tool symlink. The internal helper
+    // must re-enter the scheduler even if that symlink is a shim.
+    let executable = std::env::current_exe()?.canonicalize()?;
     let (mut parent_gate, child_gate) = UnixStream::pair()?;
     let gate_fd = child_gate.as_raw_fd();
     let mut command = Command::new(executable);
     command
+        .arg0(crate::brand::SLUG)
         .arg(GATE_MARKER)
         .arg(gate_fd.to_string())
         .args(argv)

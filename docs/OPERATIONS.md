@@ -15,7 +15,7 @@ Daemon startup requires an absolute HOME even with a custom runtime. Preflight c
 
 ## Public GitHub Releases
 
-Puffkip 0.4.0 is distributed through public GitHub Releases. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+Puffkip 0.5.0 is distributed through public GitHub Releases. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -31,16 +31,16 @@ puffkip top --demo
 puffkip init --non-interactive --shell zsh --skill --dry-run
 ```
 
-The installer reads its default version from the downloaded script. A script from the v0.4.0 release installs 0.4.0 even if a newer release exists. Use `sh install.sh --version X.Y.Z` to override that version. Without `--from`, `--repo`, `--run` or `PUFFKIP_REPO`, the script downloads the matching archive and checksum anonymously with `curl` from the public GitHub Release. No GitHub account or `gh` installation is required for this path.
+The installer reads its default version from the downloaded script. A script from the v0.5.0 release installs 0.5.0 even if a newer release exists. Use `sh install.sh --version X.Y.Z` to override that version. Without `--from`, `--repo`, `--run` or `PUFFKIP_REPO`, the script downloads the matching archive and checksum anonymously with `curl` from the public GitHub Release. No GitHub account or `gh` installation is required for this path.
 
-For a reviewed and pinned v0.4.0 install, download the installer and matching archive from the v0.4.0 release, verify both checksums against a trusted source and inspect the script before executing it. Substitute your platform suffix from the table below. Use `sha256sum -c` on Linux and `shasum -a 256 -c` on macOS.
+For a reviewed and pinned v0.5.0 install, download the installer and matching archive from the v0.5.0 release, verify both checksums against a trusted source and inspect the script before executing it. Substitute your platform suffix from the table below. Use `sha256sum -c` on Linux and `shasum -a 256 -c` on macOS.
 
 ```sh
 (
 set -eu
 target=aarch64-apple-darwin
-archive=puffkip-0.4.0-$target.tar.gz
-base=https://github.com/scastanoh21/puffkip/releases/download/v0.4.0
+archive=puffkip-0.5.0-$target.tar.gz
+base=https://github.com/scastanoh21/puffkip/releases/download/v0.5.0
 curl -fsSL "$base/install.sh" -o install.sh
 curl -fsSL "$base/install.sh.sha256" -o install.sh.sha256
 curl -fsSL "$base/$archive" -o "$archive"
@@ -54,7 +54,7 @@ less install.sh
 After successful verification and review, install from that same directory.
 
 ```sh
-sh install.sh --from ./puffkip-0.4.0-aarch64-apple-darwin.tar.gz
+sh install.sh --from ./puffkip-0.5.0-aarch64-apple-darwin.tar.gz
 ```
 
 Fetch checksum files from an independently trusted source or compare them with values you already trust. The release files and the installer are unsigned. Checksums detect corruption but do not authenticate the publisher. There is no signature or notarization to prove who built or published the files.
@@ -65,7 +65,7 @@ With a trusted copy of `install.sh`, `--repo OWNER/REPO`, `--run ID` and the `PU
 repo=scastanoh21/puffkip
 run=123456
 sh install.sh --repo "$repo" --run "$run"
-sh install.sh --repo "$repo" --version 0.4.0
+sh install.sh --repo "$repo" --version 0.5.0
 sh install.sh --repo "$repo"
 PUFFKIP_REPO="$repo" sh install.sh
 ```
@@ -73,14 +73,14 @@ PUFFKIP_REPO="$repo" sh install.sh
 For an anonymous release override without `gh`, use a trusted installer with `--version`.
 
 ```sh
-sh install.sh --version 0.4.0
+sh install.sh --version 0.5.0
 ```
 
 The installer checks the platform, checksum and executable version. It places content-addressed binaries under `~/.local/opt/puffkip` and switches `~/.local/bin/puffkip` atomically. Foreign links and edited binaries are refused. For an older manual installation, first stop the old daemon, inspect the existing link and move it aside yourself. Keep the old binary and state.
 
 ## Puffkip packages
 
-Version 0.4.0 installs a native executable without Rust, Python or root access. Artifacts from this public repository are accessible to signed-in users. Homebrew and crates.io are deferred. Each archive contains one versioned directory with the binary, README, documentation and shared skill. The installer extracts the binary only. The skill and adapter generators are embedded.
+Version 0.5.0 installs a native executable without Rust, Python or root access. Artifacts from this public repository are accessible to signed-in users. Homebrew and crates.io are deferred. Each archive contains one versioned directory with the binary, README, documentation and shared skill. The installer extracts the binary only. The skill and adapter generators are embedded.
 
 | Machine | Artifact | Archive suffix |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ gh run download "$run" -R "$repo" -n "$artifact" -D package
 cd package
 ```
 
-Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.4.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. Pushing main or creating a tag alone never publishes anything.
+Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.5.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. Pushing main or creating a tag alone never publishes anything.
 
 ## Verify and install offline
 
@@ -134,6 +134,12 @@ Exactly one native archive and its adjacent `.tar.gz.sha256` file are needed. Pa
 
 ## Choose integrations
 
+See the [interactive checklist, automatic setup, R11 adoption and build shims](INTEGRATIONS.md#optional-installation). Use `puffkip doctor` or press `i` in the dashboard to inspect coverage. `puffkip doctor --fix` previews repairs to managed resources. Add `--yes` to restore missing resources. Edited entries block the transaction. Preserve your changes and reconcile them before retrying. On a shared or group-writable directory, review the exact path in the CLI and its intended sharing before removing write permissions. Puffkip never changes directory permissions for you.
+
+Updates and rollback between compatible installations refresh tracked resources from the selected version. If refresh fails, the installer attempts to restore the previous links. Before returning to 0.4, disable integrations and instructions separately and run `puffkip shims disable --yes`. Use the same profile environment for uninstall. Uninstall previews tracked changes and retains scheduler history.
+
+### Standalone options
+
 `puffkip init` detects tools, asks for integrations on a terminal and previews changes. In automation select features explicitly. Without `--yes` the noninteractive command previews only. Substitute bash for zsh when appropriate.
 
 ```sh
@@ -146,7 +152,7 @@ puffkip status --json
 puffkip init --non-interactive --mcp --yes
 ```
 
-Shell setup adds a marked block in `~/.bashrc` or `~/.zshrc` sourcing a private regular file in `~/.config/puffkip`. Ensure the executable is on PATH in that shell. Bash login shells must read the chosen startup file. The skill goes to `~/.agents/skills/puffkip/SKILL.md`. The standalone `~/.config/puffkip/mcp.json` fragment can be imported into a compatible client. It pins the daemon host ID. For offline setup supply `--mcp --host HEX` with the saved 32-digit host ID. Ensure the MCP process inherits the matching state location and PATH. Existing client configurations are never merged automatically.
+Shell setup adds a marked block in `~/.bashrc` or `~/.zshrc` sourcing a private regular file in `~/.config/puffkip`. Ensure the executable is on PATH in that shell. Bash login shells must read the chosen startup file. The skill goes to `~/.agents/skills/puffkip/SKILL.md`. The standalone `~/.config/puffkip/mcp.json` fragment can be imported into a compatible client. It pins the daemon host ID. For offline setup supply `--mcp --host HEX` with the saved 32-digit host ID. Ensure the MCP process inherits the matching state location and PATH. These standalone flags leave client registrations untouched.
 
 ## User services
 
@@ -271,10 +277,10 @@ Never resubmit work under a fresh ID to bypass a queue or an uncertain reservati
 After draining and resolving every job, stop the daemon. Keep the same private state directory. Choose one update source.
 
 ```sh
-puffkip update --from "/path/to/verified/puffkip-0.4.0-aarch64-apple-darwin.tar.gz"
+puffkip update --from "/path/to/verified/puffkip-0.5.0-aarch64-apple-darwin.tar.gz"
 puffkip update --version 0.5.0
 puffkip update --repo "$repo" --run "$run"
-puffkip update --repo "$repo" --version 0.4.0
+puffkip update --repo "$repo" --version 0.5.0
 PUFFKIP_REPO="$repo" puffkip update
 ```
 

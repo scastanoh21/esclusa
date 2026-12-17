@@ -945,3 +945,44 @@ fn transition_preserves_legacy_host_drain_and_ticket_history() {
         matches!(response.result,Reply::Status{draining:true,jobs,..} if jobs.len()==1 && jobs[0].ticket==1 && jobs[0].phase==Phase::Finished(23))
     );
 }
+
+#[test]
+fn explicit_compose_run_skips_shim_and_books_one_external_job() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let h = Host::new();
+    let home = h.dir.path();
+    let shim = home.join(".local/share/puffkip/shims");
+    let bin = home.join("mise");
+    fs::create_dir(&bin).unwrap();
+    let tool = bin.join("docker");
+    fs::write(&tool, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> calls\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let call = |argv: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_puffkip"))
+            .current_dir(home)
+            .env_clear()
+            .env("HOME", home)
+            .env("PUFFKIP_HOME", home)
+            .env("PATH", std::env::join_paths([&shim, &bin]).unwrap())
+            .args(argv)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    call(&["shims", "enable", "--yes"]);
+    call(&["run", "--", "docker", "compose", "build", "web"]);
+    assert_eq!(
+        fs::read_to_string(home.join("calls")).unwrap(),
+        "compose\nbuild\nweb\n"
+    );
+    let Reply::Status { jobs, .. } = h.call(Request::Status).result else {
+        panic!()
+    };
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].bytes, 6144 << 20);
+    assert!(matches!(jobs[0].phase, Phase::Finished(0)));
+}

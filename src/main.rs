@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use puffkip::{
     client::{self, ClientCommand},
-    daemon, distribution,
+    daemon, distribution, integrations,
     platform::{Monitor, Sampler},
     runtime, service, setup,
 };
@@ -18,7 +18,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Detect available integrations and preview opt-in setup.
+    #[command(visible_alias = "setup")]
     Init(setup::Options),
+    /// Inspect or manage local client connections and optional guidance.
+    #[command(subcommand)]
+    Integrations(integrations::Command),
+    /// Manage PATH shims or run a command with them.
+    #[command(subcommand)]
+    Shims(integrations::ShimCommand),
     /// Manage a per-user launchd agent or systemd unit.
     Service {
         #[arg(value_enum)]
@@ -83,6 +90,9 @@ enum Action {
     Client(ClientCommand),
 }
 fn run() -> io::Result<i32> {
+    if let Some(result) = puffkip::shims::dispatch() {
+        return result;
+    }
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|s| s == "__gate") {
         let fd = args
@@ -118,6 +128,8 @@ fn run() -> io::Result<i32> {
         &cli.command,
         Action::Daemon { .. }
             | Action::Init(_)
+            | Action::Integrations(integrations::Command::Enable { .. })
+            | Action::Shims(integrations::ShimCommand::Enable { .. })
             | Action::Install { .. }
             | Action::Update { .. }
             | Action::Rollback
@@ -125,7 +137,7 @@ fn run() -> io::Result<i32> {
                 action: service::Action::Start | service::Action::Restart,
                 ..
             }
-            | Action::Client(ClientCommand::Doctor)
+            | Action::Client(ClientCommand::Doctor { .. })
     ) {
         puffkip::legacy::check()?;
     }
@@ -139,7 +151,15 @@ fn run() -> io::Result<i32> {
         } => distribution::update(from, repo, version, run),
         Action::Rollback => distribution::rollback(),
         Action::Uninstall { yes, .. } => distribution::uninstall(yes),
-        Action::Init(options) => setup::execute(options, cli.json),
+        Action::Init(options) if options.skill || options.shell.is_some() || options.mcp => {
+            setup::execute(options, cli.json)
+        }
+        Action::Init(options) => integrations::wizard(options, cli.json),
+        Action::Integrations(cmd) => integrations::execute(cmd, cli.json),
+        Action::Shims(cmd) => integrations::shim_command(cmd, cli.json),
+        Action::Client(ClientCommand::Doctor { fix: true, yes, .. }) => {
+            integrations::repair(yes, cli.json)
+        }
         Action::Service { action, dry_run } => {
             if !dry_run
                 && matches!(
@@ -151,7 +171,7 @@ fn run() -> io::Result<i32> {
             }
             service::execute(action, dry_run, cli.json)
         }
-        Action::Client(ClientCommand::Doctor) => doctor(cli.json),
+        Action::Client(ClientCommand::Doctor { .. }) => doctor(cli.json),
         Action::Dashboard { demo, snapshot } => {
             if let Some(size) = snapshot {
                 let (w, h) = size
@@ -283,8 +303,15 @@ fn guard_service_change() -> io::Result<()> {
 
 fn doctor(json: bool) -> io::Result<i32> {
     use puffkip::protocol::Request;
+    let coverage = integrations::diagnostics()
+        .unwrap_or_else(|e| vec![format!("Integration check failed · {e}")]);
     match status_query(Request::Doctor) {
-        Ok(response) => client::print_response(&response, json)?,
+        Ok(mut response) => {
+            if let puffkip::protocol::Reply::Doctor { diagnostics, .. } = &mut response.result {
+                diagnostics.extend(coverage);
+            }
+            client::print_response(&response, json)?
+        }
         Err(e) if offline(&e) => {
             let home = distribution::home()?;
             let in_path = std::env::var_os("PATH").is_some_and(|paths| {
@@ -297,13 +324,14 @@ fn doctor(json: bool) -> io::Result<i32> {
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({"daemon":"offline","host":null,"degraded":true,"platform":platform,"version":version,"installed":installed,"on_path":in_path,"hint":hint})
+                    serde_json::json!({"integrations":coverage,"daemon":"offline","host":null,"degraded":true,"platform":platform,"version":version,"installed":installed,"on_path":in_path,"hint":hint})
                 );
             } else {
                 println!(
                     "{} {version} · {platform}\nDaemon offline · host metrics unavailable\nInstalled: {installed} · On PATH: {in_path}\n{hint}",
                     puffkip::brand::NAME
                 );
+                println!("{}", coverage.join("\n"));
             }
         }
         Err(e) => return Err(e),

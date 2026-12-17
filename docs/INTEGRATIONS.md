@@ -4,7 +4,45 @@ Run one daemon per execution user on each host. Keep each state directory privat
 
 ## Optional installation
 
-Run `puffkip init` on a terminal to select integrations. For a reproducible preview use `puffkip init --non-interactive --shell bash --skill --mcp --host "$host"` with the host ID from the selected daemon. Add `--yes` only after review. The [operations guide](OPERATIONS.md#choose-integrations) lists destinations and how to import the standalone MCP fragment.
+Run `puffkip init` or `puffkip setup` from a terminal. Select clients, optional instructions and build shims independently. Review the plan before applying. If there is no local daemon, setup can preview and start the user service with its own confirmation. Declining the later file changes leaves a separately approved service running. Use `puffkip service remove` after draining to remove it.
+
+For automation, preview detected clients before applying. Without a local host ID, the preview lists pending connections. Start the local service or pass `--host` with that machine's saved ID. An online daemon must agree. Automatic setup never starts a service, installs shims or writes agent instructions.
+
+```sh
+puffkip init --auto --dry-run
+puffkip init --auto --yes
+puffkip integrations list
+puffkip integrations enable claude --dry-run
+puffkip integrations enable claude --yes
+puffkip integrations enable claude --instructions --yes
+puffkip integrations disable claude --instructions --yes
+puffkip integrations disable claude --yes
+```
+
+Choose `claude`, `codex`, `opencode`, `pi` or `all`. Explicit `all` includes absent clients. Each MCP registration launches the absolute Puffkip executable over local stdio with `mcp --host HEX`. Restart clients to reload configuration. Pi MCP support depends on the installed version. Run `pi mcp list` and check that Puffkip is connected with four tools. The inventory describes file coverage and PATH order. It cannot guarantee that a client loaded the configuration.
+
+| Client | Local configuration | Entry | Optional instructions |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude.json` | `mcpServers.puffkip` | `~/.claude/CLAUDE.md` |
+| Codex | `~/.codex/config.toml` and active `$CODEX_HOME/config.toml` | `mcp_servers.puffkip` | `AGENTS.md` in each selected profile |
+| OpenCode v2 | `~/.config/opencode/opencode.json` | `mcp.servers.puffkip` | `~/.config/opencode/AGENTS.md` |
+| Pi | `~/.pi/agent/mcp.json` | `mcpServers.puffkip` | `~/.pi/agent/AGENTS.md` |
+
+An inactive Codex profile is skipped when CODEX_HOME changes. Restore its original absolute CODEX_HOME to manage that profile or complete an uninstall. Client enablement installs one shared `~/.agents/skills/puffkip/SKILL.md` with relative skill links for Claude and Pi. Disabling the last managed client removes the managed skill. The `--instructions` flag operates only on the marked guidance block. Remove it independently. The older explicit `init --shell`, `--skill` and `--mcp` options still provide shell functions, the standalone skill and an importable fragment.
+
+For R11, inspect `puffkip setup --auto --adopt --dry-run` before repeating with `--yes`. Only exact registrations, matching relative links and identical skill content can transfer ownership. Review unmanaged users of that skill first. Different commands, extra fields or a different host require manual review. Unrelated settings remain in place. Setup records target paths, host pins and hashes in `~/.puffkip/integrations.json`. It checks expected contents and rolls back earlier writes on a reported transaction failure. Simultaneous external editors and abrupt power loss are outside that guarantee.
+
+## Build shims
+
+```sh
+puffkip shims enable standard --shell bash --dry-run
+puffkip shims enable standard --shell bash --yes
+puffkip shims exec -- cargo build
+puffkip shims enable extended --yes
+puffkip shims disable --yes
+```
+
+Standard covers pnpm, cargo, tsc, vite, vitest, docker and docker-compose. Extended adds node and rustc. Omit `--shell` to leave startup files unchanged. Set `--shell bash` or `--shell zsh` for a managed PATH block. Open a new shell after changes. In CI and SSH sessions use `shims exec` on the execution host after enabling a profile. It prepends `~/.local/share/puffkip/shims` for that command. PATH order after the shims selects the real tool, including mise. Absolute tool paths and clients that reset PATH can bypass shims. Use explicit `puffkip run` where needed. Nested commands still require the daemon's identity checks.
 
 ## Attribution
 
