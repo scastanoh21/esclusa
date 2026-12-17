@@ -102,6 +102,7 @@ impl Host {
     }
     fn submit(&self, i: u64) -> UnixStream {
         let mut s = self.send(Request::Submit {
+            hint: None,
             attribution: None,
             id: i.to_string(),
             bytes: 1 << 20,
@@ -499,6 +500,7 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
     let h = Host::new();
     let host = h.call(Request::Status).host;
     let mut socket = h.send(Request::Submit {
+        hint: None,
         attribution: Some(puffkip::integration::Attribution {
             source: puffkip::integration::Source::HerdrCore,
             terminal: Some("a".repeat(32)),
@@ -631,6 +633,7 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
     let host = h.call(Request::Status).host;
     h.restart();
     let old = h.call(Request::Submit {
+        hint: None,
         attribution: None,
         id: "1".into(),
         bytes: 1 << 20,
@@ -638,7 +641,7 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
     assert_eq!(host, old.host);
     assert!(matches!(old.result,Reply::Job{job,..} if job.phase==Phase::Uncertain));
     assert!(
-        matches!(h.call(Request::Plan{bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
+        matches!(h.call(Request::Plan{hint:None,bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
     );
     for (ticket, verified_stopped) in [(2, true), (1, false)] {
         assert!(matches!(
@@ -759,7 +762,7 @@ fn external_disconnect_retains_live_group_until_verified_recovery() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert!(
-        matches!(h.call(Request::Plan{bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
+        matches!(h.call(Request::Plan{hint:None,bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
     );
     assert!(matches!(recover(), Reply::Ok));
 }
@@ -1172,12 +1175,19 @@ fn adaptive_two_children_overlap_and_second_root_reuses_without_a_ticket() {
     wait("first.ready");
     // A 6320 MiB request fits only after both small reservations finish.
     let mut large = h.send(Request::Submit {
+        hint: None,
         id: "2".into(),
         bytes: 6320 << 20,
         attribution: None,
     });
     assert!(matches!(reply(&mut large),Reply::Queued(j) if j.ticket==2));
-    let Reply::Plan(d) = h.call(Request::Plan { bytes: 32 << 20 }).result else {
+    let Reply::Plan(d) = h
+        .call(Request::Plan {
+            hint: None,
+            bytes: 32 << 20,
+        })
+        .result
+    else {
         panic!()
     };
     assert!(d.evidence.unwrap().backfill);
@@ -1210,4 +1220,70 @@ fn adaptive_two_children_overlap_and_second_root_reuses_without_a_ticket() {
     };
     assert_eq!(d.pending_growth, 64 << 20);
     assert_eq!(d.evidence.unwrap().bypasses, 1);
+}
+
+#[test]
+fn private_learning_clear_and_off_fence_active_and_legacy_samples() {
+    let h = Host::new();
+    let dir = h.dir.path();
+    std::os::unix::fs::symlink("/bin/sh", dir.join("cargo")).unwrap();
+    let control = |args: &[&str]| {
+        let mut cmd = vec!["learning", "--json"];
+        cmd.extend(args);
+        let result = h.cli(&cmd);
+        assert!(result.status.success(), "{result:?}");
+        let v: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        v["result"]["Read"].clone()
+    };
+    assert!(!h.cli(&["learning", "clear"]).status.success());
+    for operation in [&["clear", "--yes"][..], &["set", "off", "--yes"][..]] {
+        let mut child=Command::new(env!("CARGO_BIN_EXE_puffkip")).current_dir(dir)
+            .env_clear().env("HOME",dir).env("PUFFKIP_HOME",dir)
+            .args(["run","--mode","cold","--mib","8","--","./cargo","-c","echo ready > ready; i=0; while [ ! -f done ]; do i=$((i+1)); [ $i -lt 100 ] || exit 99; /bin/sleep .05; done"]).spawn().unwrap();
+        let start = Instant::now();
+        while !dir.join("ready").exists() {
+            assert!(start.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(15));
+        }
+        control(operation);
+        control(&["set", "observe", "--yes"]);
+        std::fs::write(dir.join("done"), "").unwrap();
+        assert!(child.wait().unwrap().success());
+        for file in ["ready", "done"] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        assert_eq!(
+            control(&["show", "cargo-cold"])["rows"],
+            serde_json::json!([])
+        );
+        let out = h.cli(&["estimate", "cargo", "--mode", "cold", "--json"]);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["result"]["Read"]["estimate"]["samples"], 0);
+    }
+    assert!(
+        h.cli(&[
+            "run",
+            "--mode",
+            "incremental",
+            "--mib",
+            "8",
+            "--",
+            "./cargo",
+            "-c",
+            "true",
+            "private-marker"
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(
+        control(&["show", "cargo-incremental"])["rows"][0]["complete"],
+        false
+    );
+    assert_eq!(
+        control(&["show", "cargo-cold"])["rows"],
+        serde_json::json!([])
+    );
+    let bytes = std::fs::read_to_string(dir.join("learning.json")).unwrap();
+    assert!(!bytes.contains("private-marker") && !bytes.contains(dir.to_str().unwrap()));
 }

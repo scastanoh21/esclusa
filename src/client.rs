@@ -32,6 +32,9 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(2);
 /// flattens this enum into its top-level command.
 #[derive(Debug, Subcommand)]
 pub enum ClientCommand {
+    /// Inspect, control or clear private sampled tree history.
+    #[command(subcommand)]
+    Learning(crate::learning::Command),
     /// Compare a host estimate with the fixed reservation, without launching.
     Estimate {
         #[arg(value_enum)]
@@ -59,6 +62,8 @@ pub enum ClientCommand {
     },
     /// Show the admission decision for a command without running it.
     Plan {
+        #[arg(long, value_enum)]
+        mode: Option<Mode>,
         /// Explicit reservation size in MiB instead of estimating from argv.
         #[arg(long)]
         mib: Option<u64>,
@@ -120,13 +125,14 @@ pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
         crate::shims::resolve_explicit(argv)?;
     }
     let mode = match &command {
-        ClientCommand::Run { mode, .. } => *mode,
+        ClientCommand::Run { mode, .. } | ClientCommand::Plan { mode, .. } => *mode,
         _ => None,
     };
+    let explicit = matches!(&command, ClientCommand::Run { mib: Some(_), .. });
     execute_with(
         command,
         json,
-        &SystemEnvironment(mode),
+        &SystemEnvironment(mode, explicit),
         launch_command,
         || Ok(crate::runtime::existing_directory()?.join("socket")),
     )
@@ -145,6 +151,7 @@ where
     S: FnOnce() -> io::Result<PathBuf>,
 {
     match command {
+        ClientCommand::Learning(cmd) => control(&socket_path()?, Request::Learning(cmd), json),
         ClientCommand::Estimate { profile, mode } => {
             control(&socket_path()?, Request::Estimate { profile, mode }, json)
         }
@@ -187,7 +194,7 @@ where
             let socket = socket_path()?;
             run_job(&socket, &id, bytes, &argv, scope, env, launch)
         }
-        ClientCommand::Plan { mib, argv } => {
+        ClientCommand::Plan { mib, argv, .. } => {
             if mib.is_none() && argv.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -196,7 +203,13 @@ where
             }
             let bytes = requested_bytes(mib, &argv)?;
             let socket = socket_path()?;
-            let response = single(&socket, Request::Plan { bytes })?;
+            let response = single(
+                &socket,
+                Request::Plan {
+                    bytes,
+                    hint: hint(&argv, env.mode(), mib.is_some()),
+                },
+            )?;
             print_response(&response, json)?;
             Ok(response_exit_code(&response.result))
         }
@@ -286,6 +299,18 @@ fn random_job_id() -> io::Result<String> {
         id.push(HEX[(byte & 0x0f) as usize] as char);
     }
     Ok(id)
+}
+
+fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::learning::Hint> {
+    let profile = command_profile(argv)?;
+    let script = if Path::new(&argv[0]).file_name()? == "pnpm" {
+        crate::javascript::pnpm_script(&argv[1..])
+    } else {
+        None
+    };
+    Some(crate::learning::Hint::classify(
+        profile, mode, script, explicit,
+    ))
 }
 
 fn command_profile(argv: &[OsString]) -> Option<Profile> {
@@ -452,6 +477,9 @@ trait ScopeHandle {
 }
 
 trait ExecutionEnvironment {
+    fn explicit(&self) -> bool {
+        true
+    }
     fn mode(&self) -> Option<Mode> {
         None
     }
@@ -465,7 +493,7 @@ trait ExecutionEnvironment {
     fn sleep(&self, duration: Duration);
 }
 
-struct SystemEnvironment(Option<Mode>);
+struct SystemEnvironment(Option<Mode>, bool);
 
 struct SystemGated(Option<crate::runner::Gated>);
 
@@ -508,6 +536,9 @@ impl ScopeHandle for SystemScope {
 }
 
 impl ExecutionEnvironment for SystemEnvironment {
+    fn explicit(&self) -> bool {
+        self.1
+    }
     fn mode(&self) -> Option<Mode> {
         self.0
     }
@@ -746,7 +777,9 @@ where
     ensure_job_id(id)?;
     let attribution = env.attribution();
     let mut connection = Connection::open(path)?;
+    let hint = hint(argv, env.mode(), env.explicit());
     let submitted = connection.exchange(Request::Submit {
+        hint,
         attribution,
         id: id.to_owned(),
         bytes,
@@ -765,6 +798,11 @@ where
                 "expected Queued, Reuse, Job or Error in response to Submit",
             ));
         }
+    };
+    let bytes = if hint.is_some_and(|h| !h.explicit) {
+        bytes.max(queued.bytes)
+    } else {
+        bytes
     };
     validate_run_job(&queued, id, bytes, &Phase::Queued)?;
     let ticket = queued.ticket;
@@ -958,6 +996,42 @@ fn write_response(out: &mut impl Write, response: &Response, json: bool) -> io::
         Reply::Plan(decision) => write_decision(out, decision)?,
         Reply::Ok => writeln!(out, "ok")?,
         Reply::ProcessRoots(_) => return Err(io::Error::other("unexpected private response")),
+        Reply::Read(v) if v.get("automatic_bytes").is_some() => {
+            let mib = |n: &serde_json::Value| {
+                n.as_u64()
+                    .map_or_else(|| "unknown".into(), |x| format!("{} MiB", x.div_ceil(MIB)))
+            };
+            let r = &v["report"];
+            writeln!(
+                out,
+                "{} · {} · confidence {}",
+                v["profile"], v["mode"], r["confidence"]
+            )?;
+            writeln!(
+                out,
+                "Tree samples {} trusted / {} retained · P90 {} · max {}",
+                r["trusted"],
+                r["samples"],
+                mib(&r["p90_bytes"]),
+                mib(&r["max_bytes"])
+            )?;
+            writeln!(
+                out,
+                "Empirical P90 + 25% (informational)  {}",
+                mib(&v["empirical_bytes"])
+            )?;
+            writeln!(
+                out,
+                "Fixed floor {} · guarded recommendation {} · automatic reservation {}",
+                mib(&v["fixed_bytes"]),
+                mib(&r["recommended_bytes"]),
+                mib(&v["automatic_bytes"])
+            )?;
+            writeln!(
+                out,
+                "Use --json for individual peaks, durations and coverage."
+            )?;
+        }
         Reply::Read(value) => writeln!(out, "{value}")?,
         Reply::Error(message) => writeln!(out, "error: {message}")?,
     }
@@ -1738,7 +1812,7 @@ mod tests {
         }
 
         match parse(&["puffkip", "plan", "--mib", "7"]) {
-            ClientCommand::Plan { mib, argv } => {
+            ClientCommand::Plan { mib, argv, .. } => {
                 assert_eq!(mib, Some(7));
                 assert!(argv.is_empty());
             }
@@ -1746,7 +1820,7 @@ mod tests {
         }
 
         match parse(&["puffkip", "plan", "--", "docker", "buildx", "build", "."]) {
-            ClientCommand::Plan { mib, argv } => {
+            ClientCommand::Plan { mib, argv, .. } => {
                 assert!(mib.is_none());
                 assert_eq!(
                     argv,

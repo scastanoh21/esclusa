@@ -17,6 +17,7 @@ pub mod integrations;
 pub mod ipc;
 mod javascript;
 mod latest;
+pub mod learning;
 pub mod legacy;
 mod mascot;
 pub mod mcp;

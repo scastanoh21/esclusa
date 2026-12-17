@@ -49,6 +49,7 @@ def exercise(home, old):
         ev = ask("plan", "--mib", "1")["result"]["Plan"]["evidence"]
         assert ev["adaptive"] and ev["limit"] == 3 and ev["bypass_limit"] == 1
         if old:
+            ask("learning", "set", "off", "--yes")
             assert ask("plan", "--mib", "1", binary=old)["host"] == host
     with daemon("--serial") as same:
         assert same == host
@@ -56,7 +57,13 @@ def exercise(home, old):
     if old:
         with daemon(binary=old) as same:
             assert same == host
-            assert "evidence" not in ask("plan", "--mib", "1")["result"]["Plan"]
+            version = subprocess.check_output([old, "--version"], env=env, text=True).split()[1]
+            assert version in ("0.6.0", "0.7.0")
+            plan = ask("plan", "--mib", "1")["result"]["Plan"]
+            assert ("evidence" in plan) == (version == "0.7.0")
+        with daemon() as same:
+            assert same == host
+            assert ask("learning", "status")["result"]["Read"]["mode"] == "off"
     assert ask("policy", "reset", "--yes")["applied"]
     assert not (state / "policy.json").exists()
     with daemon() as same:

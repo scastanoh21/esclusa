@@ -145,6 +145,7 @@ Classification uses argv and known path suffixes. It never evaluates scripts or 
 | Command family | Examples admitted | Profile | Examples left alone |
 | --- | --- | --- | --- |
 | TypeScript | `tsc`, `tsc -b`, `pnpm exec tsc -b`, `pnpm typecheck`, `pnpm run typecheck` | tsc | `tsc --showConfig`, `tsc -w` |
+| Lint and test scripts | `pnpm lint`, `pnpm run lint`, `pnpm test`, `pnpm run test` | lint and test use separate learning histories | explicit watch flags, help and dry runs |
 | Build scripts | `pnpm build`, `pnpm -w run build`, `pnpm --filter app build`, `node scripts/build.mjs` | build | `pnpm install`, `pnpm dev`, `node server.js` |
 | Vite | `vite build`, `pnpm exec vite build` | vite | dev, preview, build --watch |
 | Vitest | `vitest run`, `vitest --run` | vitest | bare vitest, watch, list |

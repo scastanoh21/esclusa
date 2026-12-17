@@ -10,7 +10,7 @@ Each execution host owns its queue. A Mac running Herdr schedules its own builds
 
 ## Start a Herdr agent with build coverage
 
-With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.7.0 development branch.
+With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.8.0 development branch.
 
 For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agent -- agy` after enabling Standard shims. The shared skill and optional host-pinned MCP connection are independent of process interception.
 
@@ -22,7 +22,7 @@ Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live read
 
 ## Install the latest stable release without Rust
 
-The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.7.0 in development. Check the installed version before using features described here.
+The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.8.0 in development. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -46,7 +46,11 @@ To inspect and pin a version, download `install.sh`, `install.sh.sha256` and the
 
 Installing the executable alone leaves shell startup files and services untouched.
 
-## Adaptive admission in 0.7.0
+## Local reservation learning in 0.8.0
+
+Use `puffkip learning show typecheck` to compare observed tree peaks with the automatic reservation. The default observes only. `puffkip learning set apply --yes` permits conservative increases. Explicit MiB settings always win. See [sampling limits and controls](docs/CALIBRATION.md#local-tree-history) before enabling it.
+
+## Adaptive admission since 0.7.0
 
 A new queue runs one heavy job at a time. To try two slots in a foreground daemon on an isolated host, use `puffkip daemon --adaptive --max-active 2`. For a managed service, preview `puffkip policy set --adaptive --dry-run` and review the [limits and restart procedure](docs/OPERATIONS.md#adaptive-admission). Use `puffkip doctor` for the running policy and `puffkip policy show` for the saved one.
 
@@ -110,7 +114,7 @@ In Zsh use `source <(puffkip adapters zsh)`. Run `puffkip_adapters_cleanup` to r
 
 For a **small measured test project only**, use `export PUFFKIP_ADAPTER_MIB=512` in the test shell. This sets the reservation for every recognized heavy adapter call in that environment, including Docker. Use `unset PUFFKIP_ADAPTER_MIB` afterwards. Invalid or zero values reject heavy calls. The setting leaves the host margin, pressure policy and explicit CLI defaults intact. To limit an override to one job, use `puffkip run --mib 512 -- pnpm exec tsc -b`.
 
-The functions schedule common Cargo builds, tests, checks, Clippy, run, bench, doc and rustc subcommands, compiler inputs, pnpm typecheck and build scripts, tsc, known Node build entries, Vite builds, Vitest runs and Docker builds including Compose. Watchers, development servers and ordinary Compose startup bypass automatic admission. See the [classification matrix](docs/INTEGRATIONS.md#r7-command-coverage). Informational commands go directly to the PATH executable. Existing functions and aliases take precedence. Calls from subprocesses, absolute paths, custom aliases, `command cargo` and other unrecognized forms can bypass the functions. Use explicit `puffkip run` where coverage matters. The [adapter checks](docs/INTEGRATIONS.md#adapter-coverage) describe the measured scope.
+The functions schedule common Cargo builds, tests, checks, Clippy, run, bench, doc and rustc subcommands, compiler inputs, pnpm typecheck, lint, test and build scripts, tsc, known Node build entries, Vite builds, Vitest runs and Docker builds including Compose. Watchers, development servers and ordinary Compose startup bypass automatic admission. See the [classification matrix](docs/INTEGRATIONS.md#r7-command-coverage). Informational commands go directly to the PATH executable. Existing functions and aliases take precedence. Calls from subprocesses, absolute paths, custom aliases, `command cargo` and other unrecognized forms can bypass the functions. Use explicit `puffkip run` where coverage matters. The [adapter checks](docs/INTEGRATIONS.md#adapter-coverage) describe the measured scope.
 
 ## Dry-run calibration
 

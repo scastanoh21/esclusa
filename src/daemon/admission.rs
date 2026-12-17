@@ -167,6 +167,10 @@ mod tests {
     use super::*;
     fn queue(dir: &Path) -> Queue {
         let mut q = Queue {
+            book: Default::default(),
+            measurements: Default::default(),
+            hints: Default::default(),
+            ignore_before: 0,
             config: crate::adaptive::Config {
                 adaptive: true,
                 max_active: 3,

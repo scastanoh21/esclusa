@@ -1,6 +1,6 @@
 # Calibration against fixed FIFO
 
-**Keep admission fixed.** Both offline traces finished 390 ms sooner under predicted reservations, but unexpected peaks consumed the protected margin. The daemon still permits one heavy operation and only displays predictions.
+**Keep admission fixed.** Both offline traces finished 390 ms sooner under predicted reservations, but unexpected peaks consumed the protected margin. The original shadow estimate remains informational. Serial admission is the default. Adaptive slots and the guarded tree-based increases below are independent options.
 
 | Trace | Policy | Completion (ms) | Minimum headroom (MiB) | Sum of absolute errors (MiB) | Largest shortfall (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -51,3 +51,27 @@ Seed the history with these measurements.
 | 25 | 2 | Rustc | Incremental | 2300 | 300 | duplicate submission, ignored |
 
 The predicted run starts job 3 at 310 ms after job 2 finishes. Its estimate uses the four initial samples and job 2. Job 1 still holds 2200 MiB. The unexpected 5600 MiB peak leaves 594 MiB available. Both policies ignore the second submission of ID 2.
+
+## Local tree history
+
+Use a running 0.8 daemon on the execution host. Read the dashboard diagnostics with `d` or inspect individual records through the CLI.
+
+```sh
+puffkip learning status
+puffkip learning show typecheck
+puffkip learning show cargo-incremental --json
+puffkip plan --mode cold -- cargo build
+puffkip run --mode incremental -- cargo check
+```
+
+The default mode is `observe`. Use `puffkip learning set apply --yes` to allow increases, `puffkip learning set observe --yes` to stop applying them or `puffkip learning set off --yes` to stop recording and applying. Off retains earlier data. `puffkip learning clear --yes` erases both tree and legacy calibration history and retains the selected mode. Clear and off discard in-flight measurements. To keep history empty, turn learning off before clearing.
+
+The private local `learning.json` contains settings, at most 32 recent samples per workload, qualification and high-water values. No paths, argv, project names, job IDs or agent IDs are stored there. Typecheck, lint, test, build, Vite, Vitest, rustc and Cargo use separate buckets. Label cold and incremental Cargo explicitly. Unlabelled Cargo has its own bucket. Projects on the same host share these buckets. Docker runs outside the attributed tree and receives no learned adjustment.
+
+The daemon samples tree RSS approximately every half second. A row contains the greatest observed tree sum, elapsed milliseconds since binding, reading count and outcome flags. Short-lived children, pages shared across processes and missed intervals can distort sums. A complete row requires at least three readings, bounded gaps and a recent final reading. This does not prove a continuous peak. Only successful complete rows with positive duration and peak enter the nearest-rank P90 and median duration. Confidence is none, low at one sample, medium at three and high at five. Confidence counts observations and cannot predict an unseen outlier.
+
+* `empirical_bytes` is P90 plus 25% rounded up, with no floor. It is informational and can be null.
+* `report.recommended_bytes` protects the fixed base, P90 plus 25%, all observed peaks plus 10% and the previous high-water recommendation. Partial or failed runs can raise the bound but never reduce it.
+* `automatic_bytes` is the current default request. Apply mode requires five qualifying rows before the first increase. Once qualified, the high-water protection survives eviction until clear. Explicit `--mib` and adapter overrides keep their exact values. Sampled peaks never provide resident-memory credit.
+
+The older `estimate` uses separate process-level data. Older daemons ignore the new file and do not enforce its settings. On downgrade avoid mode-labelled legacy observations when collection must stay off. Recheck the saved mode after returning to 0.8. No legacy peak is promoted into the tree history.

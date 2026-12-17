@@ -3618,6 +3618,31 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
                 )));
             }
             lines.push(Line::from(""));
+            if let Some(mode) = doctor
+                .diagnostics
+                .iter()
+                .find(|line| line.starts_with("learning="))
+            {
+                lines.push(Line::from(Span::styled(
+                    "RESERVATION LEARNING",
+                    theme.mint_bold(),
+                )));
+                lines.push(Line::from(mode.replace("learning=", "Mode · ")));
+                for row in doctor
+                    .diagnostics
+                    .iter()
+                    .filter(|s| s.starts_with("learned="))
+                {
+                    lines.push(Line::from(
+                        row.replace("learned=", "")
+                            .replace("p90_mib=", "P90 MiB ")
+                            .replace("recommend_mib=", "safe MiB "),
+                    ));
+                }
+                lines.push(Line::from(
+                    "Inspect evidence with puffkip learning show PROFILE",
+                ));
+            }
             if !doctor.diagnostics.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "RAW DIAGNOSTICS".to_owned(),

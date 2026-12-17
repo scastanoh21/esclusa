@@ -19,6 +19,10 @@ use std::{
 
 mod admission;
 struct Queue {
+    book: crate::learning::Book,
+    measurements: BTreeMap<usize, crate::learning::Capture>,
+    hints: BTreeMap<usize, crate::learning::Hint>,
+    ignore_before: usize,
     config: crate::adaptive::Config,
     cpu: crate::cpu_gate::Gate,
     overtakes: BTreeMap<u64, u32>,
@@ -113,6 +117,23 @@ impl Queue {
     fn handle(&mut self, mut socket: UnixStream, peer: u32, request: Request) -> io::Result<()> {
         let jobs = &self.state.jobs;
         let reply = match request {
+            Request::Learning(command)=>{
+                use crate::learning::{Command,Setting};
+                let clear=matches!(command,Command::Clear{yes:true});
+                let invalidate=clear || !self.book.enabled() || matches!(command,Command::Set{mode:Setting::Off,yes:true});
+                match self.book.control(command) {
+                    Err(e)=>Reply::Error(e.to_string()),
+                    Ok(v)=>{
+                        if invalidate{
+                            self.measurements.clear();
+                            self.ignore_before=self.state.jobs.len();
+                            self.observations.clear();
+                        }
+                        if clear{self.state.history=Default::default();self.state.save()?;}
+                        Reply::Read(v)
+                    }
+                }
+            }
             Request::Estimate { profile, mode } => {
                 let estimate = self.state.history.estimate(profile, mode);
                 Reply::Read(
@@ -123,10 +144,12 @@ impl Queue {
             }
             Request::Read { host, query } => self.read_only(&host, query),
             Request::Submit {
+                hint,
                 id,
                 bytes,
                 attribution,
             } => {
+                let bytes=self.book.bytes(bytes,hint);
                 if attribution.as_ref().is_some_and(|a| !a.valid())
                     || bytes == 0
                     || id.is_empty()
@@ -167,6 +190,7 @@ impl Queue {
                         self.state.attributions.insert(jobs.len() as u64 + 1, a);
                     }
                     let i = self.state.enqueue(id, bytes)?;
+                    if let Some(hint)=hint {self.hints.insert(i,hint);}
                     if respond(
                         &mut socket,
                         &self.state.host,
@@ -240,6 +264,7 @@ impl Queue {
                     .diagnostics
                     .iter()
                     .cloned()
+                    .chain(self.book.diagnostics())
                     .chain([
                         format!("daemon_version={}", crate::brand::VERSION),
                         "process_roots=v1".into(),
@@ -313,7 +338,7 @@ impl Queue {
                     .collect(),
                 available: self.reading.sample.map(|s| s.available),
             },
-            Request::Plan { bytes } => Reply::Plan(self.decision(bytes, u64::MAX)),
+            Request::Plan { bytes,hint } => Reply::Plan(self.decision(self.book.bytes(bytes,hint), u64::MAX)),
             Request::Why { id } => jobs
                 .iter()
                 .position(|j| j.id == id)
@@ -366,6 +391,9 @@ impl Queue {
     }
 
     fn advance(&mut self) -> io::Result<()> {
+        self.hints.retain(|i, _| self.streams.contains_key(i));
+        self.measurements
+            .retain(|i, _| self.streams.contains_key(i));
         let mut head = None;
         for i in self.streams.keys().copied().collect::<Vec<_>>() {
             let stream = &self.streams[&i];
@@ -430,6 +458,14 @@ impl Queue {
                         && leader.group == *pid
                         && Some(leader.parent) == ipc::authenticate(socket).ok()
                     {
+                        if self.book.enabled()
+                            && i >= self.ignore_before
+                            && !*external
+                            && let Some(h) = self.hints.get(&i)
+                        {
+                            self.measurements
+                                .insert(i, crate::learning::Capture::new(h.work));
+                        }
                         self.state.launches.insert(
                             *ticket,
                             Launch {
@@ -459,7 +495,9 @@ impl Queue {
                 {
                     launch.main_exit = Some(*code);
                     launch.oom = *oom;
-                    if *code == 0
+                    if self.book.enabled()
+                        && i >= self.ignore_before
+                        && *code == 0
                         && !launch.external
                         && *oom != Some(true)
                         && let Some(sample) = observation
@@ -493,6 +531,15 @@ impl Queue {
                             sample.peak_bytes,
                             sample.duration_ms,
                         );
+                    }
+                    if let Some(capture) = self.measurements.remove(&i) {
+                        let ok = code == 0
+                            && self
+                                .state
+                                .launches
+                                .get(&ticket)
+                                .is_some_and(|l| l.oom != Some(true));
+                        self.book.record(capture, ok);
                     }
                     self.state.transition(i, phase)?;
                     respond(&mut socket.try_clone()?, &self.state.host, Reply::Ok);
@@ -609,6 +656,10 @@ pub fn serve_config(
         reading.diagnostics.extend(metrics.read(0));
     }
     let mut queue = Queue {
+        book: crate::learning::Book::open(dir)?,
+        measurements: Default::default(),
+        hints: Default::default(),
+        ignore_before: 0,
         config,
         cpu: Default::default(),
         overtakes: Default::default(),
@@ -641,6 +692,9 @@ pub fn serve_config(
                     })
                     .collect::<Vec<_>>();
                 queue.usage.tick(&roots);
+                for (i, capture) in &mut queue.measurements {
+                    capture.observe(queue.usage.tree(queue.state.jobs[*i].ticket));
+                }
             }
             queue.reading = monitor.read(now);
             if monitor.native() {
@@ -670,6 +724,10 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            book: Default::default(),
+            measurements: Default::default(),
+            hints: Default::default(),
+            ignore_before: 0,
             config: Default::default(),
             cpu: Default::default(),
             overtakes: Default::default(),

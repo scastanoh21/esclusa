@@ -137,3 +137,9 @@ The isolated policy test used a checksummed 0.6.0 binary in both client and daem
 Apple Silicon release packaging passed with a 1792 MiB reservation. The offline installer explicitly verified skill retention for Antigravity after Pi removal and cleanup after the last client. Release asset checks, simulated downloads, maintenance recovery and SHA-256 verification all passed locally.
 
 Independent Linux QA of `92f6e70` used an isolated home and daemon. A short sleep under `run --scope --mib 128` completed with exit status 0 in a real cgroup. Readback showed 134217728 bytes each for `memory.high`, `memory.max` and `memory.swap.max`. The test did not trigger an OOM event.
+
+## R17 · Local tree learning
+
+Two OpenCode workers implemented bounded statistics and pnpm script detection. The coordinator integrated daemon sampling, explicit controls and separate storage, then serialized checks through Puffkip with an isolated PATH. Apple Silicon passed 446 regular Rust tests and a separate 100-job serial exercise. Five PTY checks, setup, integrations, update and shims passed. Isolated 0.6.0 and 0.7.0 rollback checks used local verified binaries and preserved the host and the 0.8 learning setting.
+
+The regression suite covers low empirical estimates, high outliers, failed and partial rows, profile separation, explicit overrides and clearing or disabling during a running command. Fixed readings and synthetic commands avoid real workload pressure. The empirical estimate cannot lower the automatic baseline. See [calibration](CALIBRATION.md#local-tree-history) for the sampling and confidence limits.

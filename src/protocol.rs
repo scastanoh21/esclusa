@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
+    Learning(crate::learning::Command),
     Estimate {
         profile: crate::calibration::Profile,
         mode: crate::calibration::Mode,
@@ -34,6 +35,8 @@ pub enum Request {
     },
     Submit {
         #[serde(default)]
+        hint: Option<crate::learning::Hint>,
+        #[serde(default)]
         attribution: Option<crate::integration::Attribution>,
         id: String,
         bytes: u64,
@@ -51,6 +54,8 @@ pub enum Request {
     Status,
     Doctor,
     Plan {
+        #[serde(default)]
+        hint: Option<crate::learning::Hint>,
         bytes: u64,
     },
     Why {

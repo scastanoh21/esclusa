@@ -138,17 +138,46 @@ pub(crate) fn classify(tool: &str, args: &[OsString]) -> Option<Profile> {
     classify_at(tool, args, 0)
 }
 
+pub(crate) fn pnpm_script(args: &[OsString]) -> Option<&'static str> {
+    resolve_at("pnpm", args, 0).and_then(|resolved| resolved.script)
+}
+
+struct Resolved {
+    profile: Profile,
+    script: Option<&'static str>,
+}
+
+impl Resolved {
+    fn plain(profile: Profile) -> Self {
+        Self {
+            profile,
+            script: None,
+        }
+    }
+
+    fn scripted(profile: Profile, script: &'static str) -> Self {
+        Self {
+            profile,
+            script: Some(script),
+        }
+    }
+}
+
 fn classify_at(tool: &str, args: &[OsString], depth: u8) -> Option<Profile> {
+    resolve_at(tool, args, depth).map(|resolved| resolved.profile)
+}
+
+fn resolve_at(tool: &str, args: &[OsString], depth: u8) -> Option<Resolved> {
     if depth >= MAX_DEPTH {
         return None;
     }
     let name = Path::new(tool).file_name()?.to_str()?;
     match name {
-        "tsc" => classify_tsc(args),
-        "vite" => classify_vite(args),
-        "vitest" => classify_vitest(args),
-        "pnpm" => classify_pnpm(args, depth),
-        "node" => classify_node(args),
+        "tsc" => classify_tsc(args).map(Resolved::plain),
+        "vite" => classify_vite(args).map(Resolved::plain),
+        "vitest" => classify_vitest(args).map(Resolved::plain),
+        "pnpm" => resolve_pnpm(args, depth),
+        "node" => classify_node(args).map(Resolved::plain),
         _ => None,
     }
 }
@@ -249,7 +278,7 @@ fn is_vitest_other_command(arg: &OsString) -> bool {
         .any(|command| arg_is(arg, command))
 }
 
-fn classify_pnpm(args: &[OsString], depth: u8) -> Option<Profile> {
+fn resolve_pnpm(args: &[OsString], depth: u8) -> Option<Resolved> {
     for arg in args {
         if is_informational_flag(arg) || long_flag(arg, "--watch") {
             return None;
@@ -274,33 +303,39 @@ fn classify_pnpm(args: &[OsString], depth: u8) -> Option<Profile> {
             continue;
         }
         // -w is pnpm's workspace switch only before the script name.
-        if (arg_is(arg, "typecheck") || arg_is(arg, "build")) && !script_tail_ok(&args[index + 1..])
-        {
-            return None;
-        }
-        if arg_is(arg, "typecheck") {
-            return Some(Profile::Tsc);
-        }
-        if arg_is(arg, "build") {
-            return Some(Profile::Build);
+        if let Some(resolved) = pnpm_script_classification(arg.as_os_str()) {
+            if !script_tail_ok(&args[index + 1..]) {
+                return None;
+            }
+            return Some(resolved);
         }
         if arg_is(arg, "run") {
             let (script, tail) = pnpm_run_script(args, index + 1)?;
             if !script_tail_ok(tail) {
                 return None;
             }
-            if os_is(script, "typecheck") {
-                return Some(Profile::Tsc);
-            }
-            if os_is(script, "build") {
-                return Some(Profile::Build);
-            }
-            return None;
+            return pnpm_script_classification(script);
         }
         if arg_is(arg, "exec") {
             return pnpm_exec(args, index + 1, depth);
         }
         return None;
+    }
+    None
+}
+
+fn pnpm_script_classification(script: &OsStr) -> Option<Resolved> {
+    if os_is(script, "typecheck") {
+        return Some(Resolved::plain(Profile::Tsc));
+    }
+    if os_is(script, "build") {
+        return Some(Resolved::plain(Profile::Build));
+    }
+    if os_is(script, "lint") {
+        return Some(Resolved::scripted(Profile::Build, "lint"));
+    }
+    if os_is(script, "test") {
+        return Some(Resolved::scripted(Profile::Vitest, "test"));
     }
     None
 }
@@ -330,13 +365,13 @@ fn pnpm_run_script(args: &[OsString], start: usize) -> Option<(&OsStr, &[OsStrin
     None
 }
 
-fn pnpm_exec(args: &[OsString], start: usize, depth: u8) -> Option<Profile> {
+fn pnpm_exec(args: &[OsString], start: usize, depth: u8) -> Option<Resolved> {
     let mut index = start;
     while index < args.len() && arg_is(&args[index], "--") {
         index += 1;
     }
     let tool = args.get(index)?.to_str()?;
-    classify_at(tool, &args[index + 1..], depth + 1)
+    resolve_at(tool, &args[index + 1..], depth + 1)
 }
 
 fn classify_node(args: &[OsString]) -> Option<Profile> {
@@ -671,6 +706,16 @@ mod tests {
         assert_eq!(check("pnpm", &["run", "typecheck"]), Some(Profile::Tsc));
         assert_eq!(check("pnpm", &["build"]), Some(Profile::Build));
         assert_eq!(check("pnpm", &["run", "build"]), Some(Profile::Build));
+        for name in ["lint", "test"] {
+            assert_eq!(
+                check("pnpm", &["--filter", name, "build"]),
+                Some(Profile::Build)
+            );
+        }
+        assert_eq!(check("pnpm", &["lint"]), Some(Profile::Build));
+        assert_eq!(check("pnpm", &["run", "lint"]), Some(Profile::Build));
+        assert_eq!(check("pnpm", &["test"]), Some(Profile::Vitest));
+        assert_eq!(check("pnpm", &["run", "test"]), Some(Profile::Vitest));
         assert_eq!(
             check("pnpm", &["--filter", "web", "typecheck"]),
             Some(Profile::Tsc)
@@ -723,10 +768,9 @@ mod tests {
         );
         for items in [
             &[][..],
-            &["test"],
-            &["run", "test"],
             &["install"],
             &["dev"],
+            &["serve"],
             &["--filter"],
             &["--filter", "web"],
             &["--filter", "web", "install"],
@@ -734,6 +778,7 @@ mod tests {
             &["exec", "unknown"],
             &["exec", "vitest", "-w"],
             &["exec", "tsc", "-w"],
+            &["exec", "eslint", "."],
             &["--watch", "build"],
             &["build", "--watch"],
             &["run", "build", "--watch"],
@@ -741,8 +786,95 @@ mod tests {
             &["typecheck", "-w"],
             &["typecheck", "--help"],
             &["build", "--dry-run"],
+            &["lint", "--watch"],
+            &["lint", "-w"],
+            &["lint", "--help"],
+            &["run", "lint", "--version"],
+            &["test", "--watch"],
+            &["test", "-w"],
+            &["test", "--dry-run"],
+            &["test", "--", "-w"],
+            &["run", "test", "--watch"],
+            &["run", "test", "--", "-w"],
+            &["run", "test", "--help"],
+            &["--watch", "lint"],
+            &["--watch", "test"],
+            &["--help", "test"],
         ] {
             assert_eq!(check("pnpm", items), None, "pnpm {items:?}");
+        }
+    }
+
+    #[test]
+    fn exposes_classified_pnpm_lint_and_test_scripts_without_false_positives() {
+        let script = |items: &[&str]| pnpm_script(&args(items));
+        for (items, expected) in [
+            (&["lint"][..], Some("lint")),
+            (&["run", "lint"], Some("lint")),
+            (&["test"], Some("test")),
+            (&["run", "test"], Some("test")),
+            (&["--filter", "web", "lint"], Some("lint")),
+            (&["--filter=web", "run", "test"], Some("test")),
+            (&["-C", "packages/web", "test"], Some("test")),
+            (&["-Cpackages/web", "run", "lint"], Some("lint")),
+            (&["--dir", "packages/web", "run", "lint"], Some("lint")),
+            (&["run", "--filter", "app", "lint"], Some("lint")),
+            (&["-w", "test"], Some("test")),
+            (&["--workspace-root", "run", "lint"], Some("lint")),
+            (&["lint", "--fix"], Some("lint")),
+            (&["test", "--run"], Some("test")),
+            (&["exec", "pnpm", "lint"], Some("lint")),
+            (&["exec", "--", "pnpm", "run", "test"], Some("test")),
+        ] {
+            assert_eq!(script(items), expected, "pnpm_script {items:?}");
+        }
+
+        for items in [
+            &[][..],
+            &["build"],
+            &["run", "build"],
+            &["typecheck"],
+            &["run", "typecheck"],
+            &["dev"],
+            &["serve"],
+            &["install"],
+            &["unknown"],
+            &["lint:fix"],
+            &["test:watch"],
+            &["--filter"],
+            &["--filter", "lint"],
+            &["--filter", "test"],
+            &["--filter", "lint", "build"],
+            &["--dir", "test", "run", "typecheck"],
+            &["-C", "lint", "build"],
+            &["--config", "test", "build"],
+            &["--registry", "lint"],
+            &["lint", "--watch"],
+            &["lint", "-w"],
+            &["run", "lint", "--watch"],
+            &["run", "lint", "-w"],
+            &["lint", "--help"],
+            &["lint", "--version"],
+            &["lint", "--dry-run"],
+            &["test", "--watch"],
+            &["test", "-w"],
+            &["run", "test", "--watch"],
+            &["run", "test", "-w"],
+            &["test", "--", "-w"],
+            &["run", "test", "--", "-w"],
+            &["test", "--help"],
+            &["test", "--showConfig"],
+            &["--watch", "lint"],
+            &["--watch", "test"],
+            &["--help", "lint"],
+            &["exec", "tsc", "-b"],
+            &["exec", "vite", "build"],
+            &["exec", "vitest", "--run"],
+            &["exec", "eslint", "lint"],
+            &["exec", "pnpm", "lint", "--watch"],
+            &["exec", "pnpm", "test", "--help"],
+        ] {
+            assert_eq!(script(items), None, "pnpm_script {items:?}");
         }
     }
 

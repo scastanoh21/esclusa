@@ -125,6 +125,9 @@ impl Tracker {
         self.at.filter(|at| at.elapsed().as_millis() <= 1500)?;
         self.values.get(&ticket)
     }
+    pub fn tree(&self, ticket: u64) -> Option<(Instant, Option<u64>)> {
+        Some((self.at?, self.get(ticket)?.rss))
+    }
     pub fn credit(&self, ticket: u64) -> u64 {
         self.get(ticket).and_then(|u| u.private).unwrap_or(0)
     }
