@@ -14,19 +14,29 @@ Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live read
 
 **Coming from Esclusa?** Follow the [transition guide](docs/OPERATIONS.md#transition-from-esclusa) before installing. Puffkip refuses to start a second queue when it detects legacy state or service definitions.
 
-## Try 0.4.0 without Rust
+## Install 0.4.0 without Rust
 
-Use a trusted [Puffkip packages artifact](https://github.com/scastanoh21/puffkip/actions/workflows/packages.yml) for Apple Silicon, Linux amd64 or Linux arm64. From its extracted directory, check the SHA-256 files and install the matching archive. Keep the adjacent checksum. No tag, network or Rust installation is needed for the local path.
+Puffkip 0.4.0 ships for Apple Silicon, Linux amd64 and Linux arm64. Install with the public installer script.
 
 ```sh
-(shasum -a 256 -c ./*.sha256 || exit 1) && sh install.sh --from ./*.tar.gz
+curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
+```
+
+Add the install directory to PATH for this shell. The remaining checks and setup preview are optional.
+
+```sh
 export PATH="$HOME/.local/bin:$PATH"
+puffkip --version
 puffkip doctor
 puffkip top --demo
 puffkip init --non-interactive --shell zsh --skill --dry-run
 ```
 
-See [downloads and setup](docs/OPERATIONS.md) for authenticated `gh`, Linux checksum tools, opt-in user services, MCP, offline updates and rollback. Installing the executable alone leaves shell startup files and services untouched.
+The downloaded script installs the version embedded in it, which is 0.4.0 for the v0.4.0 release. Pass `--version X.Y.Z` to choose another release version. Use `--from` for an offline verified archive. See [downloads and setup](docs/OPERATIONS.md) for pinned checksums, `gh` downloads with `--repo`, `--run` or `PUFFKIP_REPO`, [manual Puffkip packages artifacts](https://github.com/scastanoh21/puffkip/actions/workflows/packages.yml), opt-in user services, MCP, updates and rollback.
+
+To inspect and pin v0.4.0, download `install.sh`, `install.sh.sha256` and the matching archive and archive checksum from the v0.4.0 release, verify both checksums from an independently trusted source, inspect the script and run it. On macOS use `shasum -a 256 -c` and on Linux use `sha256sum -c`. Release files are unsigned. Checksums detect corruption but do not authenticate the publisher.
+
+Installing the executable alone leaves shell startup files and services untouched.
 
 ## Native packages
 
@@ -43,6 +53,7 @@ cargo build --locked --bin puffkip
 python3 scripts/test_dashboard.py
 python3 scripts/package.py
 python3 scripts/test_install.py
+python3 scripts/test_release.py
 (cd target/dist && shasum -a 256 -c *.sha256)
 ```
 

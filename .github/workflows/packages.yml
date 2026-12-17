@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Reserved for private forks with a matching version tag
+        description: Publish a public release from the matching version tag only
         type: boolean
         default: false
 permissions:
@@ -27,6 +27,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Require the matching tag for publication
+        if: inputs.publish
+        run: |
+          set -eu
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "puffkip") | .version')
+          test "$GITHUB_REF" = "refs/tags/v$version"
       - run: cargo test --locked --workspace
       - name: Build and verify archive
         shell: bash
@@ -57,7 +63,8 @@ jobs:
 
   release:
     needs: package
-    if: inputs.publish && github.event.repository.private && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.repository == 'scastanoh21/puffkip' && !github.event.repository.private && startsWith(github.ref, 'refs/tags/v')
+    concurrency: release-${{ github.ref }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -67,18 +74,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: puffkip-*
-          path: assets
-          merge-multiple: true
-      - name: Check release tag, private visibility and all checksums
+          path: downloads
+      - name: Check installer pin, tag, artifact names and all checksums
+        run: python3 scripts/release_assets.py "$GITHUB_REF"
+      - name: Publish verified public assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-          test "$GITHUB_REF_NAME" = "v$version"
-          test "$(gh repo view "$GITHUB_REPOSITORY" --json isPrivate --jq .isPrivate)" = true
-          cd assets
-          test "$(find . -name '*.tar.gz' | wc -l)" -eq 3
-          sha256sum -c *.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Puffkip $version" *.tar.gz *.sha256 install.sh
+          set -euo pipefail
+          test "$(gh repo view "$GITHUB_REPOSITORY" --json visibility --jq .visibility)" = PUBLIC
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Puffkip ${GITHUB_REF_NAME#v}" assets-out/*

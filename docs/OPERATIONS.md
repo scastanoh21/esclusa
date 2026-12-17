@@ -1,6 +1,6 @@
 # Operations guide
 
-This guide covers a private, user-local native install on macOS or Linux. It does not publish, deploy or change system-wide configuration. The installation step modifies only files under your home directory and requires no root access.
+This guide covers a user-local native install on macOS or Linux from a public GitHub Release, a manual Puffkip packages artifact, a source checkout or an offline archive. It does not publish, deploy or change system-wide configuration. The installation step modifies only files under your home directory and requires no root access.
 
 ## Transition from Esclusa
 
@@ -12,6 +12,71 @@ Do this once on each execution host. Keep a backup of stopped state outside both
 4. Install Puffkip, run `puffkip init` for selected integrations and start one daemon. Check the original host ID, history and drain state with `puffkip status --json`, inspect `puffkip doctor` and then `puffkip resume`. Re-pin MCP to the verified host. The state format is preserved. IPC magic and context hash domains changed, so restart all clients. Use a retained old binary for a reverse transition only after draining and stopping Puffkip and removing its service.
 
 Daemon startup requires an absolute HOME even with a custom runtime. Preflight checks the old environment variable, default runtime path, launchd plist, systemd user unit and default target link. Even empty directories and broken links require attention. These checks cannot find arbitrary unadvertised custom state paths, other home directories or old binaries started later. Keep the same HOME and runtime settings for every client and daemon. No state is moved automatically.
+
+## Public GitHub Releases
+
+Puffkip 0.4.0 is distributed through public GitHub Releases. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+
+```sh
+curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
+```
+
+Add the install directory to PATH for this shell. The remaining checks and setup preview are optional.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+puffkip --version
+puffkip doctor
+puffkip top --demo
+puffkip init --non-interactive --shell zsh --skill --dry-run
+```
+
+The installer reads its default version from the downloaded script. A script from the v0.4.0 release installs 0.4.0 even if a newer release exists. Use `sh install.sh --version X.Y.Z` to override that version. Without `--from`, `--repo`, `--run` or `PUFFKIP_REPO`, the script downloads the matching archive and checksum anonymously with `curl` from the public GitHub Release. No GitHub account or `gh` installation is required for this path.
+
+For a reviewed and pinned v0.4.0 install, download the installer and matching archive from the v0.4.0 release, verify both checksums against a trusted source and inspect the script before executing it. Substitute your platform suffix from the table below. Use `sha256sum -c` on Linux and `shasum -a 256 -c` on macOS.
+
+```sh
+(
+set -eu
+target=aarch64-apple-darwin
+archive=puffkip-0.4.0-$target.tar.gz
+base=https://github.com/scastanoh21/puffkip/releases/download/v0.4.0
+curl -fsSL "$base/install.sh" -o install.sh
+curl -fsSL "$base/install.sh.sha256" -o install.sh.sha256
+curl -fsSL "$base/$archive" -o "$archive"
+curl -fsSL "$base/$archive.sha256" -o "$archive.sha256"
+shasum -a 256 -c install.sh.sha256
+shasum -a 256 -c "$archive.sha256"
+less install.sh
+)
+```
+
+After successful verification and review, install from that same directory.
+
+```sh
+sh install.sh --from ./puffkip-0.4.0-aarch64-apple-darwin.tar.gz
+```
+
+Fetch checksum files from an independently trusted source or compare them with values you already trust. The release files and the installer are unsigned. Checksums detect corruption but do not authenticate the publisher. There is no signature or notarization to prove who built or published the files.
+
+With a trusted copy of `install.sh`, `--repo OWNER/REPO`, `--run ID` and the `PUFFKIP_REPO` environment variable select downloads through the `gh` CLI and its stored credentials. Use these forms for manual Actions artifacts, other repositories or authenticated downloads. `--from ARCHIVE.tar.gz` stays entirely offline and needs the adjacent `.sha256` file. Choose one. Never pass a token on the command line or enable shell tracing. The `--run` example downloads a manual Actions artifact and does not require a release. The `--repo` and `PUFFKIP_REPO` forms without `--version` resolve the latest release.
+
+```sh
+repo=scastanoh21/puffkip
+run=123456
+sh install.sh --repo "$repo" --run "$run"
+sh install.sh --repo "$repo" --version 0.4.0
+sh install.sh --repo "$repo"
+PUFFKIP_REPO="$repo" sh install.sh
+```
+
+For an anonymous release override without `gh`, use a trusted installer with `--version`.
+
+```sh
+sh install.sh --version 0.4.0
+```
+
+The installer checks the platform, checksum and executable version. It places content-addressed binaries under `~/.local/opt/puffkip` and switches `~/.local/bin/puffkip` atomically. Foreign links and edited binaries are refused. For an older manual installation, first stop the old daemon, inspect the existing link and move it aside yourself. Keep the old binary and state.
 
 ## Puffkip packages
 
@@ -39,7 +104,7 @@ Version 0.4.0 installs a native executable without Rust, Python or root access. 
 
 The ledger records local macOS arm64 verification and hosted Ubuntu and macOS CI. R7 operator QA includes an interactive dashboard and an external Docker Compose build. Automated fixtures simulate external tools and memory readings. Real systemd scopes and OOM behavior remain unverified.
 
-## Get a package without a release
+## Manual Puffkip packages artifacts
 
 In GitHub Actions, choose **Puffkip packages**, select main and leave **publish** unchecked. Three independent runners build the matrix. Linux ARM64 uses a QEMU smoke check. Download the matching artifact from the completed run and unzip it, or use an authenticated GitHub CLI with read access to the repository. Use a fresh directory, a trusted run ID and the artifact name above.
 
@@ -51,7 +116,7 @@ gh run download "$run" -R "$repo" -n "$artifact" -D package
 cd package
 ```
 
-Artifacts expire after seven days. The public workflow uploads build artifacts only. The release job is disabled for this public repository. The manual workflow creates a GitHub Release only with explicit publication enabled on the exact matching version tag in a private repository. That separate job checks visibility and checksums and generates release notes. Pushing main or creating a tag alone never publishes anything.
+Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.4.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. Pushing main or creating a tag alone never publishes anything.
 
 ## Verify and install offline
 
@@ -66,16 +131,6 @@ puffkip top --demo
 ```
 
 Exactly one native archive and its adjacent `.tar.gz.sha256` file are needed. Paths may contain spaces. A source checkout can build the local pair with `python3 scripts/package.py` and use the files in `target/dist`. A regular Linux GNU native package also works offline on a compatible system. The Mac installer expects a native arm64 shell.
-
-With a trusted copy of `install.sh`, these alternatives use the credentials already managed by `gh`. Choose one. Never pass a token on the command line or enable shell tracing. The first example works before any release exists.
-
-```sh
-sh install.sh --repo "$repo" --run "$run"
-sh install.sh --repo "$repo" --version 0.4.0
-sh install.sh --repo "$repo"
-```
-
-The last two commands require a published release, either a specific version or the latest. The installer checks the platform, checksum and executable version. It places content-addressed binaries under `~/.local/opt/puffkip` and switches `~/.local/bin/puffkip` atomically. Foreign links and edited binaries are refused. For an older manual installation, first stop the old daemon, inspect the existing link and move it aside yourself. Keep the old binary and state.
 
 ## Choose integrations
 
@@ -217,9 +272,13 @@ After draining and resolving every job, stop the daemon. Keep the same private s
 
 ```sh
 puffkip update --from "/path/to/verified/puffkip-0.4.0-aarch64-apple-darwin.tar.gz"
+puffkip update --version 0.5.0
 puffkip update --repo "$repo" --run "$run"
 puffkip update --repo "$repo" --version 0.4.0
+PUFFKIP_REPO="$repo" puffkip update
 ```
+
+`puffkip update` runs the installer embedded in the installed binary. That embedded script defaults to the version installed with it, so a bare `puffkip update` reinstalls the current version from the public release. It does not discover a newer release. Specify `--version X.Y.Z` to upgrade to a published release, or use `--from`, `--repo` or `--run` as appropriate.
 
 Use `puffkip rollback` while stopped to switch to the previous verified local binary. A second rollback switches back. This never rewinds state. The old binary must understand the existing state format. Keep backups private and avoid replaying a request after any uncertain result. Restart the service, compare the host ID with your saved value, review `doctor`, then run `puffkip resume`. Rerun init for any selected integrations you want to refresh.
 

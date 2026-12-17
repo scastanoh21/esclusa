@@ -10,6 +10,10 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+import sys
+
+sys.dont_write_bytecode = True
+from release_assets import check_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "target/dist"
@@ -32,6 +36,7 @@ def build(target):
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
     ))
     version = next(p["version"] for p in metadata["packages"] if p["name"] == "puffkip")
+    check_version(version, (ROOT / "install.sh").read_bytes())
     rustc = subprocess.check_output(["rustc", "-vV"], text=True)
     host = next(line.split()[1] for line in rustc.splitlines() if line.startswith("host: "))
     home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()

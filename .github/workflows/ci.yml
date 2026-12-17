@@ -28,5 +28,6 @@ jobs:
           python3 scripts/test_dashboard.py
           python3 scripts/package.py
           python3 scripts/test_install.py
+          python3 scripts/test_release.py
           cd target/dist
           shasum -a 256 -c *.sha256

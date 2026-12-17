@@ -16,6 +16,8 @@ Start each round from the previous accepted milestone. Record tests, platform, e
 
 - [x] **R9 · Puffkip.** Rename the product, protect legacy queues, add the pufferfish to the read-only dashboard and enable manual artifacts on the public repository.
 
+- [x] **R10 · Public release installation.** Pin the bootstrap to the packaged version and gate public releases on manual dispatch, exact tags and verified assets.
+
 For each Rust milestone run formatting, Clippy with warnings denied and the workspace tests. Use platform CI for native coverage. Distinguish skipped tests and pending CI from passing results.
 
 ## R0 evidence
@@ -80,4 +82,8 @@ The 16×6 sprite uses two frames for each of six moods. Animation is independent
 
 The native archive passed repeat packing, executable smoke checks and checksum verification. Isolated installation checks covered the renamed skill, MCP fragment, shell wrappers, mock services, update, rollback and uninstall.
 
-The public package workflow supports manual builds for Apple Silicon and Linux amd64 and arm64. Public runs cannot execute the private release job. No deployment or release is part of this milestone.
+The public package workflow supports manual builds for Apple Silicon and Linux amd64 and arm64. R9 restricted release publication to private repositories. No deployment or release is part of this milestone.
+
+## R10 evidence
+
+Puffkip 0.4.0 retains the Rust CLI and embeds the public installer. The archive build checks the installer pin against Cargo. Isolated tests cover anonymous downloads, explicit versions, truncated input, malformed checksums, minimal offline PATH, GitHub CLI fixtures and rollback. Synthetic artifacts exercise rejection of a mismatched tag, installer, checksum and unexpected files before staging the eight release assets. The release workflow checks the public repository and tag commit before publication. Local tests do not publish or verify a live release.
