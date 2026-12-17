@@ -19,6 +19,8 @@ use std::{
 
 mod admission;
 struct Queue {
+    protection: crate::prevention::Protection,
+    keys: BTreeMap<u64, crate::prevention::Key>,
     book: crate::learning::Book,
     measurements: BTreeMap<usize, crate::learning::Capture>,
     hints: BTreeMap<usize, crate::learning::Hint>,
@@ -70,7 +72,7 @@ impl Queue {
                     })
                     .map(summary)
                     .collect();
-                json!({"host":host,"draining":self.state.draining,"jobs":active,"total":jobs.len()})
+                json!({"host":host,"draining":self.state.draining,"jobs":active,"total":jobs.len(),"prevention":self.protection.status(self.now())})
             }
             Query::Why { ticket } => {
                 let Some(j) = jobs.iter().find(|j| j.ticket == ticket) else {
@@ -117,6 +119,11 @@ impl Queue {
     fn handle(&mut self, mut socket: UnixStream, peer: u32, request: Request) -> io::Result<()> {
         let jobs = &self.state.jobs;
         let reply = match request {
+            Request::Prevention(command)=>{
+                match self.protection.control(command,self.now()){
+                    Ok(v)=>Reply::Read(v),Err(e)=>Reply::Error(e.to_string()),
+                }
+            }
             Request::Learning(command)=>{
                 use crate::learning::{Command,Setting};
                 let clear=matches!(command,Command::Clear{yes:true});
@@ -144,7 +151,7 @@ impl Queue {
             }
             Request::Read { host, query } => self.read_only(&host, query),
             Request::Submit {
-                hint,
+                key,hint,
                 id,
                 bytes,
                 attribution,
@@ -190,6 +197,7 @@ impl Queue {
                         self.state.attributions.insert(jobs.len() as u64 + 1, a);
                     }
                     let i = self.state.enqueue(id, bytes)?;
+                    if let Some(k)=key{self.keys.insert(self.state.jobs[i].ticket,k);}
                     if let Some(hint)=hint {self.hints.insert(i,hint);}
                     if respond(
                         &mut socket,
@@ -265,6 +273,7 @@ impl Queue {
                     .iter()
                     .cloned()
                     .chain(self.book.diagnostics())
+                    .chain([format!("prevention={}",self.protection.status(self.now()))])
                     .chain([
                         format!("daemon_version={}", crate::brand::VERSION),
                         "process_roots=v1".into(),
@@ -338,7 +347,7 @@ impl Queue {
                     .collect(),
                 available: self.reading.sample.map(|s| s.available),
             },
-            Request::Plan { bytes,hint } => Reply::Plan(self.decision(self.book.bytes(bytes,hint), u64::MAX)),
+            Request::Plan { bytes,hint,key } => Reply::Plan(self.preview(self.book.bytes(bytes,hint),key)),
             Request::Why { id } => jobs
                 .iter()
                 .position(|j| j.id == id)
@@ -391,6 +400,8 @@ impl Queue {
     }
 
     fn advance(&mut self) -> io::Result<()> {
+        self.keys
+            .retain(|t, _| self.streams.contains_key(&((*t - 1) as usize)));
         self.hints.retain(|i, _| self.streams.contains_key(i));
         self.measurements
             .retain(|i, _| self.streams.contains_key(i));
@@ -532,6 +543,17 @@ impl Queue {
                             sample.duration_ms,
                         );
                     }
+                    if let Some(key) = self.keys.get(&ticket)
+                        && let Some(l) = self.state.launches.get(&ticket)
+                        && !l.external
+                    {
+                        self.protection.finish(
+                            self.now(),
+                            *key,
+                            code,
+                            l.scoped && l.oom == Some(true),
+                        );
+                    }
                     if let Some(capture) = self.measurements.remove(&i) {
                         let ok = code == 0
                             && self
@@ -556,8 +578,11 @@ impl Queue {
                 head = Some(i);
             }
         }
-        let Some(first) = head else {
+        let Some(_) = head else {
             self.overtakes.clear();
+            return Ok(());
+        };
+        let Some(first) = self.state.jobs.iter().position(|j| self.eligible(j)) else {
             return Ok(());
         };
         let i = self.backfill(None).unwrap_or(first);
@@ -656,6 +681,8 @@ pub fn serve_config(
         reading.diagnostics.extend(metrics.read(0));
     }
     let mut queue = Queue {
+        protection: crate::prevention::Protection::open(dir)?,
+        keys: Default::default(),
         book: crate::learning::Book::open(dir)?,
         measurements: Default::default(),
         hints: Default::default(),
@@ -701,6 +728,25 @@ pub fn serve_config(
                 queue.reading.diagnostics.extend(metrics.read(now));
             }
             queue.update_cpu(now);
+            if queue.protection.enabled()
+                && monitor.native()
+                && std::env::var_os("PUFFKIP_NO_PROCESS_SCAN").is_none()
+            {
+                let roots = queue
+                    .state
+                    .jobs
+                    .iter()
+                    .filter(|j| matches!(j.phase, Phase::Running | Phase::Uncertain))
+                    .map(|j| {
+                        queue
+                            .state
+                            .launches
+                            .get(&j.ticket)
+                            .map(|l| l.leader.clone())
+                    })
+                    .collect();
+                queue.protection.poll(now, roots);
+            }
             last = now;
         }
         queue.accept(&listener)?;
@@ -724,6 +770,8 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            protection: Default::default(),
+            keys: Default::default(),
             book: Default::default(),
             measurements: Default::default(),
             hints: Default::default(),

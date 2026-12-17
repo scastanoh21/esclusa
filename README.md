@@ -46,6 +46,10 @@ To inspect and pin a version, download `install.sh`, `install.sh.sha256` and the
 
 Installing the executable alone leaves shell startup files and services untouched.
 
+## Prevention in 0.8.0
+
+Check `puffkip doctor` or press `e` in the dashboard for untracked builds. The read-only MCP status tool gives agents the same next steps. Optional [prevention controls](docs/OPERATIONS.md#local-prevention) pause new grants after confirmed external work or sustained pressure and cool repeated identical failures. They never replay commands.
+
 ## Local reservation learning in 0.8.0
 
 Use `puffkip learning show typecheck` to compare observed tree peaks with the automatic reservation. The default observes only. `puffkip learning set apply --yes` permits conservative increases. Explicit MiB settings always win. See [sampling limits and controls](docs/CALIBRATION.md#local-tree-history) before enabling it.

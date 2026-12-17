@@ -116,6 +116,28 @@ mod tests {
         fs::write(d.join("status"), b"Name: x\nVmRSS:\t128 kB\n").unwrap();
     }
     #[test]
+    fn plan_during_partial_scan_is_not_a_build() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        fs::create_dir_all(root.join("sys/kernel/random")).unwrap();
+        fs::write(root.join("sys/kernel/random/boot_id"), "synthetic").unwrap();
+        let daemon = std::process::id();
+        fixture(root, daemon, 1, &["puffkip", "daemon"]);
+        fixture(
+            root,
+            daemon + 1,
+            1,
+            &["puffkip", "plan", "--", "pnpm", "exec", "tsc", "-b"],
+        );
+        fixture(root, daemon + 2, 1, &["puffkip", "plan", "--mib", "32"]);
+        // Simulate a transient CLI losing its procfs record mid-read.
+        fs::remove_file(root.join((daemon + 2).to_string()).join("cmdline")).unwrap();
+        let (rows, partial) = scan(root).unwrap();
+        assert!(partial);
+        let (seen, covered) = super::super::Scan(rows, partial).root(&[]);
+        assert!(covered && seen.is_none());
+    }
+    #[test]
     fn concurrent_escapes_and_managed_subtrees() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();

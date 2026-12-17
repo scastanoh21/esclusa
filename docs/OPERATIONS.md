@@ -102,7 +102,7 @@ Version 0.8.0 installs a native executable without Rust, Python or root access. 
 | Docker external reservation | Supported | Supported | Builder runs outside the scope and failed builds can remain uncertain |
 | Install, uninstall and rollback | User-local files and symlink | User-local files and symlink | Optional user services only |
 
-The ledger records local macOS arm64 verification and hosted Ubuntu and macOS CI. R7 operator QA includes an interactive dashboard and an external Docker Compose build. Automated fixtures simulate external tools and memory readings. Real systemd scopes and OOM behavior remain unverified.
+The ledger records local macOS arm64 verification and hosted Ubuntu and macOS CI. R7 operator QA includes an interactive dashboard and an external Docker Compose build. Automated fixtures simulate external tools and memory readings. Independent Linux QA verified a real scope and all three limit values. OOM handling uses synthetic counters only.
 
 ## Manual Puffkip packages artifacts
 
@@ -364,3 +364,28 @@ The service reads `policy.json` in its private runtime directory at startup. Ver
 * Each active job reserves its remaining growth. Only recent Linux private dirty memory from an identified local tree can offset that job's reservation, capped by its RSS and request. Shared pages give no credit. macOS, constrained ancestor budgets, external builds, unknown counters and stale measurements retain the full request. The RSS display is observational and can include shared pages.
 * If only memory blocks the oldest job, the daemon considers the next eight queued requests in order. A fitting request up to 256 MiB may pass. Each skipped job can be passed at most twice, even if a different job later becomes the head. Set either limit to zero for strict FIFO. The permitted ranges are 0–1024 MiB and 0–8 passes. A protected job still needs enough free memory to run.
 * `plan` previews a new tail request. `why ID` evaluates an existing ticket. JSON evidence includes capacity, credit, CPU closure, unresolved work and passes. The dashboard shows blockers in the selected job details. Older clients see the existing pressure and capacity reasons. Profile calibration remains advisory. Drain, stale measurements, memory pressure and uncertain jobs block new grants in both modes.
+
+## Local prevention
+
+The default is observation on demand. Check `puffkip doctor` and the dashboard's `e` view for external builds and agent PATH coverage. Let existing work finish. Check the actual child shell with `command -v pnpm` before starting more work. For new agents use `puffkip agent -- agy` or `puffkip herdr run -- claude` with Standard shims enabled. An unknown scan cannot establish that the host is clear.
+
+The local daemon applies the selected mode immediately. Only the guard preference persists in `prevention.json`. Commands require a running 0.8 daemon.
+
+```sh
+puffkip prevention status --json
+puffkip prevention set guard --yes
+puffkip plan -- pnpm typecheck
+puffkip why JOB_ID --json
+```
+
+* Guard mode samples same-user processes about every two seconds with one background scan at a time. Each pass has a 4096-entry and 350 ms collection budget. Puffkip excludes known launcher binaries and managed descendants. Two observations of the same external build root one to four seconds apart pause new grants. Short bursts, escaped groups and inaccessible processes can escape classification.
+* External recovery requires ten seconds of valid observations without a detected build, at most four seconds apart. A partial scan can count when the daemon itself is visible and the scanner directly confirms each tracked root has disappeared or changed identity using boot, PID and start time. If identity checks fail, the daemon keeps the root and interrupts recovery. `no_match_in_scope` describes the observed scope only. A second external build keeps the gate closed. A scan failure, changing managed roots or a stale result interrupts calm. Check for `tracked_alive` when a previously seen process survives, or `identity_unavailable` when a direct check fails. `scan_failed`, `scan_stale`, `scope_unavailable` and `managed_roots_changed` indicate insufficient scan evidence. Polling status does not advance the clock used for recovery.
+* Five seconds of CPU at or above 90% or closed memory pressure activates the additional pressure gate. Ten seconds of CPU at or below 65% with open memory and no gap over 1.5 seconds clear it. Existing memory, swap, optional adaptive CPU and drain checks remain independent. Check `blocked`, `external_evidence` and `calm_ms` in prevention status. The calm counter advances only on observed readings.
+* Two completed ordinary failures with codes 1–124 within 60 seconds or one confirmed scope OOM impose a 30-second cooldown on that command identity. The private key hashes the working directory, executable, arguments and workload mode. Only the digest crosses local IPC. Up to 128 failure records live in memory. Executable spellings and arguments matter. Older clients without a key cannot participate in identity matching. A successful completion clears pending failure history. Signals, unconfirmed exits and launch errors never imply OOM.
+* `why` reports the reason and remaining milliseconds. A subsequent submission waits under its own ticket. Eligible unrelated work can proceed. No command is automatically submitted or retried. The guard never signals other processes or changes swap or services.
+
+If coverage remains uncertain, inspect the host before using `puffkip prevention set observe --yes`. This explicitly removes the added guard and clears its transient counters. Existing safety checks still apply. Downgrading to 0.6 or 0.7 also stops enforcement because those versions ignore the preference. Check the saved mode again after upgrade.
+
+### Scope capability
+
+Linux doctor reports `scope_capability` and `scope_reason` from read-only cgroup v2 memory, busctl and user bus checks. A candidate still requires a successful transient scope attachment. Before releasing the child, Puffkip checks membership, reads back `memory.high`, `memory.max` and `memory.swap.max`, and captures the initial `memory.events` counter. Only a positive `oom_kill` delta is evidence of an OOM kill. An unavailable final counter stays unknown, including after scope removal. macOS limits remain advisory.

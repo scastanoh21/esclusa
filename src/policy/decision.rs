@@ -88,6 +88,8 @@ pub fn decide(input: Input<'_>) -> Decision {
 
     Decision {
         evidence: Some(super::Evidence {
+            prevention: None,
+            cooldown_ms: None,
             adaptive: false,
             cpu_blocked: false,
             uncertain: false,

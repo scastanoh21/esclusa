@@ -158,3 +158,7 @@ Local profiles reserve 5120 MiB and Docker reserves 6144 MiB by default. Labeled
 `export PUFFKIP_ADAPTER_MIB=512` changes the size for all heavy adapter calls in that test shell and its inheriting children. Use a known safe size and unset it afterwards. Explicit `plan` and `run` take `--mib` independently. Bash 3.2 requires the [private-file example](OPERATIONS.md#cli-examples). Confirm installation with `declare -F pnpm` before relying on it.
 
 Run `cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture` for the isolated 100-client test. It runs up to eight real CLI clients at once, each reserving 32 MiB for a 30 ms sleep against a temporary daemon with synthetic readings. The test checks completed tickets and exclusive FIFO transitions with a 90-second deadline. The regular suite separately exercises 100 outstanding sockets.
+
+### Prevention guidance for agents
+
+The pinned read-only MCP `status` result includes `coverage.external_builds`, `coverage.action` and daemon prevention state. A null count means coverage is unknown. Use `why` on a waiting ticket to see its cooldown or pressure evidence. The tools expose neither command digests nor raw process identities. There is no MCP operation to enable, clear or override a gate.

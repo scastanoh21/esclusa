@@ -36,3 +36,5 @@ fi
 ```
 
 Zsh supports `source <(puffkip adapters zsh)`. Use `puffkip_adapters_cleanup` afterwards. For a known small test project only, `export PUFFKIP_ADAPTER_MIB=512` changes every heavy adapter reservation in that environment. Restore defaults with `unset PUFFKIP_ADAPTER_MIB`. Prefer `puffkip run --mib 512 -- pnpm run build` for a single measured test. Never lower a host margin to bypass pressure.
+
+Check the pinned MCP status coverage and prevention fields when available. If an external build is active, let it finish and check the child PATH. Inspect an existing ticket with why during cooldown. Never resubmit the same job, change guard settings or reduce a reservation just to bypass a wait. The empirical estimate from `puffkip learning show` is informational.

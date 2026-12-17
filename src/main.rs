@@ -228,6 +228,7 @@ fn run() -> io::Result<i32> {
             }
             let path = runtime::existing_directory()?.join("socket");
             mcp::serve(io::stdin().lock(), io::stdout().lock(), &host, |query| {
+                let status = matches!(query, puffkip::integration::Query::Status);
                 let mut stream = std::os::unix::net::UnixStream::connect(&path)?;
                 ipc::authenticate(&stream)?;
                 let timeout = Some(std::time::Duration::from_secs(3));
@@ -242,8 +243,18 @@ fn run() -> io::Result<i32> {
                 )?;
                 let response: Response = ipc::receive(&mut stream)?;
                 if response.host == host
-                    && let Reply::Read(value) = response.result
+                    && let Reply::Read(mut value) = response.result
                 {
+                    if status {
+                        let lines = match status_query(Request::Doctor) {
+                            Ok(Response {
+                                host: seen,
+                                result: Reply::Doctor { diagnostics, .. },
+                            }) if seen == host => diagnostics,
+                            _ => vec![],
+                        };
+                        value["coverage"] = puffkip::observation::advice(&lines);
+                    }
                     return Ok(value);
                 }
                 Err(io::Error::other("read unavailable"))
@@ -356,6 +367,11 @@ fn doctor(json: bool) -> io::Result<i32> {
     }
     coverage.dedup();
     coverage.extend(distribution::notice());
+    if std::env::var_os("PUFFKIP_NO_PROCESS_SCAN").is_none() {
+        coverage.extend(puffkip::scope::diagnostics());
+    } else {
+        coverage.push("scope_capability=unknown".into());
+    }
     match status_query(Request::Doctor) {
         Ok(mut response) => {
             if let puffkip::protocol::Reply::Doctor { diagnostics, .. } = &mut response.result {

@@ -1,5 +1,5 @@
 //! Local, advisory process observations. Never persist or export command lines,
-//! environments or process identities. A scan has no effect on admission.
+//! environments or process identities. Only the opt-in guard uses repeated observations.
 use crate::{
     adapters,
     identity::{Identity, same_process},
@@ -168,7 +168,29 @@ pub fn report(mut roots: impl FnMut() -> Option<Vec<Identity>>) -> Vec<String> {
     summarize(rows, &managed, partial)
 }
 
-fn summarize(rows: Vec<Process>, managed: &[Identity], mut partial: bool) -> Vec<String> {
+fn summarize(rows: Vec<Process>, managed: &[Identity], partial: bool) -> Vec<String> {
+    analyze(rows, managed, partial).0
+}
+pub(crate) struct Scan(Vec<Process>, bool);
+pub(crate) fn scan() -> Option<Scan> {
+    #[cfg(target_os = "linux")]
+    let (rows, partial) = linux::scan(Path::new("/proc")).ok()?;
+    #[cfg(target_os = "macos")]
+    let (rows, partial) = macos::scan().ok()?;
+    Some(Scan(rows, partial))
+}
+impl Scan {
+    pub(crate) fn root(self, managed: &[Identity]) -> (Option<Identity>, bool) {
+        let covered = self.0.iter().any(|r| r.id.pid == std::process::id());
+        let (_, id) = analyze(self.0, managed, self.1);
+        (id, covered)
+    }
+}
+fn analyze(
+    rows: Vec<Process>,
+    managed: &[Identity],
+    mut partial: bool,
+) -> (Vec<String>, Option<Identity>) {
     let rows: BTreeMap<_, _> = rows.into_iter().map(|p| (p.id.pid, p)).collect();
     let mut agents = Vec::new();
     let mut builds = BTreeMap::new();
@@ -269,7 +291,30 @@ fn summarize(rows: Vec<Process>, managed: &[Identity], mut partial: bool) -> Vec
             out.push(format!("agent={agent} path={path} herdr={herdr}"));
         }
     }
-    out
+    let root = builds
+        .keys()
+        .next()
+        .and_then(|pid| rows.get(pid))
+        .map(|r| r.id.clone());
+    if !builds.is_empty() {
+        out.push("external_action=Check child PATH and start new agents with puffkip agent or puffkip herdr run. Let existing work finish.".into());
+    }
+    (out, root)
+}
+
+/// Only redacted counts and fixed guidance are exposed to agents.
+pub fn advice(lines: &[String]) -> serde_json::Value {
+    let count = lines
+        .iter()
+        .find_map(|s| s.strip_prefix("external_builds=")?.parse::<u64>().ok());
+    let action = match count {
+        Some(0) => "No external build observed",
+        Some(_) => {
+            "Let current work finish. Check child PATH and use puffkip agent or puffkip herdr run for new agents."
+        }
+        None => "Coverage unknown. Check puffkip doctor before launching heavy work.",
+    };
+    serde_json::json!({"external_builds":count,"action":action})
 }
 
 #[cfg(test)]

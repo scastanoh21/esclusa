@@ -3377,6 +3377,14 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                         format_optional_bp(e.cpu_bp),
                         e.age_ms.map_or("unknown".into(), |age| format!("{age} ms"))
                     )));
+                    if let Some(reason) = &e.prevention {
+                        let wait = e
+                            .cooldown_ms
+                            .map_or(" · inspect prevention status".into(), |ms| {
+                                format!(" · {} s left", ms.div_ceil(1000))
+                            });
+                        lines.push(Line::from(format!("{}{}", reason.replace('_', " "), wait)));
+                    }
                     if e.uncertain {
                         lines.push(Line::from("Uncertain job · verify before recovery"));
                     }
@@ -3828,6 +3836,10 @@ fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
                 },
             )));
         } else {
+            lines.push(Line::from(Span::styled(
+                "Check PATH · launch new agents with puffkip agent",
+                theme.amber(),
+            )));
             for build in &view.externals {
                 let rss = build
                     .rss_bytes
@@ -3994,6 +4006,8 @@ fn render_integrations(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect
 fn specific_reason(decision: &Decision, reason: Reason) -> Option<&'static str> {
     let e = decision.evidence.as_ref()?;
     match reason {
+        Reason::Pressure if e.cooldown_ms.is_some() => Some("retry cooldown"),
+        Reason::Pressure if e.prevention.is_some() => Some("prevention guard"),
         Reason::Pressure if e.cpu_blocked => Some("CPU gate closed"),
         Reason::AtCapacity if e.uncertain => Some("unresolved reservation"),
         _ => None,

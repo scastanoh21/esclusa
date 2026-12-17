@@ -32,6 +32,9 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(2);
 /// flattens this enum into its top-level command.
 #[derive(Debug, Subcommand)]
 pub enum ClientCommand {
+    /// Inspect or enable local pressure, external build and retry protection.
+    #[command(subcommand)]
+    Prevention(crate::prevention::Command),
     /// Inspect, control or clear private sampled tree history.
     #[command(subcommand)]
     Learning(crate::learning::Command),
@@ -121,7 +124,7 @@ pub enum ClientCommand {
 /// daemon host always included. `run` keeps stdout and stderr free of client
 /// protocol output so the child owns them, and returns the child status.
 pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
-    if let ClientCommand::Run { argv, .. } = &mut command {
+    if let ClientCommand::Run { argv, .. } | ClientCommand::Plan { argv, .. } = &mut command {
         crate::shims::resolve_explicit(argv)?;
     }
     let mode = match &command {
@@ -151,6 +154,7 @@ where
     S: FnOnce() -> io::Result<PathBuf>,
 {
     match command {
+        ClientCommand::Prevention(cmd) => control(&socket_path()?, Request::Prevention(cmd), json),
         ClientCommand::Learning(cmd) => control(&socket_path()?, Request::Learning(cmd), json),
         ClientCommand::Estimate { profile, mode } => {
             control(&socket_path()?, Request::Estimate { profile, mode }, json)
@@ -206,6 +210,7 @@ where
             let response = single(
                 &socket,
                 Request::Plan {
+                    key: crate::prevention::key(&argv, env.mode()),
                     bytes,
                     hint: hint(&argv, env.mode(), mib.is_some()),
                 },
@@ -779,6 +784,7 @@ where
     let mut connection = Connection::open(path)?;
     let hint = hint(argv, env.mode(), env.explicit());
     let submitted = connection.exchange(Request::Submit {
+        key: crate::prevention::key(argv, env.mode()),
         hint,
         attribution,
         id: id.to_owned(),
@@ -1072,6 +1078,13 @@ fn write_decision(out: &mut impl Write, decision: &crate::policy::Decision) -> i
         writeln!(out)?;
     }
     if let Some(e) = &decision.evidence {
+        if let Some(reason) = &e.prevention {
+            writeln!(
+                out,
+                "prevention={reason} cooldown_ms={} · Inspect puffkip prevention status. Do not retry while queued.",
+                e.cooldown_ms.unwrap_or_default()
+            )?;
+        }
         if e.adaptive || e.uncertain {
             writeln!(
                 out,

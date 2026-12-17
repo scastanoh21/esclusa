@@ -10,6 +10,11 @@
 //! The live busctl invocation only exists in the Linux production path. Tests
 //! use an isolated synthetic host fixture and never contact systemd or start
 //! external processes.
+//!
+//! [`diagnostics`] is a read-only local capability preflight for `--scope`. It
+//! reports whether the local prerequisites look available, but it never starts
+//! a process or claims that limits are enforced; only a successful [`attach`]
+//! with complete readback establishes the cgroup limits.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read};
@@ -19,6 +24,8 @@ use std::path::{Path, PathBuf};
 const MAX_CONTROL_FILE: u64 = 4 * 1024;
 #[cfg(any(test, target_os = "linux"))]
 const MAX_PROCS_FILE: u64 = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const BUSCTL_CANDIDATES: [&str; 2] = ["/usr/bin/busctl", "/bin/busctl"];
 
 #[cfg(any(test, target_os = "linux"))]
 const MAX_PATH_BYTES: usize = 4096;
@@ -185,6 +192,201 @@ fn validate_relative_path(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+mod capability {
+    use super::MAX_CONTROL_FILE;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Capability {
+        Candidate,
+        Unavailable,
+        Unknown,
+    }
+
+    impl Capability {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Candidate => "candidate",
+                Self::Unavailable => "unavailable",
+                Self::Unknown => "unknown",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct FileFacts {
+        pub(super) is_file: bool,
+        pub(super) is_executable: bool,
+        pub(super) is_socket: bool,
+    }
+
+    pub(super) trait Host {
+        fn controllers_path(&self) -> PathBuf;
+        fn busctl_paths(&self) -> Vec<PathBuf>;
+        fn user_bus_paths(&self) -> Vec<PathBuf>;
+        fn read(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>>;
+        fn metadata(&self, path: &Path) -> io::Result<FileFacts>;
+    }
+
+    fn report(capability: Capability, reason: &'static str) -> Vec<String> {
+        vec![
+            format!("scope_capability={}", capability.as_str()),
+            format!("scope_reason={reason}"),
+        ]
+    }
+
+    pub(super) fn diagnostics_with(host: &dyn Host) -> Vec<String> {
+        let controllers = host.controllers_path();
+        let raw = match host.read(&controllers, MAX_CONTROL_FILE) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return report(
+                    Capability::Unavailable,
+                    "cgroup_v2_memory_controller_unavailable",
+                );
+            }
+            Err(_) => return report(Capability::Unknown, "cgroup_v2_controllers_unreadable"),
+        };
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return report(Capability::Unknown, "cgroup_v2_controllers_unreadable");
+        };
+        if !text.split_whitespace().any(|name| name == "memory") {
+            return report(
+                Capability::Unavailable,
+                "cgroup_v2_memory_controller_unavailable",
+            );
+        }
+
+        let mut busctl_found = false;
+        let mut busctl_not_executable = false;
+        let mut busctl_unknown = false;
+        for path in host.busctl_paths() {
+            match host.metadata(&path) {
+                Ok(facts) if facts.is_file && facts.is_executable => {
+                    busctl_found = true;
+                    break;
+                }
+                Ok(_) => busctl_not_executable = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => busctl_unknown = true,
+            }
+        }
+        if !busctl_found {
+            if busctl_unknown {
+                return report(Capability::Unknown, "busctl_availability_unknown");
+            }
+            if busctl_not_executable {
+                return report(Capability::Unavailable, "busctl_not_executable");
+            }
+            return report(Capability::Unavailable, "busctl_unavailable");
+        }
+
+        let mut user_bus_found = false;
+        let mut user_bus_unknown = false;
+        for path in host.user_bus_paths() {
+            match host.metadata(&path) {
+                Ok(facts) if facts.is_socket => {
+                    user_bus_found = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => user_bus_unknown = true,
+            }
+        }
+        if !user_bus_found {
+            if user_bus_unknown {
+                return report(Capability::Unknown, "systemd_user_bus_status_unknown");
+            }
+            return report(Capability::Unavailable, "systemd_user_bus_unavailable");
+        }
+
+        report(
+            Capability::Candidate,
+            "prerequisites_present_attach_readback_required",
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) struct RealHost;
+
+    #[cfg(target_os = "linux")]
+    impl Host for RealHost {
+        fn controllers_path(&self) -> PathBuf {
+            PathBuf::from("/sys/fs/cgroup/cgroup.controllers")
+        }
+
+        fn busctl_paths(&self) -> Vec<PathBuf> {
+            super::BUSCTL_CANDIDATES.iter().map(PathBuf::from).collect()
+        }
+
+        fn user_bus_paths(&self) -> Vec<PathBuf> {
+            system_user_bus_paths()
+        }
+
+        fn read(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+            super::read_control_file(path, limit)
+        }
+
+        fn metadata(&self, path: &Path) -> io::Result<FileFacts> {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            let meta = std::fs::metadata(path)?;
+            let file_type = meta.file_type();
+            Ok(FileFacts {
+                is_file: file_type.is_file(),
+                is_executable: file_type.is_file() && meta.permissions().mode() & 0o111 != 0,
+                is_socket: file_type.is_socket(),
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn system_user_bus_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let dir = PathBuf::from(dir);
+            if dir.is_absolute() {
+                push_unique(&mut paths, dir.join("bus"));
+            }
+        }
+        if let Some(address) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            && let Some(path) = dbus_session_bus_path(&address.to_string_lossy())
+            && path.is_absolute()
+        {
+            push_unique(&mut paths, path);
+        }
+        let uid = unsafe { libc::getuid() };
+        push_unique(&mut paths, PathBuf::from(format!("/run/user/{uid}/bus")));
+        paths
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dbus_session_bus_path(address: &str) -> Option<PathBuf> {
+        for entry in address.split(';') {
+            let Some(rest) = entry.trim().strip_prefix("unix:") else {
+                continue;
+            };
+            for pair in rest.split(',') {
+                if let Some(raw) = pair.strip_prefix("path=")
+                    && !raw.is_empty()
+                {
+                    return Some(PathBuf::from(raw));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
 mod linux_attach {
     use super::{
         MAX_CONTROL_FILE, MAX_PATH_BYTES, MAX_PROCS_FILE, Scope, VERIFY_ATTEMPTS, VERIFY_DELAY,
@@ -197,8 +399,6 @@ mod linux_attach {
     use std::time::Duration;
 
     const PROPERTY_COUNT: &str = "4";
-    #[cfg(target_os = "linux")]
-    const BUSCTL_CANDIDATES: [&str; 2] = ["/usr/bin/busctl", "/bin/busctl"];
 
     pub(super) struct CommandResult {
         pub(super) status: Option<i32>,
@@ -456,9 +656,14 @@ mod linux_attach {
 
     #[cfg(target_os = "linux")]
     fn locate_busctl() -> io::Result<PathBuf> {
-        for candidate in BUSCTL_CANDIDATES {
+        use std::os::unix::fs::PermissionsExt;
+        for candidate in super::BUSCTL_CANDIDATES {
             let path = Path::new(candidate);
-            if path.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+            if path
+                .metadata()
+                .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+            {
                 return Ok(path.to_path_buf());
             }
         }
@@ -531,8 +736,41 @@ pub fn attach(_pid: u32, _bytes: u64) -> io::Result<Scope> {
     Err(unsupported("systemd user scopes require Linux"))
 }
 
+/// Read-only local capability preflight for `--scope`.
+///
+/// The preflight checks the same prerequisites as [`attach`]: cgroup v2 memory
+/// controller availability, an executable `busctl`, and user bus availability
+/// hints. It never spawns a command, never contacts systemd or the user bus,
+/// and never claims that limits are active. A `candidate` result only means the
+/// prerequisites were observed; the actual limits must still be confirmed by
+/// attach readback of `memory.high`, `memory.max`, `memory.swap.max`, cgroup
+/// membership and `memory.events`. All reasons are fixed redacted codes.
+#[cfg(target_os = "linux")]
+pub fn diagnostics() -> Vec<String> {
+    let host = capability::RealHost;
+    capability::diagnostics_with(&host)
+}
+
+/// On macOS memory limits are advisory; no Linux systemd scope exists.
+#[cfg(target_os = "macos")]
+pub fn diagnostics() -> Vec<String> {
+    vec![
+        "scope_capability=unavailable".to_owned(),
+        "scope_reason=macos_limits_advisory_no_linux_systemd_scope".to_owned(),
+    ]
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn diagnostics() -> Vec<String> {
+    vec![
+        "scope_capability=unavailable".to_owned(),
+        "scope_reason=systemd_user_scopes_require_linux".to_owned(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
+    use super::capability::{FileFacts, Host as CapabilityHost, diagnostics_with};
     use super::linux_attach::{CommandResult, Host, attach_with};
     use super::*;
     use std::cell::RefCell;
@@ -790,6 +1028,278 @@ mod tests {
         std::fs::write(proc_file, line)?;
         fixture.last_scope = Some(dir);
         Ok(CommandResult { status: Some(0) })
+    }
+
+    enum FixtureEntry {
+        ExecutableFile,
+        RegularFile,
+        Socket,
+        Unreadable,
+    }
+
+    struct CapabilityFixture {
+        controllers: Result<Vec<u8>, io::ErrorKind>,
+        files: Vec<(PathBuf, FixtureEntry)>,
+        busctl_paths: Vec<PathBuf>,
+        user_bus_paths: Vec<PathBuf>,
+    }
+
+    impl CapabilityFixture {
+        fn new() -> Self {
+            let busctl = PathBuf::from("/usr/bin/busctl");
+            let user_bus = PathBuf::from("/run/user/1000/bus");
+            Self {
+                controllers: Ok(b"cpu memory pids\n".to_vec()),
+                files: vec![
+                    (busctl.clone(), FixtureEntry::ExecutableFile),
+                    (user_bus.clone(), FixtureEntry::Socket),
+                ],
+                busctl_paths: vec![busctl],
+                user_bus_paths: vec![user_bus],
+            }
+        }
+
+        fn set_file(&mut self, path: &str, entry: FixtureEntry) {
+            let path = PathBuf::from(path);
+            if let Some((_, existing)) = self.files.iter_mut().find(|(p, _)| p == &path) {
+                *existing = entry;
+            } else {
+                self.files.push((path, entry));
+            }
+        }
+
+        fn remove_file(&mut self, path: &str) {
+            let path = PathBuf::from(path);
+            self.files.retain(|(p, _)| p != &path);
+        }
+
+        fn diagnose(&self) -> Vec<String> {
+            diagnostics_with(self)
+        }
+    }
+
+    impl CapabilityHost for CapabilityFixture {
+        fn controllers_path(&self) -> PathBuf {
+            PathBuf::from("/sys/fs/cgroup/cgroup.controllers")
+        }
+
+        fn busctl_paths(&self) -> Vec<PathBuf> {
+            self.busctl_paths.clone()
+        }
+
+        fn user_bus_paths(&self) -> Vec<PathBuf> {
+            self.user_bus_paths.clone()
+        }
+
+        fn read(&self, path: &Path, _limit: u64) -> io::Result<Vec<u8>> {
+            let controllers = self.controllers_path();
+            if path == controllers.as_path() {
+                match &self.controllers {
+                    Ok(content) => Ok(content.clone()),
+                    Err(kind) => Err(io::Error::new(*kind, "synthetic fixture")),
+                }
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "synthetic fixture"))
+            }
+        }
+
+        fn metadata(&self, path: &Path) -> io::Result<FileFacts> {
+            let Some((_, entry)) = self
+                .files
+                .iter()
+                .find(|(candidate, _)| candidate.as_path() == path)
+            else {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "synthetic fixture"));
+            };
+            match entry {
+                FixtureEntry::ExecutableFile => Ok(FileFacts {
+                    is_file: true,
+                    is_executable: true,
+                    is_socket: false,
+                }),
+                FixtureEntry::RegularFile => Ok(FileFacts {
+                    is_file: true,
+                    is_executable: false,
+                    is_socket: false,
+                }),
+                FixtureEntry::Socket => Ok(FileFacts {
+                    is_file: false,
+                    is_executable: false,
+                    is_socket: true,
+                }),
+                FixtureEntry::Unreadable => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "synthetic fixture",
+                )),
+            }
+        }
+    }
+
+    fn assert_capability(lines: &[String], capability: &str, reason: &str) {
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], format!("scope_capability={capability}"));
+        assert_eq!(lines[1], format!("scope_reason={reason}"));
+        for line in lines {
+            assert!(line.contains('='));
+            assert!(!line.contains('/'));
+            assert!(!line.contains('\\'));
+            assert!(line.bytes().all(|byte| byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || byte == b'_'
+                || byte == b'='));
+        }
+    }
+
+    #[test]
+    fn diagnostics_candidate_requires_attach_readback() {
+        let fixture = CapabilityFixture::new();
+        let lines = fixture.diagnose();
+        assert_capability(
+            &lines,
+            "candidate",
+            "prerequisites_present_attach_readback_required",
+        );
+        assert!(lines.iter().all(|line| !line.contains("enforced")
+            && !line.contains("applied")
+            && !line.contains("success")));
+    }
+
+    #[test]
+    fn diagnostics_unavailable_without_cgroup_v2_memory_controller() {
+        let mut fixture = CapabilityFixture::new();
+        fixture.controllers = Ok(b"cpu pids\n".to_vec());
+        assert_capability(
+            &fixture.diagnose(),
+            "unavailable",
+            "cgroup_v2_memory_controller_unavailable",
+        );
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.controllers = Err(io::ErrorKind::NotFound);
+        assert_capability(
+            &fixture.diagnose(),
+            "unavailable",
+            "cgroup_v2_memory_controller_unavailable",
+        );
+    }
+
+    #[test]
+    fn diagnostics_unknown_when_cgroup_v2_controllers_unreadable() {
+        let mut fixture = CapabilityFixture::new();
+        fixture.controllers = Err(io::ErrorKind::PermissionDenied);
+        assert_capability(
+            &fixture.diagnose(),
+            "unknown",
+            "cgroup_v2_controllers_unreadable",
+        );
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.controllers = Ok(vec![0xff, 0xfe]);
+        assert_capability(
+            &fixture.diagnose(),
+            "unknown",
+            "cgroup_v2_controllers_unreadable",
+        );
+    }
+
+    #[test]
+    fn diagnostics_requires_executable_busctl() {
+        let mut fixture = CapabilityFixture::new();
+        fixture.remove_file("/usr/bin/busctl");
+        assert_capability(&fixture.diagnose(), "unavailable", "busctl_unavailable");
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.set_file("/usr/bin/busctl", FixtureEntry::RegularFile);
+        assert_capability(&fixture.diagnose(), "unavailable", "busctl_not_executable");
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.set_file("/usr/bin/busctl", FixtureEntry::Unreadable);
+        assert_capability(
+            &fixture.diagnose(),
+            "unknown",
+            "busctl_availability_unknown",
+        );
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.remove_file("/usr/bin/busctl");
+        fixture.busctl_paths = vec![
+            PathBuf::from("/usr/bin/busctl"),
+            PathBuf::from("/bin/busctl"),
+        ];
+        fixture.set_file("/bin/busctl", FixtureEntry::ExecutableFile);
+        assert_capability(
+            &fixture.diagnose(),
+            "candidate",
+            "prerequisites_present_attach_readback_required",
+        );
+    }
+
+    #[test]
+    fn diagnostics_checks_user_bus_hints() {
+        let mut fixture = CapabilityFixture::new();
+        fixture.remove_file("/run/user/1000/bus");
+        assert_capability(
+            &fixture.diagnose(),
+            "unavailable",
+            "systemd_user_bus_unavailable",
+        );
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.set_file("/run/user/1000/bus", FixtureEntry::RegularFile);
+        assert_capability(
+            &fixture.diagnose(),
+            "unavailable",
+            "systemd_user_bus_unavailable",
+        );
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.set_file("/run/user/1000/bus", FixtureEntry::Unreadable);
+        assert_capability(
+            &fixture.diagnose(),
+            "unknown",
+            "systemd_user_bus_status_unknown",
+        );
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.user_bus_paths = vec![
+            PathBuf::from("/run/user/1000/bus"),
+            PathBuf::from("/run/user/1000/alternate-bus"),
+        ];
+        fixture.set_file("/run/user/1000/alternate-bus", FixtureEntry::Socket);
+        assert_capability(
+            &fixture.diagnose(),
+            "candidate",
+            "prerequisites_present_attach_readback_required",
+        );
+    }
+
+    #[test]
+    fn diagnostics_reports_first_missing_prerequisite_in_attach_order() {
+        let mut fixture = CapabilityFixture::new();
+        fixture.controllers = Ok(b"cpu\n".to_vec());
+        fixture.remove_file("/usr/bin/busctl");
+        fixture.remove_file("/run/user/1000/bus");
+        assert_capability(
+            &fixture.diagnose(),
+            "unavailable",
+            "cgroup_v2_memory_controller_unavailable",
+        );
+
+        let mut fixture = CapabilityFixture::new();
+        fixture.remove_file("/usr/bin/busctl");
+        fixture.remove_file("/run/user/1000/bus");
+        assert_capability(&fixture.diagnose(), "unavailable", "busctl_unavailable");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn diagnostics_are_advisory_off_linux() {
+        let lines = diagnostics();
+        assert_capability(
+            &lines,
+            "unavailable",
+            "macos_limits_advisory_no_linux_systemd_scope",
+        );
     }
 
     #[test]

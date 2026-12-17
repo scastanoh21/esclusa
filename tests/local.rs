@@ -102,6 +102,7 @@ impl Host {
     }
     fn submit(&self, i: u64) -> UnixStream {
         let mut s = self.send(Request::Submit {
+            key: None,
             hint: None,
             attribution: None,
             id: i.to_string(),
@@ -500,6 +501,7 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
     let h = Host::new();
     let host = h.call(Request::Status).host;
     let mut socket = h.send(Request::Submit {
+        key: None,
         hint: None,
         attribution: Some(puffkip::integration::Attribution {
             source: puffkip::integration::Source::HerdrCore,
@@ -522,6 +524,7 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_puffkip"))
         .args(["mcp", "--host", &host])
         .env_clear()
+        .env("PUFFKIP_NO_PROCESS_SCAN", "1")
         .env("PUFFKIP_HOME", h.dir.path())
         .current_dir(h.dir.path())
         .stdin(Stdio::piped())
@@ -537,6 +540,7 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
         ("status", json!({"host":"wrong"})),
         ("cancel", json!({"host":host,"ticket":1})),
         ("plan", json!({"host":host,"profile":"cargo"})),
+        ("status", json!({"host":host})),
     ]
     .into_iter()
     .enumerate()
@@ -564,6 +568,13 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
         assert!(replies[i]["error"].is_object());
     }
     assert_eq!(value(6)["decision"]["outcome"], "Grant");
+    assert_eq!(value(7)["prevention"]["mode"], "observe");
+    assert!(
+        value(7)["coverage"]["action"]
+            .as_str()
+            .unwrap()
+            .contains("unknown")
+    );
     assert_eq!(
         before,
         std::fs::read(h.dir.path().join("state.json")).unwrap()
@@ -633,6 +644,7 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
     let host = h.call(Request::Status).host;
     h.restart();
     let old = h.call(Request::Submit {
+        key: None,
         hint: None,
         attribution: None,
         id: "1".into(),
@@ -641,7 +653,7 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
     assert_eq!(host, old.host);
     assert!(matches!(old.result,Reply::Job{job,..} if job.phase==Phase::Uncertain));
     assert!(
-        matches!(h.call(Request::Plan{hint:None,bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
+        matches!(h.call(Request::Plan{key:None,hint:None,bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
     );
     for (ticket, verified_stopped) in [(2, true), (1, false)] {
         assert!(matches!(
@@ -762,7 +774,7 @@ fn external_disconnect_retains_live_group_until_verified_recovery() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert!(
-        matches!(h.call(Request::Plan{hint:None,bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
+        matches!(h.call(Request::Plan{key:None,hint:None,bytes:1}).result,Reply::Plan(d) if d.outcome==puffkip::policy::Outcome::Wait)
     );
     assert!(matches!(recover(), Reply::Ok));
 }
@@ -1175,6 +1187,7 @@ fn adaptive_two_children_overlap_and_second_root_reuses_without_a_ticket() {
     wait("first.ready");
     // A 6320 MiB request fits only after both small reservations finish.
     let mut large = h.send(Request::Submit {
+        key: None,
         hint: None,
         id: "2".into(),
         bytes: 6320 << 20,
@@ -1183,6 +1196,7 @@ fn adaptive_two_children_overlap_and_second_root_reuses_without_a_ticket() {
     assert!(matches!(reply(&mut large),Reply::Queued(j) if j.ticket==2));
     let Reply::Plan(d) = h
         .call(Request::Plan {
+            key: None,
             hint: None,
             bytes: 32 << 20,
         })
@@ -1286,4 +1300,93 @@ fn private_learning_clear_and_off_fence_active_and_legacy_samples() {
     );
     let bytes = std::fs::read_to_string(dir.join("learning.json")).unwrap();
     assert!(!bytes.contains("private-marker") && !bytes.contains(dir.to_str().unwrap()));
+}
+
+#[test]
+fn prevention_cools_only_identical_failures_without_running_the_waiter() {
+    let mut h = Host::new();
+    assert!(!h.cli(&["prevention", "set", "guard"]).status.success());
+    assert!(
+        h.cli(&["prevention", "set", "guard", "--yes"])
+            .status
+            .success()
+    );
+    h.restart();
+    let script = "echo private-arg >> calls; exit 23";
+    let args = ["run", "--mib", "8", "--", "/bin/sh", "-c", script];
+    for _ in 0..2 {
+        assert_eq!(h.cli(&args).status.code(), Some(23));
+    }
+    let preview = h.cli(&[
+        "plan", "--json", "--mib", "8", "--", "/bin/sh", "-c", script,
+    ]);
+    let v: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(
+        v["result"]["Plan"]["evidence"]["prevention"],
+        "repeated_failure"
+    );
+    let mut pending = Command::new(env!("CARGO_BIN_EXE_puffkip"))
+        .current_dir(h.dir.path())
+        .env_clear()
+        .env("PUFFKIP_HOME", h.dir.path())
+        .env("PUFFKIP_NO_PROCESS_SCAN", "1")
+        .args([
+            "run", "--id", "retry", "--mib", "8", "--", "/bin/sh", "-c", script,
+        ])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Reply::Job {
+            decision: Some(d), ..
+        } = h.call(Request::Why { id: "retry".into() }).result
+        {
+            let ev = d.evidence.unwrap();
+            assert!(ev.cooldown_ms.is_some_and(|n| (1..=30000).contains(&n)));
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        h.cli(&["run", "--mib", "8", "--", "/bin/sh", "-c", "true"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.dir.path().join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert!(
+        !String::from_utf8_lossy(&h.cli(&["prevention", "status"]).stdout).contains("private-arg")
+    );
+    h.call(Request::Cancel { id: "retry".into() });
+    assert!(!pending.wait().unwrap().success());
+    assert!(
+        h.cli(&["prevention", "set", "observe", "--yes"])
+            .status
+            .success()
+    );
+    assert!(!h.dir.path().join("prevention.json").exists());
+}
+
+#[test]
+fn reaped_fixture_has_no_matching_native_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new("/bin/sh")
+        .env_clear()
+        .current_dir(home.path())
+        .args(["-c", "read line || exit 0"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let before = puffkip::identity::inspect(pid).unwrap().unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let after = puffkip::identity::inspect(pid).unwrap();
+    assert!(!after.is_some_and(|id| puffkip::identity::same_process(&id, &before)));
 }

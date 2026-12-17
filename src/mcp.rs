@@ -248,7 +248,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "status",
-            "description": "Read redacted host status and jobs.",
+            "description": "Read redacted host status, jobs, prevention and external build guidance.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "host": host_schema() },

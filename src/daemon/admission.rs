@@ -3,6 +3,33 @@ use super::*;
 use policy::Reason;
 
 impl Queue {
+    pub(super) fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+    fn cooling(&self, ticket: u64) -> Option<(&'static str, u64)> {
+        self.protection
+            .remaining(self.now(), *self.keys.get(&ticket)?)
+    }
+    pub(super) fn eligible(&self, j: &crate::protocol::Job) -> bool {
+        j.phase == Phase::Queued && self.cooling(j.ticket).is_none()
+    }
+    pub(super) fn preview(&self, bytes: u64, key: Option<crate::prevention::Key>) -> Decision {
+        let mut d = self.decision(bytes, u64::MAX);
+        if let Some((reason, ms)) = key.and_then(|k| self.protection.remaining(self.now(), k))
+            && let Some(e) = &mut d.evidence
+        {
+            e.prevention = Some(reason.into());
+            e.cooldown_ms = Some(ms);
+            e.backfill = false;
+            if !d.reasons.contains(&Reason::Pressure) {
+                d.reasons.push(Reason::Pressure)
+            }
+            if d.outcome == Outcome::Grant {
+                d.outcome = Outcome::Wait;
+            }
+        }
+        d
+    }
     fn cpu_bp(&self) -> Option<u64> {
         self.reading
             .diagnostics
@@ -10,6 +37,14 @@ impl Queue {
             .find_map(|s| s.strip_prefix("cpu_bp=")?.parse().ok())
     }
     pub(super) fn update_cpu(&mut self, now: u64) {
+        self.protection.pressure(
+            now,
+            self.cpu_bp(),
+            self.reading
+                .sample
+                .filter(|s| s.measured_ms <= now && now - s.measured_ms <= 1500)
+                .map(|s| s.pressure_closed),
+        );
         self.cpu.update(
             now,
             self.cpu_bp(),
@@ -64,6 +99,12 @@ impl Queue {
         });
         let cpu_blocked = self.config.adaptive && !self.cpu.open();
         if let Some(e) = &mut d.evidence {
+            let cooling = self.cooling(ticket);
+            e.prevention = cooling
+                .map(|x| x.0)
+                .or_else(|| self.protection.reason())
+                .map(str::to_owned);
+            e.cooldown_ms = cooling.map(|x| x.1);
             e.cpu_bp = self.cpu_bp();
             e.pressure = self
                 .reading
@@ -81,7 +122,7 @@ impl Queue {
             e.credited_bytes = credited;
             // Keep the 0.6 wire vocabulary. New clients can distinguish each gate.
             for (closed, reason) in [
-                (cpu_blocked, Reason::Pressure),
+                (cpu_blocked || e.prevention.is_some(), Reason::Pressure),
                 (uncertain, Reason::AtCapacity),
                 (self.state.draining, Reason::Draining),
             ] {
@@ -104,7 +145,7 @@ impl Queue {
             .jobs
             .iter()
             .enumerate()
-            .filter(|(_, j)| j.phase == Phase::Queued);
+            .filter(|(_, j)| self.eligible(j));
         let (_, head) = waiting.next()?;
         if self
             .raw(head.bytes, head.ticket, head.ticket, false)
@@ -144,6 +185,9 @@ impl Queue {
             .iter()
             .filter(|j| j.phase == Phase::Queued)
         {
+            if self.cooling(j.ticket).is_some() {
+                continue;
+            }
             *self.overtakes.entry(j.ticket).or_default() += 1;
         }
     }
@@ -152,7 +196,7 @@ impl Queue {
             .state
             .jobs
             .iter()
-            .find(|j| j.phase == Phase::Queued)
+            .find(|j| self.eligible(j))
             .map_or(ticket, |j| j.ticket);
         let backfill = ticket != head
             && self
@@ -167,6 +211,8 @@ mod tests {
     use super::*;
     fn queue(dir: &Path) -> Queue {
         let mut q = Queue {
+            protection: Default::default(),
+            keys: Default::default(),
             book: Default::default(),
             measurements: Default::default(),
             hints: Default::default(),
