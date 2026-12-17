@@ -135,3 +135,5 @@ Two OpenCode workers supplied the persisted configuration and CPU hysteresis. Th
 The isolated policy test used a checksummed 0.6.0 binary in both client and daemon roles. The same temporary queue retained its identity across policy changes, a serial override, rollback and reset. Run `python3 scripts/test_policy.py` after a debug build and supply a trusted 0.6.0 binary as the optional first argument for cross-version checks. CI also runs the offline installation, release and maintenance fixtures. No live service or agent changes are needed.
 
 Apple Silicon release packaging passed with a 1792 MiB reservation. The offline installer explicitly verified skill retention for Antigravity after Pi removal and cleanup after the last client. Release asset checks, simulated downloads, maintenance recovery and SHA-256 verification all passed locally.
+
+Independent Linux QA of `92f6e70` used an isolated home and daemon. A short sleep under `run --scope --mib 128` completed with exit status 0 in a real cgroup. Readback showed 134217728 bytes each for `memory.high`, `memory.max` and `memory.swap.max`. The test did not trigger an OOM event.
