@@ -121,6 +121,7 @@ impl State {
         // Open writable first so SQLite can recover a hot rollback journal.
         let db = db::open(dir, true)?;
         let mut state = Self::snapshot(dir)?;
+        db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('project_salt',lower(hex(randomblob(16))))",[]).map_err(err)?;
         state.db = Some(db);
         for name in ["learning.json", "export.next"] {
             match fs::remove_file(dir.join(name)) {
@@ -334,10 +335,11 @@ impl State {
             if !legacy && !changed.contains(&t) && j.phase != Phase::Running {
                 continue;
             }
-            let label = work
-                .filter(|_| t + 1 == self.next_ticket())
+            let hint = work.filter(|_| t + 1 == self.next_ticket());
+            let label = hint
+                .filter(|h| !h.unclassified)
                 .map(|h| serde_json::to_value(h.work).unwrap_or_default());
-            c.execute("INSERT INTO jobs(ticket,phase,bytes,created,work,data,launch,attribution,recovered) VALUES(?,?,?,CASE WHEN ? THEN NULL ELSE unixepoch() END,?,?,?,?,?) ON CONFLICT(ticket) DO UPDATE SET phase=excluded.phase,data=excluded.data,launch=excluded.launch,recovered=excluded.recovered WHERE data<>excluded.data OR launch IS NOT excluded.launch OR recovered<>excluded.recovered",params![t,phase(&j.phase),j.bytes.to_string(),legacy,label.as_ref().and_then(|v|v.as_str()),serde_json::to_string(j)?,self.launches.get(&t).map(serde_json::to_string).transpose()?,self.attributions.get(&t).map(serde_json::to_string).transpose()?,self.recovered.contains(&t)]).map_err(err)?;
+            c.execute("INSERT INTO jobs(ticket,phase,bytes,created,work,data,launch,attribution,recovered,project) VALUES(?,?,?,CASE WHEN ? THEN NULL ELSE unixepoch() END,?,?,?,?,?,?) ON CONFLICT(ticket) DO UPDATE SET phase=excluded.phase,data=excluded.data,launch=excluded.launch,recovered=excluded.recovered WHERE data<>excluded.data OR launch IS NOT excluded.launch OR recovered<>excluded.recovered",params![t,phase(&j.phase),j.bytes.to_string(),legacy,label.as_ref().and_then(|v|v.as_str()),serde_json::to_string(j)?,self.launches.get(&t).map(serde_json::to_string).transpose()?,self.attributions.get(&t).map(serde_json::to_string).transpose()?,self.recovered.contains(&t),hint.and_then(|h|h.project).map(db::hex)]).map_err(err)?;
         }
         if legacy {
             for (id, t) in &self.nested {

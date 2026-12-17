@@ -54,7 +54,7 @@ The predicted run starts job 3 at 310 ms after job 2 finishes. Its estimate uses
 
 ## Local tree history
 
-Use a running 0.8 daemon on the execution host. Read the dashboard diagnostics with `d` or inspect individual records through the CLI.
+Use a running 0.9 daemon on the execution host. Read the dashboard diagnostics with `d` or inspect individual records through the CLI.
 
 ```sh
 puffkip learning status
@@ -66,7 +66,7 @@ puffkip run --mode incremental -- cargo check
 
 The default mode is `observe`. Use `puffkip learning set apply --yes` to allow increases, `puffkip learning set observe --yes` to stop applying them or `puffkip learning set off --yes` to stop recording and applying. Off retains earlier data. `puffkip learning clear --yes` erases both tree and legacy calibration history and retains the selected mode. Clear and off discard in-flight measurements. To keep history empty, turn learning off before clearing.
 
-The private learning tables in `puffkip.db` contain settings, at most 32 recent samples per workload, qualification and high-water values. No paths, argv, project names, job IDs or agent IDs are stored there. Typecheck, lint, test, build, Vite, Vitest, rustc and Cargo use separate buckets. Label cold and incremental Cargo explicitly. Unlabelled Cargo has its own bucket. Projects on the same host share these buckets. Docker runs outside the attributed tree and receives no learned adjustment.
+The private learning tables in `puffkip.db` contain settings, at most 32 recent samples per workload, qualification and high-water values. No paths, argv, project names, job IDs or agent IDs are stored there. Typecheck, lint, test, build, Vite, Vitest, rustc and Cargo use separate buckets. Label cold and incremental Cargo explicitly. Unlabelled Cargo has its own bucket. `learning show` combines host-wide evidence. Project learning uses separate bounded series. Docker runs outside the attributed tree and receives no learned adjustment.
 
 The daemon samples tree RSS approximately every half second. A row contains the greatest observed tree sum, elapsed milliseconds since binding, reading count and outcome flags. Short-lived children, pages shared across processes and missed intervals can distort sums. A complete row requires at least three readings, bounded gaps and a recent final reading. This does not prove a continuous peak. Only successful complete rows with positive duration and peak enter the nearest-rank P90 and median duration. Confidence is none, low at one sample, medium at three and high at five. Confidence counts observations and cannot predict an unseen outlier.
 
@@ -75,3 +75,18 @@ The daemon samples tree RSS approximately every half second. A row contains the 
 * `automatic_bytes` is the current default request. Apply mode requires five qualifying rows before the first increase. Once qualified, the high-water protection survives eviction until clear. Explicit `--mib` and adapter overrides keep their exact values. Sampled peaks never provide resident-memory credit.
 
 The older `estimate` uses separate process-level data. Use the [stopped downgrade procedure](OPERATIONS.md#sqlite-storage-and-downgrade) before starting a JSON daemon. Versions before 0.8 ignore the exported learning settings. On downgrade avoid mode-labelled legacy observations when collection must stay off. Recheck the saved mode after returning to 0.8. No legacy peak is promoted into the tree history.
+
+## Project reductions
+
+`puffkip stats --project . --since 7d` counts retained jobs by outcome and workload. `puffkip learning explain typecheck --json` explains sizing in the current directory. Inspect `automatic_bytes`, `reason`, `rows`, `advice.streak` and `advice.p90_bytes`. The report summarizes all trusted retained measurements. Advice evaluates only the trailing clean sequence and applies separate peak guardrails. Use `puffkip plan -- pnpm typecheck` to see the actual decision. Recheck after switching directories or changing the policy.
+
+The CLI finds the nearest Git root, including worktree marker files. Otherwise it prefers a pnpm workspace, then a Cargo or package manifest, then the current canonical directory. The upward search stops after 64 ancestors and skips symlink markers. An installation-specific random salt and canonical root produce a SHA-256 digest locally. No project name or source path is needed in the database. Two installations do not share this key. Treat the database as private because someone holding both salt and digest can test likely paths. Moving a project or exporting and importing JSON starts a new project history.
+
+Each of the 64 most recently measured projects retains up to 32 rows per workload. Job statistics use the separate job retention window. Cold Cargo and incremental Cargo are distinct. Docker never receives project adjustments. A missing project identity cannot authorize a reduction. Off stops recording and applying, including project assignment for new jobs. Clear removes the learning rows and project associations from retained jobs while keeping job outcomes and tickets. Both operations discard in-flight measurements.
+
+* `observe` is the default. `apply` allows host-wide increases only. Only `puffkip learning set reduce --yes` enables project-specific reductions. Explicit `--mib` and nonzero adapter overrides always take precedence.
+* The trailing sequence must contain successful complete samples of at least one second with at least three readings and positive peaks below 80% of the fixed baseline. At 10, 15, 20 and 25 consecutive clean measurements the maximum discounts are 5%, 10%, 15% and 20%. For a 5120 MiB baseline the corresponding floors are 4864, 4608, 4352 and 4096 MiB.
+* The request must also cover the streak P90 plus 50% and every retained peak plus 25%. A failure, partial observation or near-baseline peak resets the sequence and restores at least the fixed request. A larger peak can immediately raise the reservation. The peak bound remains until that measurement leaves the window. No historical RSS offsets live reserved growth.
+* A sampled tree can miss short spikes. Large inputs, dependency changes and concurrent tools can invalidate past measurements. Use an explicit reservation for atypical work. These settings never override host pressure, drain or uncertainty checks.
+
+Project history is absent from legacy JSON. Stopped export converts `reduce` to `observe` so downgrading and upgrading cannot silently reactivate discounts. Keep a stopped backup before export.

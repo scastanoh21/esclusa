@@ -56,6 +56,16 @@ puffkip stats --json
 puffkip incidents --since 24h
 ```
 
+## Project reservations in 0.9.0
+
+```sh
+puffkip stats --project .
+puffkip learning explain typecheck
+puffkip plan -- pnpm typecheck
+```
+
+These commands inspect local evidence. To permit gradual reductions, review [the sample requirements and limits](docs/CALIBRATION.md#project-reductions) and explicitly select `puffkip learning set reduce --yes`. Switch back with `puffkip learning set observe --yes`. The default only observes.
+
 ## Prevention in 0.8.0
 
 Check `puffkip doctor` or press `e` in the dashboard for untracked builds. The read-only MCP status tool gives agents the same next steps. Optional [prevention controls](docs/OPERATIONS.md#local-prevention) pause new grants after confirmed external work or sustained pressure and cool repeated identical failures. They never replay commands.

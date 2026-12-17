@@ -127,6 +127,12 @@ pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
     if let ClientCommand::Run { argv, .. } | ClientCommand::Plan { argv, .. } = &mut command {
         crate::shims::resolve_explicit(argv)?;
     }
+    if let ClientCommand::Learning(crate::learning::Command::Explain { project, .. }) = &mut command
+    {
+        *project = std::env::current_dir()
+            .ok()
+            .and_then(|p| crate::database::key(&p).ok());
+    }
     let mode = match &command {
         ClientCommand::Run { mode, .. } | ClientCommand::Plan { mode, .. } => *mode,
         _ => None,
@@ -307,15 +313,25 @@ fn random_job_id() -> io::Result<String> {
 }
 
 fn hint(argv: &[OsString], mode: Option<Mode>, explicit: bool) -> Option<crate::learning::Hint> {
-    let profile = command_profile(argv)?;
+    let project = std::env::current_dir()
+        .ok()
+        .and_then(|p| crate::database::key(&p).ok());
+    let Some(profile) = command_profile(argv) else {
+        return project.map(|id| crate::learning::Hint {
+            project: Some(id),
+            explicit: true,
+            unclassified: true,
+            work: crate::learning::Work::Build,
+        });
+    };
     let script = if Path::new(&argv[0]).file_name()? == "pnpm" {
         crate::javascript::pnpm_script(&argv[1..])
     } else {
         None
     };
-    Some(crate::learning::Hint::classify(
-        profile, mode, script, explicit,
-    ))
+    let mut hint = crate::learning::Hint::classify(profile, mode, script, explicit);
+    hint.project = project;
+    Some(hint)
 }
 
 fn command_profile(argv: &[OsString]) -> Option<Profile> {
@@ -783,6 +799,14 @@ where
     let attribution = env.attribution();
     let mut connection = Connection::open(path)?;
     let hint = hint(argv, env.mode(), env.explicit());
+    // Only a project-aware automatic request can accept up to 20% less.
+    let minimum = if hint.is_some_and(|h| {
+        h.project.is_some() && !h.explicit && h.work != crate::learning::Work::Docker
+    }) {
+        bytes - bytes / 5
+    } else {
+        bytes
+    };
     let submitted = connection.exchange(Request::Submit {
         key: crate::prevention::key(argv, env.mode()),
         hint,
@@ -792,7 +816,7 @@ where
     })?;
     let queued = match submitted.result {
         Reply::Reuse { parent } => {
-            validate_reuse(&parent, bytes, argv, scope_requested)?;
+            validate_reuse(&parent, minimum, argv, scope_requested)?;
             drop(connection);
             return launch(argv);
         }
@@ -806,7 +830,7 @@ where
         }
     };
     let bytes = if hint.is_some_and(|h| !h.explicit) {
-        bytes.max(queued.bytes)
+        minimum.max(queued.bytes)
     } else {
         bytes
     };
@@ -1028,11 +1052,21 @@ fn write_response(out: &mut impl Write, response: &Response, json: bool) -> io::
             )?;
             writeln!(
                 out,
-                "Fixed floor {} · guarded recommendation {} · automatic reservation {}",
+                "Fixed baseline {} · guarded recommendation {} · automatic reservation {}",
                 mib(&v["fixed_bytes"]),
                 mib(&r["recommended_bytes"]),
                 mib(&v["automatic_bytes"])
             )?;
+            if let Some(reason) = v["reason"].as_str() {
+                writeln!(
+                    out,
+                    "Scope {} · {} · clean streak {} · project candidate {}",
+                    v["scope"],
+                    reason,
+                    v["advice"]["streak"],
+                    mib(&v["advice"]["bytes"])
+                )?;
+            }
             writeln!(
                 out,
                 "Use --json for individual peaks, durations and coverage."

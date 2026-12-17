@@ -209,7 +209,7 @@ impl Queue {
                     if let Some(a) = attribution {
                         self.state.attributions.insert(self.state.next_ticket(), a);
                     }
-                    let i = self.state.enqueue_work(id, bytes,hint)?;
+                    let i = self.state.enqueue_work(id, bytes,hint.filter(|_|self.book.enabled()))?;
                     if let Some(k)=key{self.keys.insert(self.state.jobs[i].ticket,k);}
                     if let Some(hint)=hint {self.hints.insert(i,hint);}
                     if respond(
@@ -493,9 +493,11 @@ impl Queue {
                             && i >= self.ignore_before
                             && !*external
                             && let Some(h) = self.hints.get(&i)
+                            && !h.unclassified
                         {
-                            self.measurements
-                                .insert(i, crate::learning::Capture::new(h.work));
+                            let mut capture = crate::learning::Capture::new(h.work);
+                            capture.project = h.project;
+                            self.measurements.insert(i, capture);
                         }
                         self.state.launches.insert(
                             *ticket,

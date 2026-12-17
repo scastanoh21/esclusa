@@ -103,16 +103,32 @@ CREATE TABLE samples(project TEXT,work TEXT,slot INTEGER,data TEXT NOT NULL,PRIM
 CREATE TABLE nested(id TEXT PRIMARY KEY,ticket INTEGER NOT NULL);
 CREATE TABLE retired(bit INTEGER PRIMARY KEY);
 ";
-pub(crate) fn project(path: &Path) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
-    let p = path.canonicalize()?;
-    if !p.is_dir() {
-        return Err(io::Error::other("expected project directory"));
+pub(crate) fn hex(id: [u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for b in id {
+        write!(&mut result, "{b:02x}").unwrap();
     }
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(p.as_os_str().as_encoded_bytes())
-    ))
+    result
+}
+pub(crate) fn key(path: &Path) -> io::Result<[u8; 32]> {
+    let file = runtime::existing_directory()?.join("puffkip.db");
+    private(&file)?;
+    let c = connect(&file, false)?;
+    let salt: Vec<u8> = c
+        .query_row(
+            "SELECT CAST(value AS BLOB) FROM meta WHERE key='project_salt'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    let salt = salt
+        .try_into()
+        .map_err(|_| io::Error::other("invalid project salt"))?;
+    crate::project::digest(path, &salt)
+}
+pub(crate) fn project(path: &Path) -> io::Result<String> {
+    key(path).map(hex)
 }
 #[derive(clap::Subcommand)]
 pub enum Command {

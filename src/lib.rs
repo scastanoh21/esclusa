@@ -30,6 +30,7 @@ pub mod observation;
 pub mod platform;
 pub mod policy;
 pub mod prevention;
+mod project;
 pub mod protocol;
 mod registry;
 pub mod reports;

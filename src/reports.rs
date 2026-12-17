@@ -2,7 +2,7 @@
 //!
 //! Reports expose a deliberately small, path-free view: the recorded host
 //! value, job phases and sizes, timestamps and incident labels. Project paths,
-//! work labels and other internal columns are never selected for output.
+//! arbitrary labels and other internal values are never selected for output.
 //! Legacy rows without a timestamp are counted separately from the requested
 //! time window.
 
@@ -127,6 +127,7 @@ struct StatsReport {
     host: String,
     since: String,
     unknown_time: u64,
+    workloads: std::collections::BTreeMap<String, u64>,
     total_jobs: u64,
     total_bytes: u64,
     counts: [u64; 7],
@@ -180,6 +181,7 @@ fn execute_with(
                     "unknown_time": report.unknown_time,
                     "total_jobs": report.total_jobs,
                     "total_bytes": report.total_bytes,
+                    "workloads":report.workloads,
                     "phases": phases,
                     "bytes_by_phase": bytes_by_phase,
                 });
@@ -316,26 +318,36 @@ fn load_stats(
     )?;
     let mut statement = conn
         .prepare(
-            "SELECT phase, bytes FROM jobs \
+            "SELECT phase, bytes, work FROM jobs \
              WHERE created IS NOT NULL AND created >= ?2 AND (?1 IS NULL OR project = ?1)",
         )
         .map_err(sql_error)?;
     let rows = statement
         .query_map(rusqlite::params![project, cutoff], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(sql_error)?;
     let mut report = StatsReport {
         host,
         since: since_raw.to_owned(),
         unknown_time,
+        workloads: Default::default(),
         total_jobs: 0,
         total_bytes: 0,
         counts: [0; 7],
         bytes: [0; 7],
     };
     for row in rows {
-        let (phase, bytes) = row.map_err(sql_error)?;
+        let (phase, bytes, work) = row.map_err(sql_error)?;
+        use clap::ValueEnum;
+        let label = work
+            .filter(|s| crate::learning::Work::from_str(s, false).is_ok())
+            .unwrap_or_else(|| "unknown".into());
+        *report.workloads.entry(label).or_default() += 1;
         let phase = validate_phase(&phase)?;
         let index = phase_index(&phase)?;
         let bytes = parse_bytes(bytes.as_deref());
@@ -532,6 +544,9 @@ fn write_stats(out: &mut dyn Write, report: &StatsReport) -> io::Result<()> {
     writeln!(out, "unknown_time: {}", report.unknown_time)?;
     writeln!(out, "total_jobs: {}", report.total_jobs)?;
     writeln!(out, "total_bytes: {}", report.total_bytes)?;
+    for (name, count) in &report.workloads {
+        writeln!(out, "workload {name} jobs={count}")?;
+    }
     for (index, phase) in PHASES.iter().enumerate() {
         writeln!(
             out,

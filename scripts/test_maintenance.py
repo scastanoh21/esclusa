@@ -33,6 +33,9 @@ def exercise(home, target, legacy):
 set -eu
 cd "$HOME"
 case "$*" in
+    'print '*|'--user show '*) if test -f armed; then echo ready > inspected; fi ;;
+esac
+case "$*" in
     *io.puffkip.sched*) exit 0 ;;
     'print '*)
         if test -f pid; then
@@ -125,9 +128,15 @@ echo '{"tag_name":"v9.0.0","draft":false,"prerelease":false}'
             cli("rollback", ok=False)
             assert trace == ["start"] and status() == (host, False)
             cli("updates", "disable", "--yes")
+            cli("rollback", ok=False)
+            cli("drain")
+            cli("service", "stop")
+            cli("db", "export-legacy", "--yes")
             cli("rollback")
+            cli("service", "start")
+            cli("resume")
             assert "0.5.0" in cli("--version") and status() == (host, False)
-            print("Legacy rollback restored open admission after disabling timer")
+            print("Stopped JSON rollback restored open admission after disabling timer")
             return
         cli("__scheduled", "apply", ok=False)
         cli("updates", "enable", "--mode", "notify", "--dry-run")
@@ -157,7 +166,11 @@ echo '{"tag_name":"v9.0.0","draft":false,"prerelease":false}'
         assert entry.resolve() == original and status() == (host, True)
         cli("resume")
         job = sp.Popen([entry, "run", "--mib", "32", "--", "/bin/sh", "-c",
-                        "echo started > running; sleep 4; echo done > completed"], cwd=home, env=env)
+                        "echo started > running; n=0; while [ ! -f release ]; do "
+                        "n=$((n+1)); [ $n -le 1800 ] || exit 98; sleep .05; done; "
+                        "echo done > completed"], cwd=home, env=env)
+        waiting = None
+        release = home / "release"
         try:
             for _ in range(250):
                 if (home / "running").exists():
@@ -167,12 +180,27 @@ echo '{"tag_name":"v9.0.0","draft":false,"prerelease":false}'
             before = list(trace)
             assert "Skipped" in cli("__scheduled", "apply")
             assert (home / "lookups").read_text().splitlines() == ["checked"]
-            cli(*update, "--wait-seconds", "0", ok=False)
+            assert "queue still busy" in cli(*update, "--wait-seconds", "0", ok=False)
             assert trace == before and status() == (host, False)
-            cli(*update, "--wait-seconds", "12")
+            assert entry.resolve() == original and job.poll() is None
+            (home / "armed").touch()
+            waiting = sp.Popen([entry, *update, "--wait-seconds", "12"],
+                               cwd=home, env=env, stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+            deadline = time.monotonic() + 25
+            while not (home / "inspected").exists():
+                assert time.monotonic() < deadline and waiting.poll() is None
+                assert entry.resolve() == original and job.poll() is None and trace == before
+                time.sleep(.05)
+            assert entry.resolve() == original and trace == before and job.poll() is None
+            release.touch()
+            out, err = waiting.communicate(timeout=25)
+            assert waiting.returncode == 0 and entry.resolve() != original, (out, err)
             assert job.wait(timeout=4) == 0 and (home / "completed").exists()
             assert status() == (host, False) and trace == before + ["stop", "start"]
         finally:
+            release.touch(exist_ok=True)
+            if waiting is not None and waiting.poll() is None:
+                waiting.communicate(timeout=30)
             if job.poll() is None:
                 job.wait(timeout=10)
         cli("updates", "disable", "--yes")

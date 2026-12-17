@@ -51,9 +51,13 @@ impl Drop for Host {
 }
 impl Host {
     fn restart(&mut self) {
+        self.restart_with(|_| {});
+    }
+    fn restart_with(&mut self, offline: impl FnOnce(&std::path::Path)) {
         self.stop.store(true, Ordering::Release);
         self.worker.take().unwrap().join().unwrap().unwrap();
         let path = self.dir.path().to_owned();
+        offline(&path);
         std::fs::remove_file(path.join("socket")).unwrap();
         self.stop.store(false, Ordering::Release);
         let flag = self.stop.clone();
@@ -1403,4 +1407,97 @@ fn snapshot(dir: &std::path::Path) -> Vec<u8> {
         )
         .unwrap();
     v.into_bytes()
+}
+
+#[test]
+fn project_stats_explain_and_reduced_launch_match_the_current_root() {
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let mut h = Host::new();
+    let root = h.dir.path().join("private-fixture-a");
+    let other = h.dir.path().join("private-fixture-b");
+    for path in [&root, &other] {
+        fs::create_dir_all(path.join(".git")).unwrap();
+        fs::create_dir_all(path.join("child")).unwrap();
+        fs::write(path.join("pnpm"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path.join("pnpm"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let dir = h.dir.path().to_owned();
+    let call = |cwd: &std::path::Path, args: &[&str]| {
+        let r = Command::new(env!("CARGO_BIN_EXE_puffkip"))
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("PUFFKIP_HOME", &dir)
+            .env("PUFFKIP_NO_PROCESS_SCAN", "1")
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{args:?} {r:?}");
+        if r.stdout.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice::<Value>(&r.stdout).unwrap()
+        }
+    };
+    call(&root, &["run", "--mib", "8", "--", "./pnpm", "typecheck"]);
+    let child = root.join("child");
+    assert_eq!(call(&child, &["stats", "--project", "."])["total_jobs"], 1);
+    assert_eq!(call(&other, &["stats", "--project", "."])["total_jobs"], 0);
+    h.restart_with(|path|{
+        let db=rusqlite::Connection::open(path.join("puffkip.db")).unwrap();
+        let key:String=db.query_row("SELECT project FROM jobs WHERE ticket=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(key.len(),64);
+        db.execute("DELETE FROM samples WHERE project=?",[&key]).unwrap();
+        let sample=json!({"success":true,"complete":true,"readings":6,"duration_ms":3000,"peak_bytes":134217728}).to_string();
+        for slot in 1..=10 {
+            db.execute("INSERT INTO samples VALUES(?,'typecheck',?,?)",rusqlite::params![key,slot,sample]).unwrap();
+        }
+    });
+    let explain = |path: &std::path::Path| {
+        call(path, &["learning", "explain", "typecheck"])["result"]["Read"].clone()
+    };
+    let base = 5120u64 << 20;
+    assert_eq!(explain(&child)["automatic_bytes"], base);
+    call(&root, &["learning", "set", "reduce", "--yes"]);
+    assert_eq!(
+        call(&child, &["stats", "--project", "."])["workloads"]["typecheck"],
+        1
+    );
+    let selected = explain(&child);
+    assert_eq!(selected["automatic_bytes"], base * 95 / 100);
+    assert_eq!(explain(&other)["automatic_bytes"], base);
+    assert_eq!(
+        call(&child, &["plan", "--", "pnpm", "typecheck"])["result"]["Plan"]["evidence"]["requested"],
+        base * 95 / 100
+    );
+    // The automatic adapter must accept the reduced ticket and still verify
+    // every offer and permit against that ticket. Its explicit override wins.
+    for mib in [None, Some("19")] {
+        let mut adapter = Command::new(env!("CARGO_BIN_EXE_puffkip"));
+        adapter
+            .current_dir(&child)
+            .env_clear()
+            .env("PATH", &root)
+            .env("HOME", &dir)
+            .env("PUFFKIP_HOME", &dir)
+            .env("PUFFKIP_NO_PROCESS_SCAN", "1")
+            .args(["adapt", "pnpm", "--", "typecheck"]);
+        if let Some(value) = mib {
+            adapter.env("PUFFKIP_ADAPTER_MIB", value);
+        }
+        assert!(adapter.status().unwrap().success());
+    }
+    let data: Value = serde_json::from_slice(&snapshot(&dir)).unwrap();
+    assert_eq!(data["jobs"][0]["bytes"], 8 << 20);
+    assert_eq!(data["jobs"][1]["bytes"], base * 95 / 100);
+    assert_eq!(data["jobs"][2]["bytes"], 19 << 20);
+    assert_eq!(explain(&root)["automatic_bytes"], base);
+    call(&root, &["learning", "clear", "--yes"]);
+    assert_eq!(call(&child, &["stats", "--project", "."])["total_jobs"], 0);
+    assert!(
+        !String::from_utf8_lossy(&fs::read(dir.join("puffkip.db")).unwrap())
+            .contains("private-fixture-a")
+    );
 }

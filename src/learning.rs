@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io, path::Path, time::Instant};
 
+mod local;
 mod model;
+mod reduction;
 mod sql;
 use model::{History, Sample};
 
@@ -32,6 +34,10 @@ pub enum Work {
 pub struct Hint {
     pub work: Work,
     pub explicit: bool,
+    #[serde(default)]
+    pub project: Option<[u8; 32]>,
+    #[serde(default)]
+    pub unclassified: bool,
 }
 impl Hint {
     pub fn classify(
@@ -53,7 +59,12 @@ impl Hint {
             (Profile::Vitest, ..) => Work::Vitest,
             (Profile::Build, ..) => Work::Build,
         };
-        Self { work, explicit }
+        Self {
+            work,
+            explicit,
+            project: None,
+            unclassified: false,
+        }
     }
 }
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
@@ -63,11 +74,20 @@ pub enum Setting {
     #[default]
     Observe,
     Apply,
+    /// Allow guarded project reductions after sustained evidence.
+    Reduce,
 }
 
 #[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
 pub enum Command {
     Status,
+    /// Explain automatic sizing for the current project.
+    Explain {
+        profile: Work,
+        #[arg(skip)]
+        #[serde(default)]
+        project: Option<[u8; 32]>,
+    },
     Show {
         profile: Work,
     },
@@ -104,7 +124,11 @@ impl Book {
         sql::write(c, &data)
     }
     pub(crate) fn legacy(c: &rusqlite::Connection) -> io::Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&sql::read(c)?)?)
+        let mut data = sql::read(c)?;
+        if data.mode == Setting::Reduce {
+            data.mode = Setting::Observe;
+        }
+        Ok(serde_json::to_vec(&data)?)
     }
     pub fn open(dir: &Path) -> io::Result<Self> {
         let c = crate::database::open(dir, true)?;
@@ -114,7 +138,12 @@ impl Book {
             failed: false,
         })
     }
-    fn save(&mut self, candidate: Data) -> io::Result<()> {
+    fn save(
+        &mut self,
+        candidate: Data,
+        measurement: Option<([u8; 32], Work, Sample)>,
+        clear: bool,
+    ) -> io::Result<()> {
         let tx = self
             .db
             .as_mut()
@@ -122,6 +151,12 @@ impl Book {
             .transaction()
             .map_err(crate::database::err)?;
         sql::write(&tx, &candidate)?;
+        if clear {
+            local::clear(&tx)?;
+        }
+        if let Some((id, work, sample)) = measurement {
+            local::record(&tx, id, work, sample)?;
+        }
         tx.commit().map_err(crate::database::err)?;
         self.data = candidate;
         self.failed = false;
@@ -134,11 +169,24 @@ impl Book {
         let Some(Hint {
             work,
             explicit: false,
+            project,
+            unclassified: false,
         }) = hint
         else {
             return bytes;
         };
-        if self.data.mode != Setting::Apply || self.failed || work == Work::Docker || bytes == 0 {
+        if self.failed || work == Work::Docker || bytes == 0 {
+            return bytes;
+        }
+        if self.data.mode == Setting::Reduce
+            && let Some(id) = project
+            && let Some(c) = &self.db
+        {
+            return local::rows(c, id, work)
+                .map(|rows| reduction::evaluate(&rows, bytes).bytes)
+                .unwrap_or(bytes);
+        }
+        if !matches!(self.data.mode, Setting::Apply | Setting::Reduce) {
             return bytes;
         }
         let report = self.data.history.recommend(work, bytes);
@@ -174,23 +222,65 @@ impl Book {
     pub fn control(&mut self, cmd: Command) -> io::Result<Value> {
         use clap::ValueEnum;
         match cmd {
+            Command::Explain { profile, project } => {
+                let fixed = baseline(profile);
+                let hint = Hint {
+                    work: profile,
+                    explicit: false,
+                    project,
+                    unclassified: false,
+                };
+                let rows = match (project, self.db.as_ref()) {
+                    (Some(id), Some(c)) => local::rows(c, id, profile)?,
+                    _ => vec![],
+                };
+                let advice = reduction::evaluate(&rows, fixed);
+                let mut history = History::default();
+                for row in &rows {
+                    history.observe(profile, *row);
+                }
+                let report = history.recommend(profile, fixed);
+                let reason = match self.data.mode {
+                    _ if self.failed => "storage_error",
+                    _ if profile == Work::Docker => "external_builder",
+                    Setting::Off => "learning_off",
+                    Setting::Observe => "observe_only",
+                    Setting::Apply => "increases_only",
+                    Setting::Reduce if project.is_none() => "no_project",
+                    Setting::Reduce => advice.reason,
+                };
+                return Ok(
+                    json!({"mode":self.data.mode,"profile":profile,"scope":if project.is_some(){"project"}else{"host"},"report":report,"rows":rows,
+                    "fixed_bytes":fixed,"automatic_bytes":self.bytes(fixed,Some(hint)),"reason":reason,
+                    "minimum_bytes":fixed-fixed/5,"minimum_streak":10,"step_percent":5,"step_samples":5,
+                    "empirical_bytes":report.p90_bytes.map(|n|n.saturating_add(n.div_ceil(4))),"advice":advice}),
+                );
+            }
             Command::Show { profile } => {
                 let fixed = baseline(profile);
                 let report = self.data.history.recommend(profile, fixed);
                 let empirical_bytes = report.p90_bytes.map(|n| n.saturating_add(n.div_ceil(4)));
                 return Ok(
-                    json!({"mode":self.data.mode,"profile":profile,"fixed_bytes":fixed,"empirical_bytes":empirical_bytes,"automatic_bytes":self.bytes(fixed,Some(Hint{work:profile,explicit:false})),"qualified":self.data.qualified.contains(&profile),"report":report,"rows":self.data.history.rows(profile)}),
+                    json!({"mode":self.data.mode,"profile":profile,"fixed_bytes":fixed,"empirical_bytes":empirical_bytes,"automatic_bytes":self.bytes(fixed,Some(Hint{work:profile,explicit:false,project:None,unclassified:false})),"qualified":self.data.qualified.contains(&profile),"report":report,"rows":self.data.history.rows(profile)}),
                 );
             }
             Command::Status => (),
-            Command::Set { mode, yes: true } => self.save(Data {
-                mode,
-                ..self.data.clone()
-            })?,
-            Command::Clear { yes: true } => self.save(Data {
-                mode: self.data.mode,
-                ..Default::default()
-            })?,
+            Command::Set { mode, yes: true } => self.save(
+                Data {
+                    mode,
+                    ..self.data.clone()
+                },
+                None,
+                false,
+            )?,
+            Command::Clear { yes: true } => self.save(
+                Data {
+                    mode: self.data.mode,
+                    ..Default::default()
+                },
+                None,
+                true,
+            )?,
             _ => return Err(io::Error::other("confirm with --yes")),
         }
         Ok(
@@ -203,11 +293,16 @@ impl Book {
         }
         let mut data = self.data.clone();
         let work = capture.work;
-        data.history.observe(work, capture.finish(success));
+        let project = capture.project;
+        let sample = capture.finish(success);
+        data.history.observe(work, sample);
         if data.history.recommend(work, baseline(work)).eligible {
             data.qualified.insert(work);
         }
-        if self.save(data).is_err() {
+        if self
+            .save(data, project.map(|id| (id, work, sample)), false)
+            .is_err()
+        {
             self.failed = true;
         }
     }
@@ -220,6 +315,7 @@ fn baseline(work: Work) -> u64 {
     })
 }
 pub(crate) struct Capture {
+    pub project: Option<[u8; 32]>,
     work: Work,
     start: Instant,
     last: Option<Instant>,
@@ -231,6 +327,7 @@ impl Capture {
     pub fn new(work: Work) -> Self {
         Self {
             work,
+            project: None,
             start: Instant::now(),
             last: None,
             peak: None,
@@ -290,6 +387,8 @@ mod tests {
             Some(Hint {
                 work: Work::Typecheck,
                 explicit,
+                project: None,
+                unclassified: false,
             })
         };
         for _ in 0..5 {
@@ -321,5 +420,126 @@ mod tests {
         assert_eq!(book.bytes(5120 << 20, hint(false)), 6600 << 20);
         book.control(Command::Clear { yes: true }).unwrap();
         assert_eq!(book.bytes(5120 << 20, hint(false)), 5120 << 20);
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    const BASE: u64 = 5120 << 20;
+    fn hint(project: u8) -> Hint {
+        Hint {
+            work: Work::Typecheck,
+            explicit: false,
+            unclassified: false,
+            project: Some([project; 32]),
+        }
+    }
+    fn observe(book: &mut Book, project: u8, mib: u64, ok: bool) {
+        use std::time::Duration;
+        let mut c = Capture::new(Work::Typecheck);
+        c.project = hint(project).project;
+        c.start = Instant::now() - Duration::from_secs(2);
+        for n in 1..=3 {
+            c.observe(Some((
+                c.start + Duration::from_millis(n * 500),
+                Some(mib << 20),
+            )));
+        }
+        book.record(c, ok);
+        assert!(!book.failed);
+    }
+    #[test]
+    fn only_reduce_uses_clean_project_history_and_fences_old_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(crate::store::State::open(dir.path()).unwrap());
+        let mut b = Book::open(dir.path()).unwrap();
+        for _ in 0..10 {
+            observe(&mut b, 1, 128, true);
+        }
+        assert_eq!(b.bytes(BASE, Some(hint(1))), BASE);
+        b.control(Command::Set {
+            mode: Setting::Apply,
+            yes: true,
+        })
+        .unwrap();
+        assert_eq!(b.bytes(BASE, Some(hint(1))), BASE);
+        b.control(Command::Set {
+            mode: Setting::Reduce,
+            yes: true,
+        })
+        .unwrap();
+        drop(b);
+        let mut b = Book::open(dir.path()).unwrap();
+        assert_eq!(b.bytes(BASE, Some(hint(1))), BASE * 95 / 100);
+        assert_eq!(b.bytes(BASE, Some(hint(2))), BASE);
+        for h in [
+            Hint {
+                work: Work::Lint,
+                ..hint(1)
+            },
+            Hint {
+                work: Work::Docker,
+                ..hint(1)
+            },
+            Hint {
+                project: None,
+                ..hint(1)
+            },
+        ] {
+            assert_eq!(b.bytes(BASE, Some(h)), BASE);
+        }
+        assert_eq!(
+            b.bytes(
+                77,
+                Some(Hint {
+                    explicit: true,
+                    ..hint(1)
+                })
+            ),
+            77
+        );
+        observe(&mut b, 1, 128, false);
+        assert_eq!(b.bytes(BASE, Some(hint(1))), BASE);
+        observe(&mut b, 1, 6200, true);
+        assert!(b.bytes(BASE, Some(hint(1))) >= 6200 << 20);
+        b.control(Command::Set {
+            mode: Setting::Off,
+            yes: true,
+        })
+        .unwrap();
+        assert_eq!(b.bytes(BASE, Some(hint(1))), BASE);
+        b.control(Command::Clear { yes: true }).unwrap();
+        assert!(
+            local::rows(b.db.as_ref().unwrap(), [1; 32], Work::Typecheck)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn bounded_eviction_and_legacy_export_are_conservative() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::store::State::open(dir.path()).unwrap();
+        let mut b = Book::open(dir.path()).unwrap();
+        b.control(Command::Set {
+            mode: Setting::Reduce,
+            yes: true,
+        })
+        .unwrap();
+        for id in 1..=65 {
+            observe(&mut b, id, 64, true);
+        }
+        for _ in 0..35 {
+            observe(&mut b, 65, 64, true);
+        }
+        let c = b.db.as_ref().unwrap();
+        assert!(local::rows(c, [1; 32], Work::Typecheck).unwrap().is_empty());
+        assert_eq!(local::rows(c, [65; 32], Work::Typecheck).unwrap().len(), 32);
+        drop(b);
+        state.export(dir.path()).unwrap();
+        let old: Data =
+            serde_json::from_slice(&std::fs::read(dir.path().join("learning.json")).unwrap())
+                .unwrap();
+        assert_eq!(old.mode, Setting::Observe);
     }
 }

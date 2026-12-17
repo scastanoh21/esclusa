@@ -65,6 +65,16 @@ def exercise(home, old):
         with daemon() as same:
             assert same == host
             assert ask("learning", "status")["result"]["Read"]["mode"] == "off"
+            ask("learning", "set", "reduce", "--yes")
+        ask("db", "export-legacy", "--yes")
+        assert json.loads((state / "learning.json").read_text())["mode"] == "observe"
+        with daemon(binary=old) as same:
+            assert same == host
+            if version == "0.8.0":
+                assert ask("learning", "status", binary=old)["result"]["Read"]["mode"] == "observe"
+        with daemon() as same:
+            assert same == host
+            assert ask("learning", "status")["result"]["Read"]["mode"] == "observe"
     assert ask("policy", "reset", "--yes")["applied"]
     assert not (state / "policy.json").exists()
     with daemon() as same:
