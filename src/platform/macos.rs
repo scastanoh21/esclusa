@@ -114,6 +114,7 @@ impl Sampler for Monitor {
         // notifications can remain retained at WARN/CRITICAL after pressure
         // has returned to normal, so they cannot be the sole authority.
         let sysctl_level = query_sysctl_pressure_level();
+        let swap_usage = query_swap_usage();
         if let Some(code) = pressure_input_error(notification, sysctl_level) {
             degraded = true;
             diagnostics.push(code.to_owned());
@@ -125,6 +126,7 @@ impl Sampler for Monitor {
                 notification,
                 sysctl_level,
                 None,
+                swap_usage,
                 &self.tracker,
                 now_ms,
             ));
@@ -144,6 +146,7 @@ impl Sampler for Monitor {
                     notification,
                     sysctl_level,
                     None,
+                    swap_usage,
                     &self.tracker,
                     now_ms,
                 ));
@@ -179,6 +182,7 @@ impl Sampler for Monitor {
             notification,
             sysctl_level,
             observation.swap_bytes_per_sec,
+            swap_usage,
             &self.tracker,
             now_ms,
         ));
@@ -273,6 +277,8 @@ const LEVEL_WARNING: u8 = 1;
 const LEVEL_CRITICAL: u8 = 2;
 const LEVEL_UNKNOWN: u8 = u8::MAX;
 
+const SAMPLE_GAP_MS: u64 = 1_500;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PressureObservation {
     closed: bool,
@@ -289,17 +295,25 @@ struct PressureTracker {
     high_since_ms: Option<u64>,
     calm_since_ms: Option<u64>,
     last_alert_generation: Option<u64>,
+    reason: Option<&'static str>,
 }
 
 impl PressureTracker {
+    fn reason(&self) -> &'static str {
+        self.reason.unwrap_or("initializing")
+    }
+
     // The daemon normally samples every 500 ms. A stale sample can no
     // longer attest to normal kernel pressure during the intervening gap.
     fn check_sampling_gap(&mut self, now_ms: u64) {
         if self
             .last_sample_ms
-            .is_some_and(|last| now_ms.saturating_sub(last) > 1500)
+            .is_some_and(|last| now_ms.saturating_sub(last) > SAMPLE_GAP_MS)
         {
             self.calm_since_ms = None;
+            if self.closed && self.reason == Some("calm_recovery_pending") {
+                self.reason = Some("sampling_gap_interrupted_recovery");
+            }
         }
     }
 
@@ -377,6 +391,15 @@ impl PressureTracker {
             // already closed state is otherwise preserved.
             if fresh_alert || alert_level || sysctl_active || pressure_unavailable {
                 self.closed = true;
+                self.reason = Some(if fresh_alert || alert_level {
+                    "notification_alert"
+                } else if sysctl_active {
+                    sysctl_active_reason(sysctl_level)
+                } else {
+                    "pressure_evidence_unavailable"
+                });
+            } else if !self.closed || self.reason.is_none() {
+                self.reason = Some("measurement_regressed");
             }
             self.high_since_ms = None;
             self.calm_since_ms = None;
@@ -386,17 +409,28 @@ impl PressureTracker {
             self.closed = true;
             self.high_since_ms = None;
             self.calm_since_ms = None;
+            self.reason = Some(if fresh_alert {
+                "fresh_notification_alert"
+            } else if sysctl_active {
+                sysctl_active_reason(sysctl_level)
+            } else {
+                "pressure_evidence_unavailable"
+            });
         } else {
             match swap_bytes_per_sec {
                 Some(rate) if rate >= SWAP_CLOSE_BYTES_PER_SEC => {
                     self.calm_since_ms = None;
                     if self.closed {
                         self.high_since_ms = None;
+                        self.reason = Some("closed_swapout_rate_at_or_above_close");
                     } else {
                         let since = *self.high_since_ms.get_or_insert(now_ms);
                         if now_ms.saturating_sub(since) >= SWAP_CLOSE_SUSTAIN_MS {
                             self.closed = true;
                             self.high_since_ms = None;
+                            self.reason = Some("swapout_rate_sustained_close");
+                        } else {
+                            self.reason = Some("swapout_rate_close_pending");
                         }
                     }
                 }
@@ -407,9 +441,13 @@ impl PressureTracker {
                         if now_ms.saturating_sub(since) >= SWAP_RECOVER_SUSTAIN_MS {
                             self.closed = false;
                             self.calm_since_ms = None;
+                            self.reason = Some("calm");
+                        } else {
+                            self.reason = Some("calm_recovery_pending");
                         }
                     } else {
                         self.calm_since_ms = None;
+                        self.reason = Some("calm");
                     }
                 }
                 Some(_) => {
@@ -417,12 +455,22 @@ impl PressureTracker {
                     // state and break both sustain windows.
                     self.high_since_ms = None;
                     self.calm_since_ms = None;
+                    self.reason = Some(if self.closed {
+                        "closed_swapout_mid_band"
+                    } else {
+                        "swapout_mid_band"
+                    });
                 }
                 None => {
                     // Warmup or otherwise unknown rate cannot establish calm
                     // recovery or sustained closure.
                     self.high_since_ms = None;
                     self.calm_since_ms = None;
+                    self.reason = Some(if self.closed {
+                        "closed_swapout_rate_unknown"
+                    } else {
+                        "swapout_rate_unknown"
+                    });
                 }
             }
         }
@@ -443,6 +491,11 @@ impl PressureTracker {
         self.last_swapouts_pages = None;
         self.high_since_ms = None;
         self.calm_since_ms = None;
+        if !self.closed {
+            self.reason = Some("measurement_missing");
+        } else if self.reason == Some("calm_recovery_pending") {
+            self.reason = Some("closed_measurement_unavailable");
+        }
     }
 
     fn recovery_diagnostic(&self, now_ms: u64) -> String {
@@ -486,6 +539,13 @@ fn pressure_level_name(level: u8) -> &'static str {
     }
 }
 
+fn sysctl_active_reason(level: Option<u8>) -> &'static str {
+    match level {
+        Some(LEVEL_CRITICAL) => "sysctl_critical_pressure",
+        _ => "sysctl_warning_pressure",
+    }
+}
+
 fn sysctl_level_name(level: Option<u8>) -> &'static str {
     match level {
         None => "unavailable",
@@ -493,13 +553,41 @@ fn sysctl_level_name(level: Option<u8>) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SwapUsage {
+    total_bytes: u64,
+    free_bytes: u64,
+}
+
+fn validate_swap_usage(total_bytes: u64, free_bytes: u64) -> Option<SwapUsage> {
+    if free_bytes <= total_bytes {
+        Some(SwapUsage {
+            total_bytes,
+            free_bytes,
+        })
+    } else {
+        None
+    }
+}
+
 fn pressure_detail_lines(
     notification: Option<NotificationSnapshot>,
     sysctl_level: Option<u8>,
     swap_bytes_per_sec: Option<u64>,
+    swap_usage: Option<SwapUsage>,
     tracker: &PressureTracker,
     now_ms: u64,
 ) -> Vec<String> {
+    let swap_total = match swap_usage {
+        Some(usage) => format!("swap_total_bytes={}", usage.total_bytes),
+        None => "swap_total_bytes=unknown".to_owned(),
+    };
+    let swap_free = match swap_usage {
+        Some(usage) => format!("swap_free_bytes={}", usage.free_bytes),
+        None => "swap_free_bytes=unknown".to_owned(),
+    };
+    let swap_close_mib = SWAP_CLOSE_BYTES_PER_SEC / MIB;
+    let swap_recover_mib = SWAP_RECOVER_BYTES_PER_SEC / MIB;
     vec![
         format!(
             "notification_level={}",
@@ -511,6 +599,12 @@ fn pressure_detail_lines(
             None => "swapout_bytes_per_sec=unknown".to_owned(),
         },
         tracker.recovery_diagnostic(now_ms),
+        swap_total,
+        swap_free,
+        format!("pressure_reason={}", tracker.reason()),
+        format!(
+            "pressure_thresholds=notification_warning_critical=immediate,sysctl_warning_critical=immediate,swap_close={swap_close_mib}MiB/s,swap_recover={swap_recover_mib}MiB/s,close_hold={SWAP_CLOSE_SUSTAIN_MS}ms,recover_hold={SWAP_RECOVER_SUSTAIN_MS}ms,sampling_gap={SAMPLE_GAP_MS}ms"
+        ),
     ]
 }
 
@@ -732,6 +826,17 @@ struct VmStatistics64 {
     swapped_count: u64,
 }
 
+/// `xsw_usage` from `<sys/sysctl.h>` returned by `vm.swapusage`.
+#[repr(C)]
+#[allow(dead_code)]
+struct RawSwapUsage {
+    total: u64,
+    avail: u64,
+    used: u64,
+    page_size: u32,
+    encrypted: c_int,
+}
+
 #[repr(C)]
 struct DispatchSourceType {
     _private: [u8; 0],
@@ -849,6 +954,34 @@ fn query_total_memory() -> Option<u64> {
     };
     if result == 0 && length == size_of::<u64>() && total > 0 {
         Some(total)
+    } else {
+        None
+    }
+}
+
+fn query_swap_usage() -> Option<SwapUsage> {
+    let mut raw = RawSwapUsage {
+        total: 0,
+        avail: 0,
+        used: 0,
+        page_size: 0,
+        encrypted: 0,
+    };
+    let mut length = size_of::<RawSwapUsage>();
+    // SAFETY: The sysctl name is a NUL-terminated C string literal, the output
+    // pointer references a writable RawSwapUsage with matching length, and no
+    // new value is supplied. The sysctl is read-only.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"vm.swapusage".as_ptr(),
+            from_mut(&mut raw).cast::<c_void>(),
+            &mut length,
+            null_mut(),
+            0,
+        )
+    };
+    if result == 0 && length == size_of::<RawSwapUsage>() {
+        validate_swap_usage(raw.total, raw.avail)
     } else {
         None
     }
@@ -1814,6 +1947,7 @@ mod tests {
 
         // Monitor::read calls mark_missing when a required metric fails.
         tracker.mark_missing();
+        assert_eq!(tracker.reason(), "closed_measurement_unavailable");
         let resumed = observe(&mut tracker, 21_000, 0, sticky_warning, Some(LEVEL_NORMAL));
         assert!(resumed.closed);
         assert_eq!(resumed.swap_bytes_per_sec, None);
@@ -1835,6 +1969,10 @@ mod tests {
                 sticky_warning,
                 Some(LEVEL_NORMAL),
                 first.swap_bytes_per_sec,
+                Some(SwapUsage {
+                    total_bytes: 2 * GIB,
+                    free_bytes: GIB,
+                }),
                 &tracker,
                 0
             ),
@@ -1843,6 +1981,10 @@ mod tests {
                 "sysctl_pressure_level=normal".to_owned(),
                 "swapout_bytes_per_sec=unknown".to_owned(),
                 "recovery_state=closed".to_owned(),
+                format!("swap_total_bytes={}", 2 * GIB),
+                format!("swap_free_bytes={GIB}"),
+                "pressure_reason=fresh_notification_alert".to_owned(),
+                "pressure_thresholds=notification_warning_critical=immediate,sysctl_warning_critical=immediate,swap_close=8MiB/s,swap_recover=1MiB/s,close_hold=5000ms,recover_hold=30000ms,sampling_gap=1500ms".to_owned(),
             ]
         );
 
@@ -1851,11 +1993,15 @@ mod tests {
             sticky_warning,
             Some(LEVEL_NORMAL),
             calm.swap_bytes_per_sec,
+            None,
             &tracker,
             1_000,
         );
         assert_eq!(lines[2], "swapout_bytes_per_sec=0");
         assert_eq!(lines[3], "recovery_state=closed_calm_pending(0/30000ms)");
+        assert_eq!(lines[4], "swap_total_bytes=unknown");
+        assert_eq!(lines[5], "swap_free_bytes=unknown");
+        assert_eq!(lines[6], "pressure_reason=calm_recovery_pending");
 
         assert_eq!(notification_level_name(None), "unavailable");
         assert_eq!(
@@ -1866,6 +2012,136 @@ mod tests {
         assert_eq!(sysctl_level_name(None), "unavailable");
         assert_eq!(sysctl_level_name(Some(LEVEL_UNKNOWN)), "unknown");
         assert_eq!(sysctl_level_name(Some(LEVEL_CRITICAL)), "critical");
+    }
+
+    #[test]
+    fn swap_usage_validation_and_native_layout() {
+        assert_eq!(
+            validate_swap_usage(0, 0),
+            Some(SwapUsage {
+                total_bytes: 0,
+                free_bytes: 0,
+            })
+        );
+        assert_eq!(
+            validate_swap_usage(1024, 1024),
+            Some(SwapUsage {
+                total_bytes: 1024,
+                free_bytes: 1024,
+            })
+        );
+        assert_eq!(
+            validate_swap_usage(u64::MAX, 0),
+            Some(SwapUsage {
+                total_bytes: u64::MAX,
+                free_bytes: 0,
+            })
+        );
+        assert_eq!(validate_swap_usage(1024, 1025), None);
+
+        // Synthetic layout check only; no system calls are made.
+        assert_eq!(size_of::<RawSwapUsage>(), 32);
+        assert_eq!(offset_of!(RawSwapUsage, total), 0);
+        assert_eq!(offset_of!(RawSwapUsage, avail), 8);
+        assert_eq!(offset_of!(RawSwapUsage, used), 16);
+        assert_eq!(offset_of!(RawSwapUsage, page_size), 24);
+        assert_eq!(offset_of!(RawSwapUsage, encrypted), 28);
+    }
+
+    #[test]
+    fn close_threshold_is_strict_and_requires_full_five_seconds() {
+        let mut tracker = PressureTracker::default();
+        assert!(
+            !observe(
+                &mut tracker,
+                0,
+                0,
+                normal_notification(),
+                Some(LEVEL_NORMAL)
+            )
+            .closed
+        );
+        // 2048 pages * 4096 bytes per 1 s is exactly 8 MiB/s.
+        let first = observe(
+            &mut tracker,
+            1_000,
+            2_048,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert_eq!(first.swap_bytes_per_sec, Some(SWAP_CLOSE_BYTES_PER_SEC));
+        assert!(!first.closed);
+        assert_eq!(tracker.reason(), "swapout_rate_close_pending");
+        assert_eq!(
+            tracker.recovery_diagnostic(1_000),
+            "recovery_state=open_high_swap_pending(0/5000ms)"
+        );
+
+        // One millisecond before the sustain window completes, still open.
+        let before = observe(
+            &mut tracker,
+            5_999,
+            2_048 + 10_238,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert!(
+            before
+                .swap_bytes_per_sec
+                .is_some_and(|rate| rate >= SWAP_CLOSE_BYTES_PER_SEC)
+        );
+        assert!(!before.closed);
+        assert_eq!(tracker.reason(), "swapout_rate_close_pending");
+        assert_eq!(
+            tracker.recovery_diagnostic(5_999),
+            "recovery_state=open_high_swap_pending(4999/5000ms)"
+        );
+
+        // At exactly five seconds of sustained rate it closes.
+        let closed = observe(
+            &mut tracker,
+            6_000,
+            2_048 + 10_238 + 3,
+            normal_notification(),
+            Some(LEVEL_NORMAL),
+        );
+        assert!(closed.closed);
+        assert_eq!(tracker.reason(), "swapout_rate_sustained_close");
+        assert_eq!(tracker.recovery_diagnostic(6_000), "recovery_state=closed");
+    }
+
+    #[test]
+    fn sampling_gap_interrupts_calm_progress_and_restarts_window() {
+        let mut tracker = PressureTracker::default();
+        let sticky_warning = notification(LEVEL_WARNING, 1);
+        let first = observe(&mut tracker, 0, 0, sticky_warning, Some(LEVEL_NORMAL));
+        assert!(first.closed);
+        assert_eq!(tracker.reason(), "fresh_notification_alert");
+
+        let calm = observe(&mut tracker, 500, 0, sticky_warning, Some(LEVEL_NORMAL));
+        assert!(calm.closed);
+        assert_eq!(tracker.reason(), "calm_recovery_pending");
+        assert_eq!(
+            tracker.recovery_diagnostic(500),
+            "recovery_state=closed_calm_pending(0/30000ms)"
+        );
+
+        // A stale interval clears the calm window before the next sample.
+        tracker.check_sampling_gap(16_000);
+        assert_eq!(tracker.calm_since_ms, None);
+        assert_eq!(tracker.reason(), "sampling_gap_interrupted_recovery");
+        assert_eq!(tracker.recovery_diagnostic(16_000), "recovery_state=closed");
+
+        let restarted = observe(&mut tracker, 16_000, 0, sticky_warning, Some(LEVEL_NORMAL));
+        assert!(restarted.closed);
+        assert_eq!(tracker.reason(), "calm_recovery_pending");
+        assert_eq!(
+            tracker.recovery_diagnostic(16_000),
+            "recovery_state=closed_calm_pending(0/30000ms)"
+        );
+        assert!(observe(&mut tracker, 45_999, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert!(!observe(&mut tracker, 46_000, 0, sticky_warning, Some(LEVEL_NORMAL)).closed);
+        assert_eq!(tracker.reason(), "calm");
     }
 
     #[test]

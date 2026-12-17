@@ -250,6 +250,17 @@ impl Queue {
                     Reply::Error("recovery requires matching uncertain ticket, verified stop and absent group".into())
                 }
             }
+            Request::ProcessRoots => {
+                let roots = jobs
+                    .iter()
+                    .filter(|j| matches!(j.phase, Phase::Running | Phase::Uncertain))
+                    .map(|j| self.state.launches.get(&j.ticket).map(|l| l.leader.clone()))
+                    .collect::<Option<Vec<_>>>();
+                match roots {
+                    Some(ids) if ids.len() <= 128 => Reply::ProcessRoots(ids),
+                    _ => Reply::Error("incomplete launch identities".into()),
+                }
+            }
             Request::Doctor => Reply::Doctor {
                 degraded: self.reading.degraded || jobs.iter().any(|j| j.phase == Phase::Uncertain),
                 diagnostics: self
@@ -257,7 +268,11 @@ impl Queue {
                     .diagnostics
                     .iter()
                     .cloned()
-                    .chain([format!("protected={} MiB", self.margin >> 20)])
+                    .chain([
+                        format!("daemon_version={}", crate::brand::VERSION),
+                        "process_roots=v1".into(),
+                        format!("protected={} MiB", self.margin >> 20),
+                    ])
                     .chain(
                         jobs.iter()
                             .find(|job| job.phase == Phase::Queued)

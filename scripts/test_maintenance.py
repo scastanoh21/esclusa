@@ -21,7 +21,7 @@ def exercise(home, target, legacy):
         exe = shutil.which(name, path="/usr/bin:/bin")
         if exe:
             (bin_dir / name).symlink_to(exe)
-    env = dict(HOME=str(home), PATH=str(bin_dir), TMPDIR=str(home))
+    env = dict(PUFFKIP_NO_PROCESS_SCAN="1", HOME=str(home), PATH=str(bin_dir), TMPDIR=str(home))
     entry = home / ".local/bin/puffkip"
     pidfile = home / "pid"
     request = home / "action"

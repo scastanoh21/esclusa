@@ -889,6 +889,9 @@ pub fn print_response(response: &Response, json: bool) -> io::Result<()> {
 }
 
 fn write_response(out: &mut impl Write, response: &Response, json: bool) -> io::Result<()> {
+    if matches!(response.result, Reply::ProcessRoots(_)) {
+        return Err(io::Error::other("unexpected private response"));
+    }
     if json {
         serde_json::to_writer(&mut *out, response).map_err(io::Error::other)?;
         writeln!(out)?;
@@ -954,6 +957,7 @@ fn write_response(out: &mut impl Write, response: &Response, json: bool) -> io::
         }
         Reply::Plan(decision) => write_decision(out, decision)?,
         Reply::Ok => writeln!(out, "ok")?,
+        Reply::ProcessRoots(_) => return Err(io::Error::other("unexpected private response")),
         Reply::Read(value) => writeln!(out, "{value}")?,
         Reply::Error(message) => writeln!(out, "error: {message}")?,
     }

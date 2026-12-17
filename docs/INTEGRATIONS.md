@@ -44,6 +44,39 @@ puffkip shims disable --yes
 
 Standard covers pnpm, cargo, tsc, vite, vitest, docker and docker-compose. Extended adds node and rustc. Omit `--shell` to leave startup files unchanged. Set `--shell bash` or `--shell zsh` for a managed PATH block. Open a new shell after changes. In CI and SSH sessions use `shims exec` on the execution host after enabling a profile. It prepends `~/.local/share/puffkip/shims` for that command. PATH order after the shims selects the real tool, including mise. Absolute tool paths and clients that reset PATH can bypass shims. Use explicit `puffkip run` where needed. Nested commands still require the daemon's identity checks.
 
+## Herdr Core launch
+
+A running Core may have inherited PATH before shims were enabled. New interactive shell settings do not repair that environment. On the execution machine, enable Standard once and check the local agent and pnpm toolchain.
+
+```sh
+puffkip shims enable standard --yes
+puffkip herdr check -- claude
+puffkip herdr run -- claude
+puffkip herdr run --bg --name builder -- opencode
+```
+
+The check describes the calling environment. The actual launch passes an absolute Puffkip executable to local `hc run` as an argument vector. Inside the new terminal, `herdr exec` repeats validation and prepends the managed shim directory before executing the agent. Standard or Extended links must resolve to this Puffkip executable. The agent and a real pnpm must already be reachable in the Core environment. If Core lacks the toolchain itself, supply its bin directory in the template PATH. A wrapper cannot recover a missing runtime.
+
+### Herdr app agent template
+
+To cover every launch from a template, replace its program with the **absolute** Puffkip path and put `herdr exec --` before the original agent and arguments. Example for a Linux user named developer, with each argument as a separate field in an argv editor.
+
+```text
+/home/developer/.local/bin/puffkip herdr exec -- opencode
+```
+
+On macOS use the actual absolute install path under the user's home. Use `claude`, `codex`, `opencode`, `pi` or `agy`, or an absolute executable of the same name. Avoid tilde and shell variable expansion in an argv editor. Save the original template to reverse this change. Restore it before disabling shims with `puffkip shims disable --yes`. No template, session or startup file is edited by the launcher.
+
+Only new descendants inheriting PATH receive this coverage. The agent itself holds no reservation. From its command environment check `command -v pnpm` and `puffkip herdr check -- opencode`. A tool launched by absolute path, an existing session, a sandbox, an SSH hop or a login shell that rebuilds PATH can bypass this. Use the launcher again at the actual execution boundary, or wrap the individual build explicitly. Core wait timeouts do not prove an agent has exited.
+
+## Observing escaped builds
+
+Use `puffkip doctor` or press `e` in `puffkip top`. The client checks same-user processes locally on Linux via procfs and on macOS via libproc and kernel argument records. It compares process start identity, ancestry and group with the daemon's active and uncertain launches before and after the scan. Agent rows describe observed launch PATH coverage for pnpm. The Herdr flag indicates an environment hint, not authenticated attribution. A child can replace PATH later.
+
+A recognized pnpm wrapper and its compiler descendants form one external tree. Reported RSS sums matched processes only and may include shared pages more than once. Available memory already reflects resident pages. The scan never subtracts RSS again, reserves memory or signals processes. A managed Docker reservation for an external builder is distinct from an observed unreserved build.
+
+Results are best effort. Short-lived work, rewritten process titles, hidden processes and detached ancestry may escape detection. Partial scans show lower bounds. Missing access, missing identity data or older daemons can give `unknown`. Only fixed labels, counts and measurements leave the observer. Raw arguments, environment values and paths stay out of reports and the ledger. Set `PUFFKIP_NO_PROCESS_SCAN=1` on a client to skip process inspection.
+
 ## Attribution
 
 The client checks Herdr Core's HC_TERMINAL_ID and attempts a matching local `hc get --json` lookup. The optional Herdr TUI adapter reads the current pane only with HERDR_ENV=1 and a safe pane ID. Managed Orca clients use `worktree current --json` and check host and directory membership. Git common directory and worktree or generic shell metadata provide fallbacks. A stale handle can leave degraded attribution. These hints never grant launch rights. The local snapshot contains truncated digests for context, including available parent information. Treat these as linkable metadata.

@@ -99,10 +99,10 @@ def verify(data, name, files, version, directory, emulator=None):
     result = cli("--version")
     if result.returncode or result.stdout.strip() != f"puffkip {version}":
         raise ValueError("packaged version mismatch")
-    for command in ("daemon", "run", "mcp", "dashboard", "adapters", "recover", "init", "service", "update", "uninstall", "rollback"):
+    for command in ("daemon", "run", "mcp", "dashboard", "herdr", "adapters", "recover", "init", "service", "update", "uninstall", "rollback"):
         cli(command, "--help").check_returncode()
     frame = cli("top", "--demo", "--snapshot", "80x24")
-    if frame.returncode or not all(text in frame.stdout for text in ("DEMO", "Puffkip", "Check jobs", "age 12 ms")):
+    if frame.returncode or not all(text in frame.stdout for text in ("DEMO", "Puffkip", "Check jobs", "age 12 ms", "Swap", "external builds", f"daemon {version}")):
         raise ValueError("packaged demo failed")
     if emulator:
         # QEMU user-mode cannot faithfully exercise native process identity and IPC.

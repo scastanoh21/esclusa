@@ -294,7 +294,7 @@ fn macos_boot_identity(bytes: &[u8]) -> io::Result<String> {
 // ---------------------------------------------------------------------------
 
 #[cfg(any(test, target_os = "linux"))]
-mod linux {
+pub(crate) mod linux {
     use std::fs;
     use std::io::{self, ErrorKind};
     use std::path::Path;
@@ -349,7 +349,7 @@ mod linux {
         Ok(boot.to_string())
     }
 
-    pub(super) fn inspect_in(root: &Path, pid: u32) -> io::Result<Option<Identity>> {
+    pub(crate) fn inspect_in(root: &Path, pid: u32) -> io::Result<Option<Identity>> {
         let stat_path = root.join(pid.to_string()).join("stat");
         let raw = match fs::read_to_string(&stat_path) {
             Ok(raw) => raw,

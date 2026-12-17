@@ -27,14 +27,33 @@ const SWAP_RECOVER_BYTES_PER_SEC: u64 = 1024 * 1024;
 const CLOSE_HOLD_MS: u64 = 5_000;
 const RECOVER_HOLD_MS: u64 = 30_000;
 
+const MIB: u64 = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct PressureState {
     closed: bool,
     close_since: Option<u64>,
     open_since: Option<u64>,
+    reason: Option<&'static str>,
 }
 
 impl PressureState {
+    fn reason(&self) -> &'static str {
+        self.reason.unwrap_or("uninitialized")
+    }
+
+    /// Failed or incomplete evidence must preserve a closed state but cannot
+    /// contribute sustain time to either a closure or recovery window.
+    fn break_sustain(&mut self) {
+        self.close_since = None;
+        self.open_since = None;
+        if !self.closed {
+            self.reason = Some("measurement_unavailable");
+        } else if self.reason == Some("calm_recovery_pending") {
+            self.reason = Some("closed_measurement_unavailable");
+        }
+    }
+
     fn update(
         &mut self,
         now_ms: u64,
@@ -46,6 +65,7 @@ impl PressureState {
             self.closed = true;
             self.close_since = None;
             self.open_since = None;
+            self.reason = Some("swap_floor_breached");
             return self.closed;
         }
 
@@ -59,35 +79,148 @@ impl PressureState {
                         if now_ms.saturating_sub(since) >= RECOVER_HOLD_MS {
                             self.closed = false;
                             self.open_since = None;
+                            self.reason = Some("calm");
+                        } else {
+                            self.reason = Some("calm_recovery_pending");
                         }
                     }
-                    None => self.open_since = Some(now_ms),
+                    None => {
+                        self.open_since = Some(now_ms);
+                        self.reason = Some("calm_recovery_pending");
+                    }
                 }
             } else {
                 self.open_since = None;
+                self.reason = Some(closed_blocker_reason(psi_hundredths, swap_bytes_per_sec));
             }
         } else {
             self.open_since = None;
             if psi_hundredths >= PSI_CLOSE_HUNDREDTHS {
                 self.closed = true;
                 self.close_since = None;
+                self.reason = Some("psi_full_avg10_close");
             } else if swap_bytes_per_sec >= SWAP_CLOSE_BYTES_PER_SEC {
                 match self.close_since {
                     Some(since) => {
                         if now_ms.saturating_sub(since) >= CLOSE_HOLD_MS {
                             self.closed = true;
                             self.close_since = None;
+                            self.reason = Some("swapout_rate_close");
+                        } else {
+                            self.reason = Some("swapout_rate_close_pending");
                         }
                     }
-                    None => self.close_since = Some(now_ms),
+                    None => {
+                        self.close_since = Some(now_ms);
+                        self.reason = Some("swapout_rate_close_pending");
+                    }
                 }
             } else {
                 self.close_since = None;
+                self.reason = Some(open_reason(psi_hundredths, swap_bytes_per_sec));
             }
         }
 
         self.closed
     }
+}
+
+fn closed_blocker_reason(psi_hundredths: u64, swap_bytes_per_sec: u64) -> &'static str {
+    if psi_hundredths >= PSI_CLOSE_HUNDREDTHS {
+        "waiting_psi_below_close"
+    } else if swap_bytes_per_sec >= SWAP_CLOSE_BYTES_PER_SEC {
+        "waiting_swapout_below_close"
+    } else if psi_hundredths >= PSI_RECOVER_HUNDREDTHS {
+        "waiting_psi_below_recovery"
+    } else if swap_bytes_per_sec >= SWAP_RECOVER_BYTES_PER_SEC {
+        "waiting_swapout_below_recovery"
+    } else {
+        "calm_recovery_pending"
+    }
+}
+
+fn open_reason(psi_hundredths: u64, swap_bytes_per_sec: u64) -> &'static str {
+    if psi_hundredths >= PSI_RECOVER_HUNDREDTHS {
+        "psi_above_recovery"
+    } else if swap_bytes_per_sec >= SWAP_RECOVER_BYTES_PER_SEC {
+        "swapout_above_recovery"
+    } else {
+        "calm"
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DiagnosticsContext {
+    psi_hundredths: Option<u64>,
+    swap_rate: Option<u64>,
+    swap_total: Option<u64>,
+    swap_free: Option<u64>,
+}
+
+fn format_percent_hundredths(value: u64) -> String {
+    format!("{}.{:02}%", value / 100, value % 100)
+}
+
+fn recovery_state(state: &PressureState, now_ms: u64) -> String {
+    if state.closed {
+        match state.open_since {
+            Some(since) => {
+                let elapsed = now_ms.saturating_sub(since);
+                format!("recovery_state=closed_calm_pending({elapsed}/{RECOVER_HOLD_MS}ms)")
+            }
+            None => "recovery_state=closed".to_owned(),
+        }
+    } else {
+        match state.close_since {
+            Some(since) => {
+                let elapsed = now_ms.saturating_sub(since);
+                format!("recovery_state=open_high_swap_pending({elapsed}/{CLOSE_HOLD_MS}ms)")
+            }
+            None => "recovery_state=open".to_owned(),
+        }
+    }
+}
+
+fn pressure_detail_lines(
+    now_ms: u64,
+    context: DiagnosticsContext,
+    state: &PressureState,
+    swap_floor_bytes: u64,
+) -> Vec<String> {
+    let swap_total = match context.swap_total {
+        Some(value) => format!("swap_total_bytes={value}"),
+        None => "swap_total_bytes=unknown".to_owned(),
+    };
+    let swap_free = match context.swap_free {
+        Some(value) => format!("swap_free_bytes={value}"),
+        None => "swap_free_bytes=unknown".to_owned(),
+    };
+    let swap_rate = match context.swap_rate {
+        Some(value) => format!("swapout_bytes_per_sec={value}"),
+        None => "swapout_bytes_per_sec=unknown".to_owned(),
+    };
+    let psi = match context.psi_hundredths {
+        Some(value) => {
+            let psi_value = format_percent_hundredths(value);
+            format!("psi_full_avg10={psi_value}")
+        }
+        None => "psi_full_avg10=unknown".to_owned(),
+    };
+    let psi_close = format_percent_hundredths(PSI_CLOSE_HUNDREDTHS);
+    let psi_recover = format_percent_hundredths(PSI_RECOVER_HUNDREDTHS);
+    let swap_close_mib = SWAP_CLOSE_BYTES_PER_SEC / MIB;
+    let swap_recover_mib = SWAP_RECOVER_BYTES_PER_SEC / MIB;
+    vec![
+        swap_total,
+        swap_free,
+        swap_rate,
+        psi,
+        format!("pressure_reason={}", state.reason()),
+        format!(
+            "pressure_thresholds=psi_close={psi_close},psi_recover={psi_recover},swap_close={swap_close_mib}MiB/s,swap_recover={swap_recover_mib}MiB/s,close_hold={CLOSE_HOLD_MS}ms,recover_hold={RECOVER_HOLD_MS}ms,swap_floor_bytes={swap_floor_bytes}"
+        ),
+        recovery_state(state, now_ms),
+    ]
 }
 
 /// Long-lived Linux sampler. The source root is `/` for production and a
@@ -133,11 +266,19 @@ impl Monitor {
         }
     }
 
-    fn fail(code: &'static str) -> Reading {
+    fn fail(&mut self, code: &'static str, now_ms: u64, context: DiagnosticsContext) -> Reading {
+        self.pressure.break_sustain();
+        let mut diagnostics = vec![code.to_owned()];
+        diagnostics.extend(pressure_detail_lines(
+            now_ms,
+            context,
+            &self.pressure,
+            self.swap_floor_bytes,
+        ));
         Reading {
             sample: None,
             degraded: true,
-            diagnostics: vec![code.to_owned()],
+            diagnostics,
         }
     }
 
@@ -150,86 +291,91 @@ impl Monitor {
     }
 
     fn measure(&mut self, now_ms: u64) -> Reading {
+        let mut context = DiagnosticsContext::default();
         let Some(page_size) = self.page_size else {
-            return Self::fail("page_size_unavailable");
+            return self.fail("page_size_unavailable", now_ms, context);
         };
         if let Some(last) = self.last_seen_ms
             && now_ms < last
         {
-            return Self::fail("clock_non_monotonic");
+            return self.fail("clock_non_monotonic", now_ms, context);
         }
         self.last_seen_ms = Some(now_ms);
 
         let meminfo_text = match self.read_required("/proc/meminfo") {
             Ok(text) => text,
-            Err(_) => return Self::fail("meminfo_unreadable"),
+            Err(_) => return self.fail("meminfo_unreadable", now_ms, context),
         };
         let meminfo = match parse_meminfo(&meminfo_text) {
             Ok(value) => value,
-            Err(code) => return Self::fail(code),
+            Err(code) => return self.fail(code, now_ms, context),
         };
+        context.swap_total = Some(meminfo.swap_total);
+        context.swap_free = Some(meminfo.swap_free);
 
         let psi_text = match self.read_required("/proc/pressure/memory") {
             Ok(text) => text,
-            Err(_) => return Self::fail("psi_unreadable"),
+            Err(_) => return self.fail("psi_unreadable", now_ms, context),
         };
         let psi_hundredths = match parse_psi_full_avg10(&psi_text) {
             Ok(value) => value,
-            Err(code) => return Self::fail(code),
+            Err(code) => return self.fail(code, now_ms, context),
         };
+        context.psi_hundredths = Some(psi_hundredths);
 
         let vmstat_text = match self.read_required("/proc/vmstat") {
             Ok(text) => text,
-            Err(_) => return Self::fail("vmstat_unreadable"),
+            Err(_) => return self.fail("vmstat_unreadable", now_ms, context),
         };
         let pswpout = match parse_vmstat_pswpout(&vmstat_text) {
             Ok(value) => value,
-            Err(code) => return Self::fail(code),
+            Err(code) => return self.fail(code, now_ms, context),
         };
 
         let cgroup_text = match self.read_required("/proc/self/cgroup") {
             Ok(text) => text,
-            Err(_) => return Self::fail("cgroup_unreadable"),
+            Err(_) => return self.fail("cgroup_unreadable", now_ms, context),
         };
         let cgroup_path = match parse_proc_cgroup_v2(&cgroup_text) {
             Ok(path) => path,
-            Err(code) => return Self::fail(code),
+            Err(code) => return self.fail(code, now_ms, context),
         };
 
         let mountinfo_text = match self.read_required("/proc/self/mountinfo") {
             Ok(text) => text,
-            Err(_) => return Self::fail("mountinfo_unreadable"),
+            Err(_) => return self.fail("mountinfo_unreadable", now_ms, context),
         };
         let mounts = match parse_cgroup_mounts(&mountinfo_text) {
             Ok(value) => value,
-            Err(code) => return Self::fail(code),
+            Err(code) => return self.fail(code, now_ms, context),
         };
         let ancestor_free = match cgroup_ancestor_free(&self.root, &mounts, &cgroup_path) {
             Ok(value) => value,
-            Err(code) => return Self::fail(code),
+            Err(code) => return self.fail(code, now_ms, context),
         };
 
         let (previous_pages, previous_ms) = match self.last_pswpout {
             Some(previous) => previous,
             None => {
                 self.last_pswpout = Some((pswpout, now_ms));
-                return Self::fail("swap_rate_baseline");
+                return self.fail("swap_rate_baseline", now_ms, context);
             }
         };
 
         if now_ms <= previous_ms {
-            return Self::fail("clock_not_advancing");
+            return self.fail("clock_not_advancing", now_ms, context);
         }
 
         if pswpout < previous_pages {
             self.last_pswpout = Some((pswpout, now_ms));
-            return Self::fail("swap_counter_reset");
+            return self.fail("swap_counter_reset", now_ms, context);
         }
 
         let elapsed_ms = now_ms - previous_ms;
         let delta_pages = pswpout - previous_pages;
         let swap_rate = swap_rate_bytes_per_sec(delta_pages, page_size, elapsed_ms);
         self.last_pswpout = Some((pswpout, now_ms));
+        context.swap_rate = Some(swap_rate);
 
         let swap_floor_breached = self.swap_floor_bytes > 0
             && meminfo.swap_total > 0
@@ -237,6 +383,8 @@ impl Monitor {
         let pressure_closed =
             self.pressure
                 .update(now_ms, psi_hundredths, swap_rate, swap_floor_breached);
+        let diagnostics =
+            pressure_detail_lines(now_ms, context, &self.pressure, self.swap_floor_bytes);
 
         Reading {
             sample: Some(Sample {
@@ -247,7 +395,7 @@ impl Monitor {
                 pressure_closed,
             }),
             degraded: false,
-            diagnostics: Vec::new(),
+            diagnostics,
         }
     }
 }
@@ -639,8 +787,6 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    const MIB: u64 = 1024 * 1024;
-
     struct Fixture {
         dir: TempDir,
     }
@@ -838,11 +984,71 @@ mod tests {
         let warmup = monitor.read(0);
         assert!(warmup.sample.is_none());
         assert!(warmup.degraded);
-        assert_eq!(warmup.diagnostics, vec!["swap_rate_baseline"]);
+        assert_eq!(warmup.diagnostics[0], "swap_rate_baseline");
+        assert!(
+            warmup
+                .diagnostics
+                .contains(&format!("swap_total_bytes={}", 2 * 1024 * 1024 * 1024u64))
+        );
+        assert!(
+            warmup
+                .diagnostics
+                .contains(&format!("swap_free_bytes={}", 2 * 1024 * 1024 * 1024u64))
+        );
+        assert!(
+            warmup
+                .diagnostics
+                .contains(&"swapout_bytes_per_sec=unknown".to_owned())
+        );
+        assert!(
+            warmup
+                .diagnostics
+                .contains(&"recovery_state=open".to_owned())
+        );
 
         let reading = monitor.read(1000);
         assert!(!reading.degraded);
-        assert!(reading.diagnostics.is_empty());
+        let expected_total = 2 * 1024 * MIB;
+        assert!(
+            reading
+                .diagnostics
+                .contains(&format!("swap_total_bytes={expected_total}"))
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&format!("swap_free_bytes={expected_total}"))
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"swapout_bytes_per_sec=0".to_owned())
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"psi_full_avg10=0.00%".to_owned())
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"pressure_reason=calm".to_owned())
+        );
+        assert!(reading.diagnostics.iter().any(|line| {
+            line.starts_with("pressure_thresholds=")
+                && line.contains("psi_close=1.00%")
+                && line.contains("psi_recover=0.50%")
+                && line.contains("swap_close=8MiB/s")
+                && line.contains("swap_recover=1MiB/s")
+                && line.contains("close_hold=5000ms")
+                && line.contains("recover_hold=30000ms")
+                && line.contains(&format!("swap_floor_bytes={}", 1024 * MIB))
+        }));
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"recovery_state=open".to_owned())
+        );
         let sample = reading.sample.expect("valid sample");
         assert_eq!(sample.measured_ms, 1000);
         assert_eq!(sample.total, 11671 * MIB);
@@ -975,7 +1181,12 @@ mod tests {
         let reset = monitor.read(2000);
         assert!(reset.sample.is_none());
         assert!(reset.degraded);
-        assert_eq!(reset.diagnostics, vec!["swap_counter_reset"]);
+        assert_eq!(reset.diagnostics[0], "swap_counter_reset");
+        assert!(
+            reset
+                .diagnostics
+                .contains(&"swapout_bytes_per_sec=unknown".to_owned())
+        );
 
         fixture.write_pswpout(50 + 1024);
         let recovered = monitor.read(3000);
@@ -993,7 +1204,7 @@ mod tests {
         fixture.write_pswpout(5);
         let reset = monitor.read(7000);
         assert!(reset.sample.is_none());
-        assert_eq!(reset.diagnostics, vec!["swap_counter_reset"]);
+        assert_eq!(reset.diagnostics[0], "swap_counter_reset");
 
         let after_reset = monitor.read(8000);
         let sample = after_reset.sample.expect("valid after reset");
@@ -1007,10 +1218,10 @@ mod tests {
         assert!(monitor.read(1000).sample.is_none());
         let regressed = monitor.read(999);
         assert!(regressed.sample.is_none());
-        assert_eq!(regressed.diagnostics, vec!["clock_non_monotonic"]);
+        assert_eq!(regressed.diagnostics[0], "clock_non_monotonic");
         let same = monitor.read(1000);
         assert!(same.sample.is_none());
-        assert_eq!(same.diagnostics, vec!["clock_not_advancing"]);
+        assert_eq!(same.diagnostics[0], "clock_not_advancing");
         assert!(monitor.read(2000).sample.is_some());
     }
 
@@ -1023,10 +1234,70 @@ mod tests {
             let reading = monitor.read(1000);
             assert!(reading.sample.is_none(), "expected failure for {code}");
             assert!(reading.degraded);
-            assert_eq!(reading.diagnostics, vec![code]);
+            assert_eq!(reading.diagnostics[0], code);
+            assert!(
+                reading
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.starts_with("swap_total_bytes="))
+            );
+            assert!(
+                reading
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.starts_with("swap_free_bytes="))
+            );
+            assert!(
+                reading
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.starts_with("swapout_bytes_per_sec="))
+            );
+            assert!(
+                reading
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.starts_with("pressure_reason="))
+            );
+            assert!(
+                reading
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.starts_with("pressure_thresholds="))
+            );
+            assert!(
+                reading
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.starts_with("recovery_state="))
+            );
         }
 
         check(|f| f.remove("/proc/meminfo"), "meminfo_unreadable");
+        let fixture = Fixture::new();
+        fixture.remove("/proc/meminfo");
+        let reading = fixture.monitor(0).read(1000);
+        assert_eq!(reading.diagnostics[0], "meminfo_unreadable");
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"swap_total_bytes=unknown".to_owned())
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"swap_free_bytes=unknown".to_owned())
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"swapout_bytes_per_sec=unknown".to_owned())
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"psi_full_avg10=unknown".to_owned())
+        );
         check(
             |f| {
                 f.write(
@@ -1222,7 +1493,22 @@ mod tests {
         let reading = monitor.read(1000);
         assert!(reading.sample.is_none());
         assert!(reading.degraded);
-        assert_eq!(reading.diagnostics, vec!["page_size_unavailable"]);
+        assert_eq!(reading.diagnostics[0], "page_size_unavailable");
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"swap_total_bytes=unknown".to_owned())
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"swap_free_bytes=unknown".to_owned())
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"swapout_bytes_per_sec=unknown".to_owned())
+        );
     }
 
     #[test]
@@ -1257,7 +1543,7 @@ mod tests {
         let mut monitor = fixture.monitor(0);
         let reading = monitor.read(1000);
         assert!(reading.sample.is_none());
-        assert_eq!(reading.diagnostics, vec!["cgroup_current_unreadable"]);
+        assert_eq!(reading.diagnostics[0], "cgroup_current_unreadable");
     }
 
     #[test]
@@ -1273,7 +1559,7 @@ mod tests {
         fixture.remove("/sys/fs/cgroup/memory.high");
         let reading = fixture.monitor(0).read(1000);
         assert!(reading.sample.is_none());
-        assert_eq!(reading.diagnostics, vec!["cgroup_current_unreadable"]);
+        assert_eq!(reading.diagnostics[0], "cgroup_current_unreadable");
 
         let fixture = Fixture::new();
         fixture.remove("/sys/fs/cgroup/memory.current");
@@ -1282,7 +1568,7 @@ mod tests {
         fixture.remove("/sys/fs/cgroup/user.slice/test.scope/memory.max");
         let reading = fixture.monitor(0).read(1000);
         assert!(reading.sample.is_none());
-        assert_eq!(reading.diagnostics, vec!["cgroup_max_unreadable"]);
+        assert_eq!(reading.diagnostics[0], "cgroup_max_unreadable");
     }
 
     #[test]
@@ -1326,5 +1612,243 @@ mod tests {
         // and is still satisfied across another idle gap to t=38000.
         assert!(monitor.read(8000).sample.unwrap().pressure_closed);
         assert!(!monitor.read(38000).sample.unwrap().pressure_closed);
+    }
+
+    #[test]
+    fn swap_floor_boundary_is_strict_and_configured_swap_is_required() {
+        let fixture = Fixture::new();
+        fixture.write_meminfo(11671 * 1024, 8394 * 1024, 2 * 1024, 1024);
+        let mut monitor = fixture.monitor(MIB);
+        assert!(monitor.read(0).sample.is_none());
+        let reading = monitor.read(1000);
+        assert!(!reading.sample.unwrap().pressure_closed);
+        assert!(
+            reading
+                .diagnostics
+                .contains(&format!("swap_free_bytes={MIB}"))
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"pressure_reason=calm".to_owned())
+        );
+
+        // One byte below the floor is enough to close immediately.
+        let fixture = Fixture::new();
+        fixture.write_meminfo(11671 * 1024, 8394 * 1024, 2 * 1024, 1024);
+        let mut monitor = fixture.monitor(MIB + 1);
+        assert!(monitor.read(0).sample.is_none());
+        let reading = monitor.read(1000);
+        assert!(reading.sample.unwrap().pressure_closed);
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"pressure_reason=swap_floor_breached".to_owned())
+        );
+        assert!(
+            reading
+                .diagnostics
+                .contains(&"recovery_state=closed".to_owned())
+        );
+        assert!(reading.diagnostics.iter().any(|line| {
+            line.starts_with("pressure_thresholds=")
+                && line.contains(&format!("swap_floor_bytes={}", MIB + 1))
+        }));
+
+        // Hosts without configured swap never apply the floor.
+        let fixture = Fixture::new();
+        fixture.write_meminfo(11671 * 1024, 8394 * 1024, 0, 0);
+        let mut monitor = fixture.monitor(MIB);
+        assert!(monitor.read(0).sample.is_none());
+        assert!(!monitor.read(1000).sample.unwrap().pressure_closed);
+    }
+
+    #[test]
+    fn failed_reading_interrupts_calm_recovery_and_restarts_full_window() {
+        let fixture = Fixture::new();
+        let mut monitor = fixture.monitor(0);
+        assert!(monitor.read(0).sample.is_none());
+
+        fixture.write_psi("2.00");
+        let closed = monitor.read(1000);
+        assert!(closed.sample.unwrap().pressure_closed);
+        assert!(
+            closed
+                .diagnostics
+                .contains(&"pressure_reason=psi_full_avg10_close".to_owned())
+        );
+
+        fixture.write_psi("0.00");
+        let calm_start = monitor.read(2000);
+        assert!(calm_start.sample.unwrap().pressure_closed);
+        assert!(
+            calm_start
+                .diagnostics
+                .contains(&"pressure_reason=calm_recovery_pending".to_owned())
+        );
+        assert!(
+            calm_start
+                .diagnostics
+                .contains(&"recovery_state=closed_calm_pending(0/30000ms)".to_owned())
+        );
+        let progress = monitor.read(17000);
+        assert!(progress.sample.unwrap().pressure_closed);
+        assert!(
+            progress
+                .diagnostics
+                .contains(&"recovery_state=closed_calm_pending(15000/30000ms)".to_owned())
+        );
+
+        // Missing evidence at t=20000 must break the calm window even though
+        // more than 30 seconds elapse before the next valid sample.
+        fixture.remove("/proc/pressure/memory");
+        let failed = monitor.read(20000);
+        assert!(failed.sample.is_none());
+        assert_eq!(failed.diagnostics[0], "psi_unreadable");
+        assert!(
+            failed
+                .diagnostics
+                .contains(&"recovery_state=closed".to_owned())
+        );
+        assert!(
+            failed
+                .diagnostics
+                .contains(&"pressure_reason=closed_measurement_unavailable".to_owned())
+        );
+
+        fixture.write_psi("0.00");
+        let restarted = monitor.read(32000);
+        assert!(restarted.sample.unwrap().pressure_closed);
+        assert!(
+            restarted
+                .diagnostics
+                .contains(&"recovery_state=closed_calm_pending(0/30000ms)".to_owned())
+        );
+        assert!(monitor.read(61999).sample.unwrap().pressure_closed);
+        assert!(!monitor.read(62000).sample.unwrap().pressure_closed);
+    }
+
+    #[test]
+    fn failed_reading_clears_pending_swap_close_window() {
+        let fixture = Fixture::new();
+        let mut monitor = fixture.monitor(0);
+        assert!(monitor.read(0).sample.is_none());
+
+        fixture.write_pswpout(1000 + 2048);
+        let pending = monitor.read(1000);
+        assert!(!pending.sample.unwrap().pressure_closed);
+        assert!(
+            pending
+                .diagnostics
+                .contains(&"recovery_state=open_high_swap_pending(0/5000ms)".to_owned())
+        );
+        assert!(
+            pending
+                .diagnostics
+                .contains(&"pressure_reason=swapout_rate_close_pending".to_owned())
+        );
+
+        fixture.write_pswpout(1000 + 2048 * 4);
+        let still_pending = monitor.read(4000);
+        assert!(!still_pending.sample.unwrap().pressure_closed);
+        assert!(
+            still_pending
+                .diagnostics
+                .contains(&"recovery_state=open_high_swap_pending(3000/5000ms)".to_owned())
+        );
+
+        fixture.remove("/proc/pressure/memory");
+        let failed = monitor.read(5000);
+        assert!(failed.sample.is_none());
+        assert_eq!(failed.diagnostics[0], "psi_unreadable");
+        assert!(
+            failed
+                .diagnostics
+                .contains(&"recovery_state=open".to_owned())
+        );
+
+        fixture.write(
+            "/proc/pressure/memory",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        );
+        fixture.write_pswpout(1000 + 2048 * 6);
+        let restarted = monitor.read(6000);
+        assert!(!restarted.sample.unwrap().pressure_closed);
+        assert!(
+            restarted
+                .diagnostics
+                .contains(&"recovery_state=open_high_swap_pending(0/5000ms)".to_owned())
+        );
+
+        fixture.write_pswpout(1000 + 2048 * 10);
+        let at_4000 = monitor.read(10000);
+        assert!(!at_4000.sample.unwrap().pressure_closed);
+        assert!(
+            at_4000
+                .diagnostics
+                .contains(&"recovery_state=open_high_swap_pending(4000/5000ms)".to_owned())
+        );
+
+        fixture.write_pswpout(1000 + 2048 * 11);
+        let closed = monitor.read(11000);
+        assert!(closed.sample.unwrap().pressure_closed);
+        assert!(
+            closed
+                .diagnostics
+                .contains(&"pressure_reason=swapout_rate_close".to_owned())
+        );
+        assert!(
+            closed
+                .diagnostics
+                .contains(&"recovery_state=closed".to_owned())
+        );
+    }
+
+    #[test]
+    fn exact_one_mib_swap_rate_does_not_recover_until_strictly_below() {
+        let fixture = Fixture::new();
+        let mut monitor = fixture.monitor(0);
+        assert!(monitor.read(0).sample.is_none());
+
+        fixture.write_psi("2.00");
+        assert!(monitor.read(1000).sample.unwrap().pressure_closed);
+
+        // 256 pages * 4096 bytes per second is exactly 1 MiB/s.
+        fixture.write_psi("0.00");
+        fixture.write_pswpout(1000 + 256);
+        let boundary = monitor.read(2000);
+        assert!(boundary.sample.unwrap().pressure_closed);
+        assert!(
+            boundary
+                .diagnostics
+                .contains(&"swapout_bytes_per_sec=1048576".to_owned())
+        );
+        assert!(
+            boundary
+                .diagnostics
+                .contains(&"recovery_state=closed".to_owned())
+        );
+        assert!(
+            boundary
+                .diagnostics
+                .contains(&"pressure_reason=waiting_swapout_below_recovery".to_owned())
+        );
+
+        // One page fewer over the next second is strictly below 1 MiB/s.
+        fixture.write_pswpout(1000 + 256 + 255);
+        let calm_start = monitor.read(3000);
+        assert!(calm_start.sample.unwrap().pressure_closed);
+        assert!(
+            calm_start
+                .diagnostics
+                .contains(&"pressure_reason=calm_recovery_pending".to_owned())
+        );
+        assert!(
+            calm_start
+                .diagnostics
+                .contains(&"recovery_state=closed_calm_pending(0/30000ms)".to_owned())
+        );
+        assert!(monitor.read(32999).sample.unwrap().pressure_closed);
+        assert!(!monitor.read(33000).sample.unwrap().pressure_closed);
     }
 }

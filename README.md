@@ -8,9 +8,13 @@ See [agent integrations](docs/INTEGRATIONS.md) for Herdr, Orca, MCP and SSH, and
 
 Each execution host owns its queue. A Mac running Herdr schedules its own builds. A Linux VPS schedules its own builds. An SSH client can inspect the remote queue without reserving local RAM. Editing and ordinary shell work stay independent.
 
+## Start a Herdr agent with build coverage
+
+With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.6.0 development branch.
+
 ## Watch the queue
 
-Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live readings. The pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. The adjacent label and diagnostics remain available without color. Small terminals prioritize queue details. Use `d` for diagnostics and `?` for help.
+Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live readings. The pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. The adjacent label and diagnostics remain available without color. Small terminals prioritize queue details. Use `e` for observed external builds and agent PATH coverage, `d` for diagnostics and `?` for help.
 
 **Coming from Esclusa?** Follow the [transition guide](docs/OPERATIONS.md#transition-from-esclusa) before installing. Puffkip refuses to start a second queue when it detects legacy state or service definitions.
 

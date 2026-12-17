@@ -18,6 +18,8 @@ Start each round from the previous accepted milestone. Record tests, platform, e
 
 - [x] **R10 · Public release installation.** Pin the bootstrap to the packaged version and gate public releases on manual dispatch, exact tags and verified assets.
 
+- [x] **R14 · Herdr coverage and pressure diagnostics.** Launch new agents with verified shims, distinguish external build trees from managed work and show observed coverage and swap recovery in doctor and the dashboard.
+
 For each Rust milestone run formatting, Clippy with warnings denied and the workspace tests. Use platform CI for native coverage. Distinguish skipped tests and pending CI from passing results.
 
 ## R0 evidence
@@ -109,3 +111,11 @@ The 0.6.0 development build resolves stable releases, stages verified artifacts 
 Local macOS acceptance passed strict Clippy and 353 regular tests. A separate bounded run completed 100 CLI jobs with at most eight clients in 13.52 seconds. Temporary homes and simulated downloaders and service managers exercised pinned checksums, stable-version skips, one failed startup followed by restoration, busy waiting, a mismatched manager PID, both admission states, schedule removal and rollback to a real 0.5.0 executable.
 
 Independent macOS QA also confirmed an anonymous GitHub check, a synthetic newer build in a home with spaces, notify to apply transitions, busy skips, a bare update, startup failure recovery and rollback to 0.5.0. No production timer or service was changed by the implementation tests.
+
+## R14 acceptance
+
+Independent Linux ARM64 QA used a disposable container, emulated x86-64 Herdr Core 0.1.23 and synthetic Node tools. Core started without the shim directory in PATH. An unwrapped agent showed missing coverage and one attributed TypeScript tree. An initial false positive came from the supervising shim's argv. After filtering by executable identity, both `pnpm exec tsc -b` and `pnpm typecheck` produced one reservation each and no external alert. A mixed run reported just the unwrapped tree. Three simultaneous launches with synthetic 320 MiB requests showed three covered agents, one running job, two waiting jobs and zero external builds. All three exited successfully.
+
+On macOS arm64, formatting, strict Clippy and 387 regular Rust tests passed. A separate bounded run finished 100 CLI jobs with at most eight clients in 14.25 seconds. The local Herdr fixture used an old PATH, synthetic agents and actual Puffkip shims. Six builds yielded six reservations. Native executable identity and synthetic procfs tests distinguish wrappers from tools with identical arguments. Five demo PTY sessions covered 80, 100, 104 and 120 columns, including monochrome at 80. Render tests check swap in both the main and agent views at 80×24 and 100×28. The coordinator serialized Cargo under the installed scheduler with an isolated PATH, one build job and 1536 MiB incremental reservations. Workers ran no builds.
+
+Pressure tests cover interrupted recovery, strict boundaries and missing measurements without inducing real pressure. macOS argument parsing used fixtures and the executable identity check inspected the test process only. Live third-party agents and existing sessions were outside local acceptance. No scheduler policy thresholds changed.

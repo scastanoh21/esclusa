@@ -47,6 +47,7 @@ pub enum Request {
         ticket: u64,
         code: i32,
     },
+    ProcessRoots,
     Status,
     Doctor,
     Plan {
@@ -94,6 +95,7 @@ pub struct Response {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
+    ProcessRoots(Vec<crate::identity::Identity>),
     Read(serde_json::Value),
     Reuse {
         parent: Job,

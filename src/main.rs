@@ -23,6 +23,9 @@ enum Action {
     /// Inspect or manage local client connections and optional guidance.
     #[command(subcommand)]
     Integrations(integrations::Command),
+    /// Start a local agent with verified build shims in Herdr Core.
+    #[command(subcommand)]
+    Herdr(puffkip::herdr::Command),
     /// Manage PATH shims or run a command with them.
     #[command(subcommand)]
     Shims(integrations::ShimCommand),
@@ -144,6 +147,7 @@ fn run() -> io::Result<i32> {
         puffkip::legacy::check()?;
     }
     match cli.command {
+        Action::Herdr(command) => puffkip::herdr::execute(command, cli.json),
         Action::Install { digest } => distribution::install(&digest),
         Action::Update(opts) => distribution::update(opts, cli.json, false),
         Action::Updates(cmd) => puffkip::schedule::execute(cmd, cli.json),
@@ -267,7 +271,27 @@ fn status_query(request: puffkip::protocol::Request) -> io::Result<puffkip::prot
     socket.set_read_timeout(limit)?;
     socket.set_write_timeout(limit)?;
     puffkip::ipc::send(&mut socket, &request)?;
-    puffkip::ipc::receive(&mut socket)
+    let mut response: puffkip::protocol::Response = puffkip::ipc::receive(&mut socket)?;
+    if matches!(request, puffkip::protocol::Request::Doctor)
+        && let puffkip::protocol::Reply::Doctor { diagnostics, .. } = &mut response.result
+    {
+        diagnostics.push(format!("cli_version={}", puffkip::brand::VERSION));
+        let supported = diagnostics.iter().any(|d| d == "process_roots=v1");
+        diagnostics.extend(puffkip::observation::report(|| {
+            if !supported {
+                return None;
+            }
+            let r = status_query(puffkip::protocol::Request::ProcessRoots).ok()?;
+            if r.host != response.host {
+                return None;
+            }
+            match r.result {
+                puffkip::protocol::Reply::ProcessRoots(roots) => Some(roots),
+                _ => None,
+            }
+        }));
+    }
+    Ok(response)
 }
 
 fn offline(error: &io::Error) -> bool {
@@ -303,7 +327,17 @@ fn guard_service_change() -> io::Result<()> {
 fn doctor(json: bool) -> io::Result<i32> {
     use puffkip::protocol::Request;
     let mut coverage = integrations::diagnostics()
-        .unwrap_or_else(|e| vec![format!("Integration check failed · {e}")]);
+        .unwrap_or_else(|_| vec!["Integration check unavailable".to_owned()]);
+    for line in &mut coverage {
+        if line.contains('/') {
+            *line = if line.contains("chmod go-w") {
+                "Check directory permissions with integrations list before using chmod go-w".into()
+            } else {
+                "Integration path unavailable · inspect integrations list locally".into()
+            };
+        }
+    }
+    coverage.dedup();
     coverage.extend(distribution::notice());
     match status_query(Request::Doctor) {
         Ok(mut response) => {

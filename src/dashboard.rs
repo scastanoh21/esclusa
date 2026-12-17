@@ -318,6 +318,179 @@ struct DoctorView {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProcessScan {
+    Complete,
+    Partial,
+    #[default]
+    Unknown,
+}
+
+impl ProcessScan {
+    fn parse(value: &str) -> Self {
+        match value.trim() {
+            "complete" => Self::Complete,
+            "partial" => Self::Partial,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AgentInfo {
+    name: String,
+    path: String,
+    herdr: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExternalBuildInfo {
+    name: String,
+    rss_bytes: Option<u64>,
+    agent: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DiagnosticView {
+    daemon_version: Option<String>,
+    swap_total_bytes: Option<u64>,
+    swap_free_bytes: Option<u64>,
+    swapout_bytes_per_sec: Option<u64>,
+    external_builds: Option<u64>,
+    process_scan: ProcessScan,
+    agents: Vec<AgentInfo>,
+    externals: Vec<ExternalBuildInfo>,
+}
+
+fn parse_u64_unknown(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() || value == "unknown" {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+fn parse_agent_line(line: &str) -> Option<AgentInfo> {
+    let mut name = None;
+    let mut path = None;
+    let mut herdr = None;
+    for token in line.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "agent" => name = Some(value.to_owned()),
+            "path" => path = Some(value.to_owned()),
+            "herdr" => herdr = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    let name = name?;
+    Some(AgentInfo {
+        name,
+        path: path.unwrap_or_else(|| "unknown".to_owned()),
+        herdr: herdr.unwrap_or_else(|| "unknown".to_owned()),
+    })
+}
+
+fn parse_external_line(line: &str) -> Option<ExternalBuildInfo> {
+    let mut name = None;
+    let mut rss_bytes = None;
+    let mut agent = None;
+    for token in line.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "external" if !value.is_empty() => name = Some(value.to_owned()),
+            "rss_bytes" => rss_bytes = parse_u64_unknown(value),
+            "agent" if !value.is_empty() => agent = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    let name = name?;
+    Some(ExternalBuildInfo {
+        name,
+        rss_bytes,
+        agent: agent.unwrap_or_else(|| "unknown".to_owned()),
+    })
+}
+
+impl DiagnosticView {
+    fn parse(diagnostics: &[String]) -> Self {
+        let mut view = Self::default();
+        for raw in diagnostics {
+            let line = raw.trim();
+            if let Some(value) = line.strip_prefix("daemon_version=") {
+                let value = value.trim();
+                if !value.is_empty() && value != "unknown" {
+                    view.daemon_version = Some(value.to_owned());
+                }
+            } else if let Some(value) = line.strip_prefix("swap_total_bytes=") {
+                view.swap_total_bytes = parse_u64_unknown(value);
+            } else if let Some(value) = line.strip_prefix("swap_free_bytes=") {
+                view.swap_free_bytes = parse_u64_unknown(value);
+            } else if let Some(value) = line.strip_prefix("swapout_bytes_per_sec=") {
+                view.swapout_bytes_per_sec = parse_u64_unknown(value);
+            } else if let Some(value) = line.strip_prefix("external_builds=") {
+                view.external_builds = parse_u64_unknown(value);
+            } else if let Some(value) = line.strip_prefix("process_scan=") {
+                view.process_scan = ProcessScan::parse(value);
+            } else if line.starts_with("agent=")
+                && let Some(agent) = parse_agent_line(line)
+            {
+                view.agents.push(agent);
+            } else if line.starts_with("external=")
+                && let Some(build) = parse_external_line(line)
+            {
+                view.externals.push(build);
+            }
+        }
+        view
+    }
+
+    fn daemon_version_label(&self) -> &str {
+        self.daemon_version.as_deref().unwrap_or("unknown")
+    }
+
+    fn version_mismatch(&self) -> bool {
+        self.daemon_version
+            .as_deref()
+            .is_some_and(|version| version != crate::brand::VERSION)
+    }
+
+    fn external_count_label(&self) -> String {
+        match self.external_builds {
+            Some(count) => count.to_string(),
+            None => "unknown".to_owned(),
+        }
+    }
+
+    fn has_external_builds(&self) -> bool {
+        self.external_builds.is_some_and(|count| count > 0) || !self.externals.is_empty()
+    }
+
+    fn warning_external_count(&self) -> Option<u64> {
+        let listed = self.externals.len() as u64;
+        match self.external_builds {
+            Some(count) if count > 0 => Some(count.max(listed)),
+            Some(_) => (listed > 0).then_some(listed),
+            None => (listed > 0).then_some(listed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Metrics {
     available: Option<u64>,
     total_bytes: Option<u64>,
@@ -385,6 +558,7 @@ struct App {
     pinned_host: Option<String>,
     status: Option<StatusView>,
     doctor: Option<DoctorView>,
+    diagnostic_view: DiagnosticView,
     metrics: Metrics,
     history: VecDeque<SamplePoint>,
     selected: Option<usize>,
@@ -407,6 +581,9 @@ struct App {
     integrations_error: bool,
     integrations_scroll: u16,
     integrations_max_scroll: u16,
+    agents: bool,
+    agents_scroll: u16,
+    agents_max_scroll: u16,
     quit: bool,
 }
 
@@ -419,6 +596,7 @@ impl App {
             pinned_host: None,
             status: None,
             doctor: None,
+            diagnostic_view: DiagnosticView::default(),
             metrics: Metrics::default(),
             history: VecDeque::new(),
             selected: None,
@@ -441,6 +619,9 @@ impl App {
             integrations_error: false,
             integrations_scroll: 0,
             integrations_max_scroll: 0,
+            agents: false,
+            agents_scroll: 0,
+            agents_max_scroll: 0,
             quit: false,
         }
     }
@@ -486,6 +667,7 @@ fn handle_key_with_coverage(
             app.help = !app.help;
             if app.help {
                 app.help_scroll = 0;
+                app.agents = false;
             }
             KeyOutcome::Unchanged
         }
@@ -493,7 +675,12 @@ fn handle_key_with_coverage(
             app.diagnostics = !app.diagnostics;
             if app.diagnostics {
                 app.diagnostics_scroll = 0;
+                app.agents = false;
             }
+            KeyOutcome::Unchanged
+        }
+        KeyCode::Char('e') | KeyCode::Char('E') if !ctrl => {
+            toggle_agents(app);
             KeyOutcome::Unchanged
         }
         KeyCode::Char('i') | KeyCode::Char('I') if !ctrl => {
@@ -516,6 +703,19 @@ fn handle_key_with_coverage(
     }
 }
 
+fn toggle_agents(app: &mut App) {
+    if app.agents {
+        app.agents = false;
+        return;
+    }
+    app.help = false;
+    app.diagnostics = false;
+    app.integrations = false;
+    app.agents_scroll = 0;
+    app.agents_max_scroll = 0;
+    app.agents = true;
+}
+
 fn toggle_integrations(app: &mut App, coverage: impl FnOnce() -> io::Result<Vec<String>>) {
     if app.integrations {
         app.integrations = false;
@@ -523,6 +723,7 @@ fn toggle_integrations(app: &mut App, coverage: impl FnOnce() -> io::Result<Vec<
     }
     app.help = false;
     app.diagnostics = false;
+    app.agents = false;
     app.integrations_scroll = 0;
     app.integrations_max_scroll = 0;
     app.integrations_error = false;
@@ -602,6 +803,11 @@ fn scroll_details(app: &mut App, delta: i32) {
         app.integrations_scroll = requested.min(i32::from(app.integrations_max_scroll)) as u16;
         return;
     }
+    if app.agents {
+        let requested = (i32::from(app.agents_scroll) + delta).max(0);
+        app.agents_scroll = requested.min(i32::from(app.agents_max_scroll)) as u16;
+        return;
+    }
     let requested = (i32::from(app.detail_scroll) + delta).max(0);
     app.detail_scroll = requested.min(i32::from(app.detail_max_scroll)) as u16;
 }
@@ -658,6 +864,7 @@ fn refresh(
         None => (None, None),
     };
     let metrics = Metrics::from_diagnostics(available, &diagnostics);
+    let diagnostic_view = DiagnosticView::parse(&diagnostics);
 
     if app.pinned_host.is_none() {
         app.pinned_host = Some(expected_host);
@@ -675,6 +882,7 @@ fn refresh(
         diagnostics,
         available,
     });
+    app.diagnostic_view = diagnostic_view;
     app.metrics = metrics;
     record_sample(app, metrics);
     app.selected = selected;
@@ -901,6 +1109,41 @@ fn demo_frame(scene: usize) -> DemoFrame {
     ));
     diagnostics.push(format!("sample_ms={sample_ms}"));
     diagnostics.push("sample_age=12 ms".into());
+    let external_count: u64 = match scene {
+        2 => 2,
+        0 | 1 | 3 => 1,
+        _ => 0,
+    };
+    let swap_total = 4096 * MIB;
+    let swap_free = 4096u64
+        .saturating_sub(512 + scene as u64 * 64)
+        .saturating_mul(MIB);
+    let swap_rate = if pressure_closed {
+        0
+    } else {
+        scene as u64 * 4096
+    };
+    diagnostics.push(format!("daemon_version={}", crate::brand::VERSION));
+    diagnostics.push(format!("swap_total_bytes={swap_total}"));
+    diagnostics.push(format!("swap_free_bytes={swap_free}"));
+    diagnostics.push(format!("swapout_bytes_per_sec={swap_rate}"));
+    diagnostics.push(format!("external_builds={external_count}"));
+    diagnostics.push(format!(
+        "process_scan={}",
+        if scene == 2 { "partial" } else { "complete" }
+    ));
+    diagnostics.push("agent=claude path=covered herdr=yes".into());
+    diagnostics.push("agent=codex path=partial herdr=unknown".into());
+    diagnostics.push("agent=opencode path=unknown herdr=no".into());
+    if external_count >= 1 {
+        diagnostics.push(format!("external=tsc rss_bytes={} agent=claude", 312 * MIB));
+    }
+    if external_count >= 2 {
+        diagnostics.push(format!(
+            "external=vitest rss_bytes={} agent=codex",
+            256 * MIB
+        ));
+    }
     DemoFrame {
         host: DEMO_HOST.to_owned(),
         draining: scene == 4,
@@ -993,6 +1236,7 @@ impl DemoSource {
             diagnostics: frame.diagnostics.clone(),
             available: Some(frame.available_bytes),
         });
+        app.diagnostic_view = DiagnosticView::parse(&frame.diagnostics);
         app.metrics = metrics;
         app.history.clear();
         for point in &frame.history {
@@ -1161,6 +1405,10 @@ fn render_body(frame: &mut ratatui::Frame<'_>, app: &mut App, body_area: Rect) {
         render_integrations(frame, app, body_area);
         return;
     }
+    if app.agents {
+        render_agents(frame, app, body_area);
+        return;
+    }
     if body_area.width >= 76 && body_area.height >= 8 {
         let left_w = ((u32::from(body_area.width) * 42) / 100) as u16;
         let left_w = left_w.clamp(40, body_area.width.saturating_sub(36));
@@ -1242,7 +1490,11 @@ fn right_badges(theme: Theme, demo: bool, kind: RightKind) -> Vec<Span<'static>>
     spans
 }
 
-fn brand_spans(theme: Theme, tagline: bool) -> (Vec<Span<'static>>, usize) {
+fn daemon_version_text(app: &App) -> String {
+    app.diagnostic_view.daemon_version_label().to_owned()
+}
+
+fn brand_spans(theme: Theme, tagline: bool, daemon: &str) -> (Vec<Span<'static>>, usize) {
     let mut spans = vec![Span::raw(" ")];
     for (index, symbol) in SIGNATURE.iter().enumerate() {
         let style = match index {
@@ -1252,14 +1504,25 @@ fn brand_spans(theme: Theme, tagline: bool) -> (Vec<Span<'static>>, usize) {
         let text = symbol.to_string();
         spans.push(Span::styled(text, style));
     }
-    spans.push(Span::raw("  "));
+    spans.push(Span::raw(" "));
     let name = crate::brand::NAME.to_owned();
     spans.push(Span::styled(name, theme.text_bold()));
+    spans.push(Span::styled(
+        format!(" {}", crate::brand::VERSION),
+        theme.cyan_bold(),
+    ));
     if tagline {
         spans.push(Span::styled(" · ".to_owned(), theme.slate()));
         let text = "control room".to_owned();
         spans.push(Span::styled(text, theme.muted()));
     }
+    spans.push(Span::styled(" · daemon ".to_owned(), theme.slate()));
+    let daemon_style = if daemon != "unknown" && daemon != crate::brand::VERSION {
+        theme.amber_bold()
+    } else {
+        theme.text()
+    };
+    spans.push(Span::styled(daemon.to_owned(), daemon_style));
     let len = spans.iter().map(Span::width).sum();
     (spans, len)
 }
@@ -1271,7 +1534,8 @@ fn try_brand_line(
     kind: RightKind,
 ) -> Option<Line<'static>> {
     let theme = app.theme;
-    let (mut spans, left_len) = brand_spans(theme, tagline);
+    let daemon = daemon_version_text(app);
+    let (mut spans, left_len) = brand_spans(theme, tagline, &daemon);
     let badges = right_badges(theme, app.demo, kind);
     let right_len: usize = badges.iter().map(Span::width).sum();
     let separator = if right_len > 0 { 2 } else { 0 };
@@ -1305,8 +1569,32 @@ fn header_brand_line(app: &App, width: u16) -> Line<'static> {
     if let Some(line) = try_brand_line(app, width, false, RightKind::Full) {
         return line;
     }
-    let (spans, _) = brand_spans(app.theme, false);
+    let daemon = daemon_version_text(app);
+    let (spans, _) = brand_spans(app.theme, false, &daemon);
     Line::from(spans)
+}
+
+fn append_header_warnings(lines: &mut Vec<Line<'static>>, app: &App, width: usize) {
+    let theme = app.theme;
+    if let Some(count) = app.diagnostic_view.warning_external_count() {
+        let plural = if count == 1 { "" } else { "s" };
+        let text = format!(" ⚠ {count} external build{plural} detected · press e for details");
+        lines.push(Line::from(Span::styled(
+            fit_chars(&text, width),
+            theme.amber_bold(),
+        )));
+    }
+    if app.diagnostic_view.version_mismatch() {
+        let text = format!(
+            " ⚠ daemon version {} differs from CLI {}",
+            app.diagnostic_view.daemon_version_label(),
+            crate::brand::VERSION
+        );
+        lines.push(Line::from(Span::styled(
+            fit_chars(&text, width),
+            theme.amber_bold(),
+        )));
+    }
 }
 
 fn status_chip(
@@ -1386,6 +1674,7 @@ fn header_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         ]);
         if row.width() <= width_usize {
             lines.push(row);
+            append_header_details(&mut lines, app, width_usize);
             return lines;
         }
     }
@@ -1403,6 +1692,7 @@ fn header_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             spans.extend(chip_spans);
         }
         lines.push(Line::from(spans));
+        append_header_details(&mut lines, app, width_usize);
         return lines;
     }
     lines.push(Line::from(host_spans));
@@ -1430,6 +1720,7 @@ fn header_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     if !current.is_empty() {
         lines.push(Line::from(current));
     }
+    append_header_details(&mut lines, app, width_usize);
     lines
 }
 
@@ -1473,6 +1764,52 @@ fn format_gib(bytes: u64) -> String {
     let whole = cents / 100;
     let frac = cents % 100;
     format!("{whole}.{frac:02}")
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{} GiB", format_gib(bytes))
+    } else if bytes >= MIB {
+        format!("{} MiB", format_mib(bytes))
+    } else if bytes >= 1024 {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_rate(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_sec))
+}
+
+fn format_optional_bytes(value: Option<u64>) -> String {
+    value
+        .map(format_bytes)
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn format_optional_rate(value: Option<u64>) -> String {
+    value
+        .map(format_rate)
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn swap_summary(view: &DiagnosticView) -> String {
+    format!(
+        "total: {} · free: {} · swapout: {}",
+        format_optional_bytes(view.swap_total_bytes),
+        format_optional_bytes(view.swap_free_bytes),
+        format_optional_rate(view.swapout_bytes_per_sec)
+    )
+}
+
+fn append_header_details(lines: &mut Vec<Line<'static>>, app: &App, width: usize) {
+    let text = format!(" Swap {}", swap_summary(&app.diagnostic_view));
+    lines.push(Line::from(Span::styled(
+        fit_chars(&text, width),
+        app.theme.muted(),
+    )));
+    append_header_warnings(lines, app, width);
 }
 
 fn inset_h(rect: Rect, pad: u16) -> Rect {
@@ -1734,17 +2071,18 @@ fn pressure_history_line(
 fn footer_text(width: u16, demo: bool) -> String {
     let candidates: &[&str] = if demo {
         &[
-            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · d diagnostics · ? help · q quit · read-only",
-            "DEMO · synthetic · ↑↓/PgUp/PgDn · i integrations · d diagnostics · ? help · q quit · read-only",
-            "DEMO · synthetic · i integrations · d diagnostics · ? help · q quit · read-only",
-            "DEMO · i integrations · d diagnostics · ? help · q quit",
+            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
+            "DEMO · synthetic · ↑↓/PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
+            "DEMO · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
+            "DEMO · e agents · i integrations · d diagnostics · ? help · q quit",
         ]
     } else {
         &[
-            "↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · d diagnostics · ? help · q quit · read-only",
-            "↑↓ select · PgUp/PgDn scroll · i integrations · d diagnostics · ? help · q quit · read-only",
-            "↑↓ select · PgUp/PgDn · i integrations · d diagnostics · ? help · q quit · read-only",
-            "i integrations · d diagnostics · ? help · q quit",
+            "↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
+            "↑↓ select · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
+            "↑↓ · PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · q quit",
+            "↑↓ · PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · read-only",
+            "e agents · d diagnostics · ? help · q quit",
         ]
     };
     let width = usize::from(width);
@@ -1752,14 +2090,15 @@ fn footer_text(width: u16, demo: bool) -> String {
         .iter()
         .find(|candidate| candidate.chars().count() < width)
         .map(|candidate| format!(" {candidate}"))
-        .unwrap_or_else(|| " d diagnostics · ? help · q quit".to_owned())
+        .unwrap_or_else(|| " e agents · d diagnostics · ? help · q quit".to_owned())
 }
 
 fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let theme = app.theme;
     let bordered = area.width >= 12 && area.height >= 3;
     let inner = if bordered {
-        let (mut title, _) = brand_spans(theme, false);
+        let daemon = daemon_version_text(app);
+        let (mut title, _) = brand_spans(theme, false, &daemon);
         title.push(Span::styled(
             "  help & shortcuts ".to_owned(),
             theme.cyan_bold(),
@@ -1815,6 +2154,13 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             theme.text(),
         ),
     ]));
+    lines.push(Line::from(vec![
+        Span::styled("e".to_owned(), theme.cyan_bold()),
+        Span::styled(
+            "  agents & external builds (PATH coverage, Herdr, RSS; read-only)".to_owned(),
+            theme.text(),
+        ),
+    ]));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "STATUS LEGEND".to_owned(),
@@ -1857,6 +2203,15 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     lines.push(Line::from(
         "Blockers explain admission waits in plain language; the host margin is never overridden.",
     ));
+    lines.push(Line::from(
+        "CLI and daemon versions are shown in the brand line and diagnostics; a missing daemon_version reads unknown.",
+    ));
+    lines.push(Line::from(
+        "Swap total, free and swap-out rate come from doctor diagnostics, and unknown values stay unknown.",
+    ));
+    lines.push(Line::from(
+        "An amber warning appears on the main view when external builds are detected; press e for agent PATH coverage, Herdr status and per-build RSS.",
+    ));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "READ-ONLY & PRIVACY".to_owned(),
@@ -1867,6 +2222,9 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     ));
     lines.push(Line::from(
         "Only Status, Doctor and Why queries are sent. Host identity stays pinned; a different host closes the view.",
+    ));
+    lines.push(Line::from(
+        "The agents detail shows the latest doctor diagnostics only and sends no extra query.",
     ));
     lines.push(Line::from(
         "The integrations overview reads local coverage only when i is pressed; the demo uses synthetic status.",
@@ -2468,9 +2826,9 @@ fn render_tiny(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme;
     let mut lines = Vec::new();
     let brand_text = if app.demo {
-        "▂▄▆█ Puffkip DEMO".to_owned()
+        format!("▂▄▆█ {} {} DEMO", crate::brand::NAME, crate::brand::VERSION)
     } else {
-        "▂▄▆█ Puffkip".to_owned()
+        format!("▂▄▆█ {} {}", crate::brand::NAME, crate::brand::VERSION)
     };
     lines.push(Line::from(Span::styled(brand_text, theme.cyan_bold())));
     let host = app
@@ -2546,6 +2904,13 @@ fn render_tiny(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         };
         lines.push(Line::from(Span::styled(health.to_owned(), style)));
     }
+    if let Some(count) = app.diagnostic_view.warning_external_count() {
+        let plural = if count == 1 { "" } else { "s" };
+        lines.push(Line::from(Span::styled(
+            format!("⚠ {count} external build{plural}"),
+            theme.amber_bold(),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -2598,7 +2963,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
     render_selected_lines(app, &mut lines);
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "d diagnostics  ·  ? help".to_owned(),
+        "e agents · d diagnostics · ? help".to_owned(),
         theme.slate(),
     )));
     lines
@@ -2734,17 +3099,35 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
         "HOST & MEASUREMENTS".to_owned(),
         theme.mint_bold(),
     )));
+    let mut host_spans = Vec::new();
     if let Some(host) = app.pinned_host.as_deref() {
-        lines.push(Line::from(vec![
-            Span::styled("Host: ".to_owned(), theme.muted()),
-            Span::styled(host.to_owned(), theme.text()),
-        ]));
+        host_spans.push(Span::styled("Host: ".to_owned(), theme.muted()));
+        host_spans.push(Span::styled(host.to_owned(), theme.text()));
     } else {
-        lines.push(Line::from(Span::styled(
-            "Host: connecting".to_owned(),
-            theme.muted(),
-        )));
+        host_spans.push(Span::styled("Host: connecting".to_owned(), theme.muted()));
     }
+    host_spans.push(Span::styled("  ·  ".to_owned(), theme.slate()));
+    host_spans.push(Span::styled(
+        format!("CLI version: {}", crate::brand::VERSION),
+        theme.text(),
+    ));
+    host_spans.push(Span::styled("  ·  ".to_owned(), theme.slate()));
+    let daemon_version = app.diagnostic_view.daemon_version_label();
+    let daemon_text = if app.diagnostic_view.version_mismatch() {
+        format!(
+            "Daemon version: {daemon_version} (differs from CLI {})",
+            crate::brand::VERSION
+        )
+    } else {
+        format!("Daemon version: {daemon_version}")
+    };
+    let daemon_style = if app.diagnostic_view.version_mismatch() {
+        theme.amber_bold()
+    } else {
+        theme.text()
+    };
+    host_spans.push(Span::styled(daemon_text, daemon_style));
+    lines.push(Line::from(host_spans));
     match &app.doctor {
         Some(doctor) => {
             let degraded = if doctor.degraded { "yes" } else { "no" };
@@ -2753,25 +3136,34 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
             } else {
                 theme.mint_bold()
             };
-            lines.push(Line::from(Span::styled(
-                format!("Degraded: {degraded}"),
-                style,
-            )));
             let memory = match doctor.available {
                 Some(bytes) => format!("Memory available: {} MiB", format_mib(bytes)),
                 None => "Memory available: unknown".to_owned(),
             };
-            lines.push(Line::from(memory));
+            let mut first = vec![
+                Span::styled(format!("Degraded: {degraded}"), style),
+                Span::styled("  ·  ".to_owned(), theme.slate()),
+                Span::styled(memory, theme.text()),
+            ];
             if let Some(total) = app.metrics.total_bytes {
-                lines.push(Line::from(format!(
-                    "Total memory: {} MiB",
-                    format_mib(total)
-                )));
+                first.push(Span::styled("  ·  ".to_owned(), theme.slate()));
+                first.push(Span::styled(
+                    format!("Total memory: {} MiB", format_mib(total)),
+                    theme.text(),
+                ));
             }
+            lines.push(Line::from(first));
+            let mut second = Vec::new();
             if let Some(mib) = app.metrics.protected_mib {
-                lines.push(Line::from(format!("Protected margin: {mib} MiB")));
+                second.push(Span::styled(
+                    format!("Protected margin: {mib} MiB"),
+                    theme.text(),
+                ));
             }
             if let Some(closed) = app.metrics.pressure_closed {
+                if !second.is_empty() {
+                    second.push(Span::styled("  ·  ".to_owned(), theme.slate()));
+                }
                 let text = if closed {
                     "Pressure: closed"
                 } else {
@@ -2782,10 +3174,64 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
                 } else {
                     theme.mint_bold()
                 };
-                lines.push(Line::from(Span::styled(text.to_owned(), style)));
+                second.push(Span::styled(text.to_owned(), style));
             }
             if let Some(ms) = app.metrics.sample_age {
-                lines.push(Line::from(format!("Sample age: {ms} ms")));
+                if !second.is_empty() {
+                    second.push(Span::styled("  ·  ".to_owned(), theme.slate()));
+                }
+                second.push(Span::styled(format!("Sample age: {ms} ms"), theme.text()));
+            }
+            if !second.is_empty() {
+                lines.push(Line::from(second));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "SYSTEM & SWAP".to_owned(),
+                theme.mint_bold(),
+            )));
+            let scan = app.diagnostic_view.process_scan;
+            let scan_style = match scan {
+                ProcessScan::Complete => theme.mint(),
+                ProcessScan::Partial => theme.amber_bold(),
+                ProcessScan::Unknown => theme.muted(),
+            };
+            let external_style = if app.diagnostic_view.has_external_builds() {
+                theme.amber_bold()
+            } else {
+                theme.text()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("Process scan: {}", scan.label()), scan_style),
+                Span::styled("  ·  ".to_owned(), theme.slate()),
+                Span::styled(
+                    format!(
+                        "External builds: {}",
+                        app.diagnostic_view.external_count_label()
+                    ),
+                    external_style,
+                ),
+                Span::styled("  ·  ".to_owned(), theme.slate()),
+                Span::styled(
+                    format!(
+                        "Agents reported: {}   External entries: {}",
+                        app.diagnostic_view.agents.len(),
+                        app.diagnostic_view.externals.len()
+                    ),
+                    theme.text(),
+                ),
+            ]));
+            lines.push(Line::from(format!(
+                "Swap total: {}  ·  Swap free: {}  ·  Swap out: {}",
+                format_optional_bytes(app.diagnostic_view.swap_total_bytes),
+                format_optional_bytes(app.diagnostic_view.swap_free_bytes),
+                format_optional_rate(app.diagnostic_view.swapout_bytes_per_sec)
+            )));
+            if app.diagnostic_view.has_external_builds() {
+                lines.push(Line::from(Span::styled(
+                    "  ⚠ external builds detected — press e for details".to_owned(),
+                    theme.amber_bold(),
+                )));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -2820,6 +3266,184 @@ fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect)
         app.diagnostics_scroll = max_scroll;
     }
     let scroll = app.diagnostics_scroll;
+    let paragraph = paragraph.scroll((scroll, 0));
+    frame.render_widget(paragraph, content);
+}
+
+fn render_agents(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = app.theme;
+    let bordered = area.width >= 12 && area.height >= 3;
+    let inner = if bordered {
+        let mut title = vec![Span::styled(
+            " Agents & external builds ",
+            theme.cyan_bold(),
+        )];
+        if area.width >= 56 {
+            title.push(Span::styled("· doctor detail ", theme.muted()));
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.border())
+            .title(Line::from(title));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let content = inset_h(inner, 1);
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let mut lines = Vec::new();
+    {
+        let view = &app.diagnostic_view;
+        if app.demo {
+            lines.push(Line::from(Span::styled(
+                "DEMO · synthetic agents and external builds — not live process data".to_owned(),
+                theme.amber_bold(),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "From the latest doctor diagnostics. Read-only: no extra query or scan.".to_owned(),
+                theme.muted(),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "e close details  ·  PgUp/PgDn scroll  ·  ? help",
+            theme.slate(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "PROCESS & VERSIONS".to_owned(),
+            theme.mint_bold(),
+        )));
+        let scan = view.process_scan;
+        let scan_style = match scan {
+            ProcessScan::Complete => theme.mint(),
+            ProcessScan::Partial => theme.amber_bold(),
+            ProcessScan::Unknown => theme.muted(),
+        };
+        let external_style = if view.has_external_builds() {
+            theme.amber_bold()
+        } else {
+            theme.text()
+        };
+        lines.push(Line::from(vec![
+            Span::styled("Process scan: ".to_owned(), theme.muted()),
+            Span::styled(scan.label().to_owned(), scan_style),
+            Span::styled("  ·  External builds: ".to_owned(), theme.muted()),
+            Span::styled(view.external_count_label(), external_style),
+        ]));
+        let daemon_text = if view.version_mismatch() {
+            format!(
+                "CLI version: {}  ·  Daemon version: {} (differs from CLI)",
+                crate::brand::VERSION,
+                view.daemon_version_label()
+            )
+        } else {
+            format!(
+                "CLI version: {}  ·  Daemon version: {}",
+                crate::brand::VERSION,
+                view.daemon_version_label()
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            daemon_text,
+            if view.version_mismatch() {
+                theme.amber_bold()
+            } else {
+                theme.text()
+            },
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("Swap ".to_owned(), theme.muted()),
+            Span::styled(swap_summary(view), theme.text()),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "EXTERNAL BUILDS".to_owned(),
+            theme.mint_bold(),
+        )));
+        if view.externals.is_empty() {
+            let message = match view.external_builds {
+                Some(0) => "No external builds detected.",
+                Some(_) => "External builds detected; per-build details unavailable.",
+                None => "External build details unavailable.",
+            };
+            lines.push(Line::from(Span::styled(
+                message.to_owned(),
+                if view.has_external_builds() {
+                    theme.amber_bold()
+                } else {
+                    theme.muted()
+                },
+            )));
+        } else {
+            for build in &view.externals {
+                let rss = build
+                    .rss_bytes
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "unknown".to_owned());
+                lines.push(Line::from(vec![
+                    Span::styled("  • ".to_owned(), theme.amber()),
+                    Span::styled(build.name.clone(), theme.text_bold()),
+                    Span::styled("  ·  RSS ".to_owned(), theme.muted()),
+                    Span::styled(rss, theme.text()),
+                    Span::styled("  ·  agent ".to_owned(), theme.muted()),
+                    Span::styled(build.agent.clone(), theme.text()),
+                ]));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "AGENT PATH COVERAGE".to_owned(),
+            theme.mint_bold(),
+        )));
+        if view.agents.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No agent coverage reported.".to_owned(),
+                theme.muted(),
+            )));
+        } else {
+            for agent in &view.agents {
+                let path_style = if agent.path == "covered" {
+                    theme.mint()
+                } else {
+                    theme.amber()
+                };
+                let herdr_style = if agent.herdr == "yes" {
+                    theme.mint()
+                } else {
+                    theme.muted()
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  • ".to_owned(), theme.cyan()),
+                    Span::styled(agent.name.clone(), theme.text_bold()),
+                    Span::styled("  ·  ".to_owned(), theme.slate()),
+                    Span::styled("PATH ".to_owned(), theme.muted()),
+                    Span::styled(agent.path.clone(), path_style),
+                    Span::styled("  ·  herdr ".to_owned(), theme.muted()),
+                    Span::styled(agent.herdr.clone(), herdr_style),
+                ]));
+            }
+        }
+    }
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_rows = u16::try_from(paragraph.line_count(content.width)).unwrap_or(u16::MAX);
+    let visible = content.height.max(1);
+    let max_scroll = total_rows.saturating_sub(visible);
+    app.agents_max_scroll = max_scroll;
+    if app.agents_scroll > max_scroll {
+        app.agents_scroll = max_scroll;
+    }
+    let scroll = app.agents_scroll;
     let paragraph = paragraph.scroll((scroll, 0));
     frame.render_widget(paragraph, content);
 }
@@ -4177,5 +4801,440 @@ mod tests {
         let bottom = render_text(&mut app, 120, 36);
         assert!(bottom.contains("READ-ONLY & PRIVACY"));
         assert!(bottom.contains("only when i is pressed"));
+    }
+
+    #[test]
+    fn diagnostic_view_parses_versions_swap_agents_and_external_fields() {
+        let view = DiagnosticView::parse(&[
+            "daemon_version=0.6.0".to_owned(),
+            format!("swap_total_bytes={}", 4 * GIB),
+            "swap_free_bytes=unknown".to_owned(),
+            "swapout_bytes_per_sec=8192".to_owned(),
+            "external_builds=2".to_owned(),
+            "process_scan=partial".to_owned(),
+            "agent=claude path=covered herdr=yes".to_owned(),
+            "agent=codex path=unknown".to_owned(),
+            format!("external=tsc rss_bytes={} agent=claude", 312 * MIB),
+            "external=vitest rss_bytes=unknown".to_owned(),
+            "unrelated_field=ignored".to_owned(),
+        ]);
+        assert_eq!(view.daemon_version.as_deref(), Some("0.6.0"));
+        assert!(!view.version_mismatch());
+        assert_eq!(view.swap_total_bytes, Some(4 * GIB));
+        assert_eq!(view.swap_free_bytes, None);
+        assert_eq!(view.swapout_bytes_per_sec, Some(8192));
+        assert_eq!(view.external_builds, Some(2));
+        assert_eq!(view.process_scan, ProcessScan::Partial);
+        assert_eq!(
+            view.agents,
+            vec![
+                AgentInfo {
+                    name: "claude".to_owned(),
+                    path: "covered".to_owned(),
+                    herdr: "yes".to_owned(),
+                },
+                AgentInfo {
+                    name: "codex".to_owned(),
+                    path: "unknown".to_owned(),
+                    herdr: "unknown".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            view.externals,
+            vec![
+                ExternalBuildInfo {
+                    name: "tsc".to_owned(),
+                    rss_bytes: Some(312 * MIB),
+                    agent: "claude".to_owned(),
+                },
+                ExternalBuildInfo {
+                    name: "vitest".to_owned(),
+                    rss_bytes: None,
+                    agent: "unknown".to_owned(),
+                },
+            ]
+        );
+        assert!(view.has_external_builds());
+        assert_eq!(view.warning_external_count(), Some(2));
+        assert_eq!(view.external_count_label(), "2");
+
+        let missing = DiagnosticView::parse(&[
+            "external_builds=unknown".to_owned(),
+            "process_scan=bogus".to_owned(),
+        ]);
+        assert_eq!(missing.daemon_version_label(), "unknown");
+        assert_eq!(missing.external_builds, None);
+        assert_eq!(missing.external_count_label(), "unknown");
+        assert!(!missing.has_external_builds());
+        assert_eq!(missing.warning_external_count(), None);
+        assert_eq!(missing.process_scan, ProcessScan::Unknown);
+
+        let mismatch = DiagnosticView::parse(&["daemon_version=0.5.0".to_owned()]);
+        assert!(mismatch.version_mismatch());
+
+        let listed = DiagnosticView::parse(&[
+            "external_builds=unknown".to_owned(),
+            "external=tsc rss_bytes=123 agent=claude".to_owned(),
+        ]);
+        assert_eq!(listed.warning_external_count(), Some(1));
+        assert!(listed.has_external_builds());
+    }
+
+    #[test]
+    fn main_and_diagnostics_show_versions_swap_pressure_and_warnings() {
+        let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+        fixture.diagnostics = vec![
+            format!("daemon_version={}", crate::brand::VERSION),
+            format!("swap_total_bytes={}", 4 * GIB),
+            format!("swap_free_bytes={}", 3 * GIB),
+            "swapout_bytes_per_sec=8192".to_owned(),
+            "external_builds=1".to_owned(),
+            "process_scan=complete".to_owned(),
+            "agent=claude path=covered herdr=yes".to_owned(),
+            format!("external=tsc rss_bytes={} agent=claude", 312 * MIB),
+            format!("total_bytes={}", 11671 * MIB),
+            "protected=2048 MiB".to_owned(),
+            "pressure=open".to_owned(),
+            "sample_age=9 ms".to_owned(),
+        ];
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("synthetic refresh");
+        let main = render_text(&mut app, 80, 24);
+        assert!(main.contains(&format!("Puffkip {}", crate::brand::VERSION)));
+        assert!(main.contains(&format!("daemon {}", crate::brand::VERSION)));
+        assert!(main.contains("external build detected"));
+        assert!(main.contains("press e for details"));
+        assert!(!main.contains("AGENT PATH COVERAGE"));
+        assert!(!main.contains("tsc"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        let diagnostics = render_text(&mut app, 110, 30);
+        assert!(diagnostics.contains(&format!("CLI version: {}", crate::brand::VERSION)));
+        assert!(diagnostics.contains(&format!("Daemon version: {}", crate::brand::VERSION)));
+        assert!(diagnostics.contains("Process scan: complete"));
+        assert!(diagnostics.contains("External builds: 1"));
+        assert!(diagnostics.contains("Swap total: 4.00 GiB"));
+        assert!(diagnostics.contains("Swap free: 3.00 GiB"));
+        assert!(diagnostics.contains("Swap out: 8 KiB/s"));
+        assert!(diagnostics.contains("Pressure: open"));
+        assert!(diagnostics.contains("external builds detected"));
+        assert!(diagnostics.contains(&format!("- daemon_version={}", crate::brand::VERSION)));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        fixture.diagnostics = vec![
+            "external_builds=0".to_owned(),
+            "process_scan=complete".to_owned(),
+        ];
+        run_refresh(&mut app, &mut fixture).expect("refresh without version");
+        let main = render_text(&mut app, 80, 24);
+        assert!(main.contains("daemon unknown"));
+        assert!(!main.contains("external build detected"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        let diagnostics = render_text(&mut app, 110, 30);
+        assert!(diagnostics.contains("Daemon version: unknown"));
+        assert!(diagnostics.contains("External builds: 0"));
+        assert!(diagnostics.contains("Swap total: unknown"));
+        assert!(diagnostics.contains("Swap free: unknown"));
+        assert!(diagnostics.contains("Swap out: unknown"));
+        assert!(!diagnostics.contains("external builds detected"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+
+        fixture.diagnostics = vec![
+            "daemon_version=0.5.0".to_owned(),
+            "external_builds=unknown".to_owned(),
+            "process_scan=unknown".to_owned(),
+        ];
+        run_refresh(&mut app, &mut fixture).expect("refresh with mismatch");
+        let main = render_text(&mut app, 80, 24);
+        assert!(main.contains("daemon 0.5.0"));
+        assert!(main.contains(&format!("differs from CLI {}", crate::brand::VERSION)));
+        assert!(!main.contains("external build detected"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        let diagnostics = render_text(&mut app, 120, 36);
+        assert!(diagnostics.contains(&format!(
+            "Daemon version: 0.5.0 (differs from CLI {})",
+            crate::brand::VERSION
+        )));
+        assert!(diagnostics.contains("Process scan: unknown"));
+        assert!(diagnostics.contains("External builds: unknown"));
+    }
+
+    #[test]
+    fn agents_overlay_is_scrollable_read_only_and_shows_path_and_rss() {
+        let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+        let mut diagnostics = vec![
+            format!("daemon_version={}", crate::brand::VERSION),
+            "process_scan=partial".to_owned(),
+            "external_builds=2".to_owned(),
+            format!("swap_total_bytes={}", 4 * GIB),
+            format!("swap_free_bytes={}", 3 * GIB),
+            "swapout_bytes_per_sec=4096".to_owned(),
+        ];
+        for index in 0..18 {
+            diagnostics.push(format!("agent=agent{index:02} path=covered herdr=yes"));
+        }
+        diagnostics.push(format!("external=tsc rss_bytes={} agent=claude", 312 * MIB));
+        diagnostics.push("external=vitest rss_bytes=unknown agent=unknown".to_owned());
+        fixture.diagnostics = diagnostics;
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("synthetic refresh");
+        let requests_before = fixture.requests.clone();
+        let main = render_text(&mut app, 80, 24);
+        assert!(!main.contains("AGENT PATH COVERAGE"));
+        assert!(!main.contains("agent17"));
+
+        assert_eq!(
+            handle_key_with_coverage(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                || -> io::Result<Vec<String>> { panic!("e must not load coverage") },
+            ),
+            KeyOutcome::Unchanged
+        );
+        assert!(app.agents);
+        assert!(!app.help && !app.diagnostics && !app.integrations);
+        assert_eq!(fixture.requests, requests_before);
+        assert_eq!(fixture.mutations, 0);
+
+        let top = render_text(&mut app, 100, 28);
+        assert!(top.contains("Agents & external builds"));
+        assert!(top.contains("PROCESS & VERSIONS"));
+        assert!(top.contains("Process scan: partial"));
+        assert!(top.contains("External builds: 2"));
+        assert!(top.contains("Swap total: 4.00 GiB"));
+        assert!(top.contains("free: 3.00 GiB"));
+        assert!(top.contains("swapout: 4 KiB/s"));
+        assert!(top.contains("EXTERNAL BUILDS"));
+        assert!(top.contains("RSS 312 MiB"));
+        assert!(top.contains("agent claude"));
+        assert!(top.contains("vitest"));
+        assert!(top.contains("RSS unknown"));
+        assert!(top.contains("agent unknown"));
+        assert!(top.contains("AGENT PATH COVERAGE"));
+        assert!(top.contains("PATH covered"));
+        assert!(top.contains("herdr yes"));
+        assert!(top.contains("agent00"));
+        assert!(!top.contains("agent17"));
+
+        for _ in 0..20 {
+            assert_eq!(
+                handle_key_with_coverage(
+                    &mut app,
+                    KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                    || -> io::Result<Vec<String>> { panic!("scrolling must not load coverage") },
+                ),
+                KeyOutcome::Unchanged
+            );
+            let _ = render_text(&mut app, 100, 28);
+        }
+        assert!(app.agents_scroll > 0);
+        let bottom = render_text(&mut app, 100, 28);
+        assert!(bottom.contains("agent17"));
+        let scrolled_to = app.agents_scroll;
+        handle_key_with_coverage(
+            &mut app,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            || -> io::Result<Vec<String>> { panic!("scrolling must not load coverage") },
+        );
+        assert!(app.agents_scroll < scrolled_to);
+
+        assert_eq!(
+            handle_key_with_coverage(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE),
+                || -> io::Result<Vec<String>> { panic!("closing must not load coverage") },
+            ),
+            KeyOutcome::Unchanged
+        );
+        assert!(!app.agents);
+        let main = render_text(&mut app, 80, 24);
+        assert!(!main.contains("AGENT PATH COVERAGE"));
+        assert!(main.contains("Selected job"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        );
+        assert!(app.agents);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        );
+        assert!(app.help);
+        assert!(!app.agents);
+        assert_eq!(fixture.mutations, 0);
+    }
+
+    #[test]
+    fn formatting_helpers_help_and_demo_expose_synthetic_system_details() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1024), "1 KiB");
+        assert_eq!(format_bytes(312 * MIB), "312 MiB");
+        assert_eq!(format_bytes(4 * GIB), "4.00 GiB");
+        assert_eq!(format_rate(8192), "8 KiB/s");
+        assert_eq!(format_optional_bytes(None), "unknown");
+        assert_eq!(format_optional_rate(None), "unknown");
+        let text = snapshot(120, 36).expect("synthetic snapshot");
+        assert!(text.contains(&format!("Puffkip {}", crate::brand::VERSION)));
+        assert!(text.contains(&format!("daemon {}", crate::brand::VERSION)));
+        assert!(text.contains("external builds detected"));
+        assert!(text.contains("press e for details"));
+        let compact = snapshot(80, 24).expect("compact synthetic snapshot");
+        assert!(compact.contains(&format!("Puffkip {}", crate::brand::VERSION)));
+        assert!(compact.contains("external builds detected"));
+
+        let frame = demo_frame(DEMO_SNAPSHOT_SCENE);
+        let view = DiagnosticView::parse(&frame.diagnostics);
+        assert_eq!(view.daemon_version.as_deref(), Some(crate::brand::VERSION));
+        assert_eq!(view.external_builds, Some(2));
+        assert_eq!(view.process_scan, ProcessScan::Partial);
+        assert_eq!(view.agents.len(), 3);
+        assert_eq!(view.externals.len(), 2);
+        assert!(view.swap_total_bytes.is_some());
+        assert!(view.swap_free_bytes.is_some());
+        assert_eq!(view.swapout_bytes_per_sec, Some(0));
+
+        let mut app = App::new(Theme::plain());
+        app.demo = true;
+        let mut source = DemoSource::new();
+        source
+            .load(DEMO_SNAPSHOT_SCENE, &mut app)
+            .expect("demo state");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        );
+        assert!(app.agents);
+        let agents = render_text(&mut app, 100, 28);
+        assert!(agents.contains("DEMO · synthetic agents and external builds"));
+        assert!(agents.contains("not live process data"));
+        assert!(agents.contains("Process scan: partial"));
+        assert!(agents.contains("PATH covered"));
+        assert!(agents.contains("herdr yes"));
+        assert!(agents.contains("tsc"));
+        assert!(agents.contains("RSS 312 MiB"));
+        assert!(agents.contains("vitest"));
+        assert!(agents.contains("RSS 256 MiB"));
+        assert!(!agents.contains(DEMO_HOST));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        );
+        let help_top = render_text(&mut app, 100, 36);
+        assert!(help_top.contains("agents & external builds"));
+        for _ in 0..20 {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            );
+            let _ = render_text(&mut app, 100, 36);
+        }
+        let help_bottom = render_text(&mut app, 100, 36);
+        assert!(help_bottom.contains("daemon_version"));
+        assert!(help_bottom.contains("reads unknown"));
+        assert!(help_bottom.contains("external builds are detected"));
+    }
+
+    #[test]
+    fn swap_is_visible_on_main_and_agents_for_demo_and_live_at_target_sizes() {
+        for (width, height) in [(80, 24), (100, 28)] {
+            for scene in [0, DEMO_SNAPSHOT_SCENE] {
+                let mut app = App::new(Theme::plain());
+                app.demo = true;
+                let mut source = DemoSource::new();
+                source.load(scene, &mut app).expect("demo state");
+                let main = render_text(&mut app, width, height);
+                assert!(
+                    main.contains("Swap total:"),
+                    "demo main swap at {width}x{height}: {main}"
+                );
+                assert!(main.contains("free:"), "demo main free at {width}x{height}");
+                assert!(
+                    main.contains("swapout:"),
+                    "demo main swapout at {width}x{height}"
+                );
+                handle_key(
+                    &mut app,
+                    KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                );
+                let agents = render_text(&mut app, width, height);
+                assert!(
+                    agents.contains("Swap total:"),
+                    "demo agents swap at {width}x{height}: {agents}"
+                );
+                assert!(
+                    agents.contains("free:"),
+                    "demo agents free at {width}x{height}"
+                );
+                assert!(
+                    agents.contains("swapout:"),
+                    "demo agents swapout at {width}x{height}"
+                );
+                assert!(agents.contains("EXTERNAL BUILDS"));
+            }
+
+            let mut fixture = Fixture::new(vec![job("E1", 1, 512, Phase::Running)]);
+            fixture.diagnostics = vec![
+                format!("daemon_version={}", crate::brand::VERSION),
+                format!("swap_total_bytes={}", 4 * GIB),
+                format!("swap_free_bytes={}", 3 * GIB),
+                "swapout_bytes_per_sec=8192".to_owned(),
+                "external_builds=1".to_owned(),
+                "process_scan=complete".to_owned(),
+                "agent=claude path=covered herdr=yes".to_owned(),
+                format!("external=tsc rss_bytes={} agent=claude", 312 * MIB),
+            ];
+            let mut app = App::default();
+            run_refresh(&mut app, &mut fixture).expect("synthetic refresh");
+            let main = render_text(&mut app, width, height);
+            assert!(
+                main.contains("Swap total: 4.00 GiB"),
+                "live main total at {width}x{height}: {main}"
+            );
+            assert!(
+                main.contains("free: 3.00 GiB"),
+                "live main free at {width}x{height}"
+            );
+            assert!(
+                main.contains("swapout: 8 KiB/s"),
+                "live main swapout at {width}x{height}"
+            );
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+            );
+            let agents = render_text(&mut app, width, height);
+            assert!(
+                agents.contains("Swap total: 4.00 GiB"),
+                "live agents total at {width}x{height}: {agents}"
+            );
+            assert!(
+                agents.contains("free: 3.00 GiB"),
+                "live agents free at {width}x{height}"
+            );
+            assert!(
+                agents.contains("swapout: 8 KiB/s"),
+                "live agents swapout at {width}x{height}"
+            );
+            assert!(agents.contains("EXTERNAL BUILDS"));
+            assert!(agents.contains("RSS 312 MiB"));
+        }
     }
 }

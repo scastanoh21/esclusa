@@ -104,6 +104,7 @@ impl Host {
         Command::new(env!("CARGO_BIN_EXE_puffkip"))
             .current_dir(self.dir.path())
             .env_clear()
+            .env("PUFFKIP_NO_PROCESS_SCAN", "1")
             .env("ORCA_CLI_COMMAND", "")
             .env("PUFFKIP_HOME", self.dir.path())
             .args(args)
@@ -116,9 +117,18 @@ fn online_doctor_and_service_guard_use_the_isolated_host() {
     let host = Host::new();
     let result = host.cli(&["doctor", "--json"]);
     let doctor: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(
+        matches!(host.call(Request::ProcessRoots).result,Reply::ProcessRoots(v) if v.is_empty())
+    );
     let fields = doctor["result"]["Doctor"]["diagnostics"]
         .as_array()
         .unwrap();
+    for value in [
+        format!("daemon_version={}", puffkip::brand::VERSION),
+        "external_builds=unknown".into(),
+    ] {
+        assert!(fields.iter().any(|d| d == &value));
+    }
     assert!(
         fields
             .iter()
@@ -985,4 +995,76 @@ fn explicit_compose_run_skips_shim_and_books_one_external_job() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].bytes, 6144 << 20);
     assert!(matches!(jobs[0].phase, Phase::Finished(0)));
+}
+
+#[test]
+fn herdr_core_with_old_path_reserves_builds_only() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let h = Host::new();
+    let home = h.dir.path();
+    let bin = home.join("old tools");
+    fs::create_dir(&bin).unwrap();
+    let script = |name: &str, body: &str| {
+        let p = bin.join(name);
+        fs::write(&p, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    script(
+        "hc",
+        r#"
+if [ "$1" = get ]; then echo '{"address":"t11","state":"live","parent":null}'; exit 0; fi
+test "$1" = run && test "$2" = -- || exit 21
+shift 2
+case "$1" in /*) ;; *) exit 22;; esac
+export PATH="$HOME/old tools" HC_TERMINAL_ID=t11
+exec "$@""#,
+    );
+    for agent in ["opencode", "claude", "agy"] {
+        script(
+            agent,
+            r#"
+test "$(command -v pnpm)" = "$HOME/.local/share/puffkip/shims/pnpm"
+test "$1" = 'literal $() ; *' && test "$2" = '' || exit 23
+exec /bin/sh -c 'pnpm exec tsc -b && pnpm typecheck'"#,
+        );
+    }
+    script("pnpm", r#"printf '%s\n' "$*" >> calls"#);
+    let call = |argv: &[&str], ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_puffkip"))
+            .current_dir(home)
+            .env_clear()
+            .env("HOME", home)
+            .env("PUFFKIP_HOME", home)
+            .env("PATH", &bin)
+            .args(argv)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{argv:?} {out:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("literal"));
+    };
+    call(&["herdr", "check", "--", "claude"], false);
+    call(&["shims", "enable", "standard", "--yes"], true);
+    call(&["herdr", "check", "--", "claude"], true);
+    call(&["herdr", "check", "--", "codex"], false);
+    call(&["herdr", "run", "--on", "other", "--", "claude"], false);
+    for agent in ["claude", "opencode", "agy"] {
+        call(&["herdr", "run", "--", agent, "literal $() ; *", ""], true);
+    }
+    assert_eq!(
+        fs::read_to_string(home.join("calls")).unwrap(),
+        "exec tsc -b\ntypecheck\n".repeat(3)
+    );
+    let Reply::Status { jobs, .. } = h.call(Request::Status).result else {
+        panic!()
+    };
+    assert_eq!(jobs.len(), 6);
+    assert!(
+        jobs.iter()
+            .all(|j| j.bytes == 5120 << 20 && j.phase == Phase::Finished(0))
+    );
+    fs::remove_file(bin.join("pnpm")).unwrap();
+    call(
+        &["herdr", "exec", "--", "claude", "literal $() ; *", ""],
+        false,
+    );
 }

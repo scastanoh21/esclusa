@@ -45,13 +45,19 @@ def session(width, height, color):
                     assert rgb in frame, rgb
             else:
                 assert b"38;2;" not in frame and b"48;2;" not in frame
+            assert b"daemon" in header and b"external" in frame
+            assert b"Swap" in frame and b"swapout" in frame
+            os.write(master, b"e")
+            until(b"External builds:")
+            os.write(master, b"e")
             os.write(master, b"i")
             until(b"COVERAGE")
             os.write(master, b"i")
             os.write(master, b"d")
             until(b"MEASUREMENTS")
-            os.write(master, b"d?")
-            until(b"shortcuts")
+            os.write(master, b"d")
+            os.write(master, b"?")
+            until(b"NAVIGATION")
             os.write(master, b"?jq")
             until(b"\x1b[?1049l")
             assert proc.wait(timeout=4) == 0
@@ -63,11 +69,12 @@ def session(width, height, color):
                 proc.wait()
             os.close(slave)
             os.close(master)
-        print(f"PTY {width}x{height}, color={color}, diagnostics, help and restoration OK")
+        print(f"PTY {width}x{height}, color={color}, external builds, swap, diagnostics, help and restoration OK")
 
 
 if __name__ == "__main__":
     session(120, 36, True)
     session(104, 28, True)
+    session(100, 28, True)
     session(80, 24, True)
     session(80, 24, False)

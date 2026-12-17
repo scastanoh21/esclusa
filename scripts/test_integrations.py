@@ -98,7 +98,10 @@ def check(home):
     for path in (home / ".config", home / ".pi", pi.parent):
         path.chmod(0o775)
     for args in (["doctor"], ["integrations", "list"]):
-        assert "chmod go-w" in cli(*args)
+        result = cli(*args)
+        assert "chmod go-w" in result
+        if args == ["doctor"]:
+            assert str(home) not in result
     assert "chmod go-w" in cli("integrations", "enable", "pi", "--yes", "--host", HOST, ok=False)
     assert (home / ".pi").stat().st_mode & 0o777 == 0o775
     cli("integrations", "enable", "claude", "--yes", "--host", HOST)

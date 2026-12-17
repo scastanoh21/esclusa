@@ -250,6 +250,12 @@ Use `export PUFFKIP_ADAPTER_MIB=512` only for a small test session with known re
 
 `dashboard` requires an interactive terminal. Shell adapters change only the current shell and provide `puffkip_adapters_cleanup`. For a local MCP server use executable `puffkip` with `mcp --host HOST`, where `HOST` is the 32-character hex value from `status --json`. Keep stdout reserved for JSON-RPC.
 
+## Linux pressure and swap recovery
+
+Use `puffkip why ID` to distinguish a pressure hold from insufficient budget, a drain or a job ahead. Check `puffkip doctor` on that same host. The first swap counter sample establishes a baseline. Missing required inputs block admission. Full memory PSI avg10 at or above 1% closes immediately. Swap-out at or above 8 MiB/s for 5 seconds also closes admission. On machines with configured swap, free swap below the configured floor (default 1 GiB) closes immediately. With no configured swap this floor does not apply.
+
+After a closure, free swap must meet the floor and both full PSI and swap-out must stay below 0.5% and 1 MiB/s respectively for 30 seconds. The daemon samples even with an empty queue. A failed reading interrupts the calm window. Check `pressure_reason`, `pressure_thresholds` and `recovery_state` for the current gate and elapsed time. The rate is a counter delta averaged over the sampling interval. Quiet swap traffic alone cannot clear a floor breach. Wait for usage to subside and inspect external work with `top` then `e`. Puffkip leaves existing work alone. Neither a smaller request nor a queue cancellation clears a pressure hold.
+
 ## macOS diagnostics
 
 Inspect `puffkip doctor --json` on the execution host. Compare `notification_level`, `sysctl_pressure_level`, `swapout_bytes_per_sec` and `recovery_state` over time. A retained dispatch warning may outlast current kernel pressure. Fresh warnings and critical alerts reset recovery. Reopening requires 30 seconds of normal kernel samples and measured swap-out below 1 MiB/s. Missing inputs and sampling gaps over 1.5 seconds interrupt recovery. Lowering a reservation cannot override pressure. Avoid starting another daemon to bypass a closure.
