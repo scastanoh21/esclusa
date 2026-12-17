@@ -125,6 +125,9 @@ impl Tracker {
         self.at.filter(|at| at.elapsed().as_millis() <= 1500)?;
         self.values.get(&ticket)
     }
+    pub fn credit(&self, ticket: u64) -> u64 {
+        self.get(ticket).and_then(|u| u.private).unwrap_or(0)
+    }
     pub fn diagnostic(&self, ticket: u64) -> String {
         let u = self.get(ticket);
         format!(
@@ -176,6 +179,11 @@ mod tests {
         assert_eq!(t.values[&1].root_cpu, Some(5000));
         assert_eq!(t.values[&1].rss, Some(2048));
         assert_eq!(t.values[&2].private, Some(512));
+        assert_eq!(t.credit(1), 1024);
+        assert_eq!(t.credit(2), 512);
+        t.at = Some(Instant::now() - std::time::Duration::from_secs(2));
+        assert_eq!(t.credit(1), 0);
+        t.at = Some(now);
         let mut reused = row(6, 5, 2_000_000_000);
         reused.id.started += 1;
         reused.private = None;
@@ -186,5 +194,6 @@ mod tests {
         );
         assert_eq!(t.values[&1].cpu, None);
         assert_eq!(t.values[&1].private, None);
+        assert_eq!(t.credit(1), 0);
     }
 }

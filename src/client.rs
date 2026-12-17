@@ -998,6 +998,19 @@ fn write_decision(out: &mut impl Write, decision: &crate::policy::Decision) -> i
         writeln!(out)?;
     }
     if let Some(e) = &decision.evidence {
+        if e.adaptive || e.uncertain {
+            writeln!(
+                out,
+                "adaptive={} cpu_blocked={} uncertain={} credited_bytes={} backfill={} bypasses={}/{}",
+                e.adaptive,
+                e.cpu_blocked,
+                e.uncertain,
+                e.credited_bytes,
+                e.backfill,
+                e.bypasses,
+                e.bypass_limit
+            )?;
+        }
         let value = |v: Option<u64>| v.map_or_else(|| "unknown".into(), |x| x.to_string());
         writeln!(
             out,

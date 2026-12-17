@@ -125,3 +125,13 @@ The hosted macOS install fixture exceeded the Unix socket path limit. Local macO
 ## R15 · Resource visibility and Antigravity
 
 On Apple Silicon the coordinator ran formatting, strict Clippy, 408 regular Rust tests, five dashboard PTY cases and the isolated integration and setup scripts under the installed scheduler with one Cargo job and a 1536 MiB reservation. The workers supplied metrics, native parsing and UI changes without running builds. The integrated collector uses a single bounded metadata pass and reads detailed counters only for matching descendants. Linux parsers use synthetic fixtures here. Missing PSI, inaccessible counters and initial deltas stay unknown. Tests use synthetic agents and disposable homes. Real Antigravity connections are outside this gate.
+
+Independent R15 QA on macOS and Linux reported successful Antigravity MCP listing, tree RSS and PTY checks. Both hosted runners exposed a fixture error after disabling Pi while Antigravity was still enabled. R16 checks retention until the last shared skill consumer is removed and preservation of unrelated configuration.
+
+## R16 · Opt-in adaptive queue and 0.7.0 candidate
+
+Two OpenCode workers supplied the persisted configuration and CPU hysteresis. The coordinator serialized validation through Puffkip with an isolated PATH and one Cargo build job. Apple Silicon passed strict Clippy and 435 regular Rust tests. A separate bounded serial run completed 100 CLI jobs with at most eight clients in 15.87 seconds. The adaptive test used real CLI processes and fixed readings. Two 32 MiB requests overlapped, the second reused its own reservation for a child and the 6320 MiB waiter started after both finished. These are synthetic reservations without corresponding allocations. Deterministic tests cover recovery, safety gates and pass limits. Five PTY checks and setup, integration, shim and update fixtures passed.
+
+The isolated policy test used a checksummed 0.6.0 binary in both client and daemon roles. The same temporary queue retained its identity across policy changes, a serial override, rollback and reset. Run `python3 scripts/test_policy.py` after a debug build and supply a trusted 0.6.0 binary as the optional first argument for cross-version checks. CI also runs the offline installation, release and maintenance fixtures. No live service or agent changes are needed.
+
+Apple Silicon release packaging passed with a 1792 MiB reservation. The offline installer explicitly verified skill retention for Antigravity after Pi removal and cleanup after the last client. Release asset checks, simulated downloads, maintenance recovery and SHA-256 verification all passed locally.

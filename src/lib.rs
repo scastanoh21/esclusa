@@ -1,10 +1,12 @@
 pub mod adapters;
+pub mod adaptive;
 pub mod brand;
 pub mod calibration;
 mod changes;
 pub mod client;
 mod compose;
 pub mod context;
+mod cpu_gate;
 pub mod daemon;
 pub mod dashboard;
 pub mod distribution;

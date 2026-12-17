@@ -1,0 +1,72 @@
+"""Check saved policy, daemon overrides and optional 0.6 interoperability."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+CLI = Path(__file__).resolve().parents[1] / "target/debug/puffkip"
+
+
+def exercise(home, old):
+    state = home / "queue"
+    env = {"HOME": str(home), "PUFFKIP_HOME": str(state),
+           "PUFFKIP_NO_PROCESS_SCAN": "1", "PATH": "/usr/bin:/bin"}
+
+    def ask(*args, binary=CLI):
+        return json.loads(subprocess.check_output(
+            [binary, *args, "--json"], env=env, cwd=home, timeout=5))
+
+    @contextmanager
+    def daemon(*args, binary=CLI):
+        proc = subprocess.Popen([binary, "daemon", *args], env=env, cwd=home)
+        try:
+            end = time.monotonic() + 6
+            while proc.poll() is None and time.monotonic() < end:
+                try:
+                    status = ask("status")
+                except subprocess.CalledProcessError:
+                    time.sleep(.1)
+                else:
+                    yield status["host"]
+                    return
+            raise AssertionError("isolated daemon failed to start")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+
+    assert ask("policy", "show")["max_active"] == 1
+    flags = ["--adaptive", "--max-active", "3", "--cpu-high", "81",
+             "--cpu-low", "61", "--backfill-mib", "48", "--max-bypasses", "1"]
+    assert not ask("policy", "set", *flags, "--dry-run")["applied"]
+    assert not state.exists()
+    assert ask("policy", "set", *flags, "--yes")["applied"]
+    assert ask("policy", "show")["max_active"] == 3
+    with daemon() as host:
+        ev = ask("plan", "--mib", "1")["result"]["Plan"]["evidence"]
+        assert ev["adaptive"] and ev["limit"] == 3 and ev["bypass_limit"] == 1
+        if old:
+            assert ask("plan", "--mib", "1", binary=old)["host"] == host
+    with daemon("--serial") as same:
+        assert same == host
+        assert ask("plan", "--mib", "1")["result"]["Plan"]["evidence"]["limit"] == 1
+    if old:
+        with daemon(binary=old) as same:
+            assert same == host
+            assert "evidence" not in ask("plan", "--mib", "1")["result"]["Plan"]
+    assert ask("policy", "reset", "--yes")["applied"]
+    assert not (state / "policy.json").exists()
+    with daemon() as same:
+        assert same == host
+        assert not ask("plan", "--mib", "1")["result"]["Plan"]["evidence"]["adaptive"]
+    print("Saved policy, serial override, reset and identity passed. Old binary tested =", bool(old))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        home = Path(tmp) / "policy home"
+        home.mkdir(mode=0o700)
+        exercise(home, Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None)

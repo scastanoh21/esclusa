@@ -17,7 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod admission;
 struct Queue {
+    config: crate::adaptive::Config,
+    cpu: crate::cpu_gate::Gate,
+    overtakes: BTreeMap<u64, u32>,
     usage: crate::usage::Tracker,
     observations: BTreeMap<usize, crate::calibration::Observation>,
     state: State,
@@ -100,50 +104,6 @@ impl Queue {
             }
         })
     }
-    fn decision(&self, bytes: u64, ticket: u64) -> Decision {
-        let jobs = &self.state.jobs;
-        let active: Vec<_> = jobs
-            .iter()
-            .filter(|j| matches!(j.phase, Phase::Running | Phase::Uncertain))
-            .map(|j| Reservation {
-                requested: j.bytes,
-                resident: 0,
-            })
-            .collect();
-        let head = jobs
-            .iter()
-            .find(|j| j.phase == Phase::Queued)
-            .map_or(ticket, |j| j.ticket);
-        let mut decision = policy::decide(Input {
-            now_ms: self.start.elapsed().as_millis() as u64,
-            max_age_ms: 1500,
-            sample: self.reading.sample,
-            margin: self.margin,
-            active: &active,
-            max_active: 1,
-            head_ticket: head,
-            ticket,
-            requested: bytes,
-        });
-        if let Some(e) = &mut decision.evidence {
-            let field = |key: &str| {
-                self.reading
-                    .diagnostics
-                    .iter()
-                    .find_map(|s| s.strip_prefix(key))
-            };
-            e.cpu_bp = field("cpu_bp=").and_then(|v| v.parse().ok());
-            e.pressure = field("pressure_reason=").map(str::to_owned);
-        }
-        if self.state.draining && bytes > 0 {
-            decision.reasons.push(policy::Reason::Draining);
-            if decision.outcome == Outcome::Grant {
-                decision.outcome = Outcome::Wait;
-            }
-        }
-        decision
-    }
-
     fn view(&self, i: usize) -> Reply {
         let job = self.state.jobs[i].clone();
         let decision = (job.phase == Phase::Queued).then(|| self.decision(job.bytes, job.ticket));
@@ -184,11 +144,12 @@ impl Queue {
                     }
                 } else if self.state.nested.contains_key(&id) {
                     Reply::Error("nested request already consumed".into())
-                } else if let Some(parent) = jobs
-                    .iter()
-                    .find(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
-                    && let Some(launch) = self.state.launches.get(&parent.ticket)
-                    && let Some(membership) = nested_membership(&launch.leader, peer)
+                } else if let Some((parent,membership)) = jobs.iter()
+                    .filter(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
+                    .find_map(|parent| {
+                        let launch = self.state.launches.get(&parent.ticket)?;
+                        nested_membership(&launch.leader,peer).map(|verified|(parent,verified))
+                    })
                 {
                     if parent.phase != Phase::Running || bytes > parent.bytes || !membership {
                         Reply::Error("incompatible or unverifiable nested reservation".into())
@@ -282,6 +243,7 @@ impl Queue {
                     .chain([
                         format!("daemon_version={}", crate::brand::VERSION),
                         "process_roots=v1".into(),
+                        format!("admission={} max_active={} cpu_gate={} cpu_high={} cpu_low={} backfill_mib={} max_bypasses={}",if self.config.adaptive {"adaptive"}else{"serial"},self.config.max_active,if !self.config.adaptive{"off"}else if self.cpu.open(){"open"}else{"closed"},self.config.cpu_high,self.config.cpu_low,self.config.backfill_mib,self.config.max_bypasses),
                         format!("protected={} MiB", self.margin >> 20),
                     ])
                     .chain(
@@ -547,7 +509,11 @@ impl Queue {
                 head = Some(i);
             }
         }
-        let Some(i) = head else { return Ok(()) };
+        let Some(first) = head else {
+            self.overtakes.clear();
+            return Ok(());
+        };
+        let i = self.backfill(None).unwrap_or(first);
         let job = self.state.jobs[i].clone();
         let decision = self.decision(job.bytes, job.ticket);
         if decision.outcome == Outcome::Wait {
@@ -576,6 +542,7 @@ impl Queue {
             return Ok(());
         }
         self.state.transition(i, Phase::Running)?;
+        self.record_grant(i);
         self.issued.insert(i, Instant::now());
         if respond(
             &mut socket,
@@ -622,12 +589,17 @@ fn nested_membership(leader: &identity::Identity, peer: u32) -> Option<bool> {
     }
 }
 
-pub fn serve(
+pub fn serve(dir: &Path, monitor: impl Sampler, margin: u64, stop: &AtomicBool) -> io::Result<()> {
+    serve_config(dir, monitor, margin, stop, Default::default())
+}
+pub fn serve_config(
     dir: &Path,
     mut monitor: impl Sampler,
     margin: u64,
     stop: &AtomicBool,
+    config: crate::adaptive::Config,
 ) -> io::Result<()> {
+    config.validate()?;
     let (_lock, listener) = runtime::bind(dir)?;
     listener.set_nonblocking(true)?;
     let start = Instant::now();
@@ -637,6 +609,9 @@ pub fn serve(
         reading.diagnostics.extend(metrics.read(0));
     }
     let mut queue = Queue {
+        config,
+        cpu: Default::default(),
+        overtakes: Default::default(),
         usage: Default::default(),
         observations: BTreeMap::new(),
         state: State::open(dir)?,
@@ -646,6 +621,7 @@ pub fn serve(
         start,
         margin,
     };
+    queue.update_cpu(0);
     let mut last = 0;
     while !stop.load(Ordering::Acquire) {
         let now = start.elapsed().as_millis() as u64;
@@ -670,6 +646,7 @@ pub fn serve(
             if monitor.native() {
                 queue.reading.diagnostics.extend(metrics.read(now));
             }
+            queue.update_cpu(now);
             last = now;
         }
         queue.accept(&listener)?;
@@ -693,6 +670,9 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            config: Default::default(),
+            cpu: Default::default(),
+            overtakes: Default::default(),
             usage: Default::default(),
             observations: BTreeMap::new(),
             state,

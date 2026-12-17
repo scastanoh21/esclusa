@@ -88,8 +88,13 @@ enum Action {
         #[arg(long)]
         host: String,
     },
+    /// Inspect or change the next daemon's admission policy.
+    #[command(subcommand)]
+    Policy(puffkip::adaptive::Command),
     /// Serve this user's queue in the foreground.
     Daemon {
+        #[command(flatten)]
+        options: puffkip::adaptive::Options,
         #[arg(long, default_value_t = 2048)]
         margin_mib: u64,
         #[arg(long, default_value_t = 1024)]
@@ -245,7 +250,9 @@ fn run() -> io::Result<i32> {
             })?;
             Ok(0)
         }
+        Action::Policy(command) => puffkip::adaptive::execute(command, cli.json),
         Action::Daemon {
+            options,
             margin_mib,
             swap_floor_mib,
         } => {
@@ -259,11 +266,13 @@ fn run() -> io::Result<i32> {
                 n.checked_mul(1 << 20)
                     .ok_or_else(|| io::Error::other("invalid MiB"))
             };
-            daemon::serve(
-                &runtime::directory()?,
+            let dir = runtime::directory()?;
+            daemon::serve_config(
+                &dir,
                 <Monitor as Sampler>::new(bytes(swap_floor_mib)?),
                 bytes(margin_mib)?,
                 &AtomicBool::new(false),
+                puffkip::adaptive::resolve(options, &dir)?,
             )?;
             Ok(0)
         }

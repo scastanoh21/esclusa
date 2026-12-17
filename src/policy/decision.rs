@@ -88,6 +88,13 @@ pub fn decide(input: Input<'_>) -> Decision {
 
     Decision {
         evidence: Some(super::Evidence {
+            adaptive: false,
+            cpu_blocked: false,
+            uncertain: false,
+            backfill: false,
+            bypasses: 0,
+            bypass_limit: 0,
+            credited_bytes: 0,
             requested: input.requested,
             margin: input.margin,
             available: fresh_sample.map(|s| s.available),

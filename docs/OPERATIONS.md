@@ -15,7 +15,7 @@ Daemon startup requires an absolute HOME even with a custom runtime. Preflight c
 
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.6.0 in development. Examples using that version require a corresponding release or a local archive. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.7.0 in development. Examples using that version require a corresponding release or a local archive. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -33,14 +33,14 @@ puffkip init --non-interactive --shell zsh --skill --dry-run
 
 The installer reads its default version from the downloaded script. A versioned script keeps its embedded pin even when a newer release exists. Use `sh install.sh --version X.Y.Z` to override that version. Without `--from`, `--repo`, `--run` or `PUFFKIP_REPO`, the script downloads the matching archive and checksum anonymously with `curl` from the public GitHub Release. No GitHub account or `gh` installation is required for this path.
 
-For a reviewed and pinned v0.6.0 install, download the installer and matching archive from the v0.6.0 release, verify both checksums against a trusted source and inspect the script before executing it. Substitute your platform suffix from the table below. Use `sha256sum -c` on Linux and `shasum -a 256 -c` on macOS.
+For a reviewed and pinned v0.7.0 install, download the installer and matching archive from the v0.7.0 release, verify both checksums against a trusted source and inspect the script before executing it. Substitute your platform suffix from the table below. Use `sha256sum -c` on Linux and `shasum -a 256 -c` on macOS.
 
 ```sh
 (
 set -eu
 target=aarch64-apple-darwin
-archive=puffkip-0.6.0-$target.tar.gz
-base=https://github.com/scastanoh21/puffkip/releases/download/v0.6.0
+archive=puffkip-0.7.0-$target.tar.gz
+base=https://github.com/scastanoh21/puffkip/releases/download/v0.7.0
 curl -fsSL "$base/install.sh" -o install.sh
 curl -fsSL "$base/install.sh.sha256" -o install.sh.sha256
 curl -fsSL "$base/$archive" -o "$archive"
@@ -54,7 +54,7 @@ less install.sh
 After successful verification and review, install from that same directory.
 
 ```sh
-sh install.sh --from ./puffkip-0.6.0-aarch64-apple-darwin.tar.gz
+sh install.sh --from ./puffkip-0.7.0-aarch64-apple-darwin.tar.gz
 ```
 
 Fetch checksum files from an independently trusted source or compare them with values you already trust. The release files and the installer are unsigned. Checksums detect corruption but do not authenticate the publisher. There is no signature or notarization to prove who built or published the files.
@@ -65,7 +65,7 @@ With a trusted copy of `install.sh`, `--repo OWNER/REPO`, `--run ID` and the `PU
 repo=scastanoh21/puffkip
 run=123456
 sh install.sh --repo "$repo" --run "$run"
-sh install.sh --repo "$repo" --version 0.6.0
+sh install.sh --repo "$repo" --version 0.7.0
 sh install.sh --repo "$repo"
 PUFFKIP_REPO="$repo" sh install.sh
 ```
@@ -73,14 +73,14 @@ PUFFKIP_REPO="$repo" sh install.sh
 For an anonymous release override without `gh`, use a trusted installer with `--version`.
 
 ```sh
-sh install.sh --version 0.6.0
+sh install.sh --version 0.7.0
 ```
 
 The installer checks the platform, checksum and executable version. It places content-addressed binaries under `~/.local/opt/puffkip` and switches `~/.local/bin/puffkip` atomically. Foreign links and edited binaries are refused. For an older manual installation, first stop the old daemon, inspect the existing link and move it aside yourself. Keep the old binary and state.
 
 ## Puffkip packages
 
-Version 0.6.0 installs a native executable without Rust, Python or root access. Artifacts from this public repository are accessible to signed-in users. Homebrew and crates.io are deferred. Each archive contains one versioned directory with the binary, README, documentation and shared skill. The installer extracts the binary only. The skill and adapter generators are embedded.
+Version 0.7.0 installs a native executable without Rust, Python or root access. Artifacts from this public repository are accessible to signed-in users. Homebrew and crates.io are deferred. Each archive contains one versioned directory with the binary, README, documentation and shared skill. The installer extracts the binary only. The skill and adapter generators are embedded.
 
 | Machine | Artifact | Archive suffix |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ gh run download "$run" -R "$repo" -n "$artifact" -D package
 cd package
 ```
 
-Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.6.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. Pushing main or creating a tag alone never publishes anything.
+Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.7.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. Pushing main or creating a tag alone never publishes anything.
 
 ## Verify and install offline
 
@@ -290,9 +290,9 @@ Never resubmit work under a fresh ID to bypass a queue or an uncertain reservati
 
 ### Moving from 0.5.0
 
-Check `puffkip --version` first. The 0.5.0 updater uses an embedded pin and requires a stopped daemon. Follow the drain procedure above, record the host ID and original admission state, then stop the managed service with `puffkip service stop`. Use a verified local archive with `puffkip update --from PATH`, or specify `puffkip update --version 0.6.0` once the release exists. Start the same service with `puffkip service start`, verify the host and job history with `puffkip status --json` and resume only if the queue was previously open.
+Check `puffkip --version` first. The 0.5.0 updater uses an embedded pin and requires a stopped daemon. Follow the drain procedure above, record the host ID and original admission state, then stop the managed service with `puffkip service stop`. Use a verified local archive with `puffkip update --from PATH`, or specify `puffkip update --version 0.7.0` once the release exists. Start the same service with `puffkip service start`, verify the host and job history with `puffkip status --json` and resume only if the queue was previously open.
 
-### Updating with 0.6.0
+### Updating with 0.6.0 or later
 
 ```sh
 puffkip update --check
@@ -305,10 +305,10 @@ The check queries the latest stable public release anonymously using curl. It do
 Choose one alternative for a pin, an offline archive with adjacent checksum or an authenticated GitHub CLI source.
 
 ```sh
-puffkip update --version 0.6.0
-puffkip update --from "/path/to/verified/puffkip-0.6.0-aarch64-apple-darwin.tar.gz"
+puffkip update --version 0.7.0
+puffkip update --from "/path/to/verified/puffkip-0.7.0-aarch64-apple-darwin.tar.gz"
 puffkip update --repo "$repo" --run "$run"
-puffkip update --repo "$repo" --version 0.6.0
+puffkip update --repo "$repo" --version 0.7.0
 PUFFKIP_REPO="$repo" puffkip update
 ```
 
@@ -341,3 +341,26 @@ On macOS the user LaunchAgent `~/Library/LaunchAgents/io.puffkip.schedule.plist`
 ## Uninstall
 
 Disable any daily schedule with `puffkip updates disable --yes`. Drain and resolve jobs first. Run `puffkip service remove` if managed, or stop the foreground daemon. Run `puffkip uninstall` to preview and `puffkip uninstall --yes` to apply. Managed binaries, the stable link and unchanged setup integrations are removed. Edited and unrelated files remain. The state directory and its host identity, tickets, events and calibration history are preserved. In open shells use `puffkip_adapters_cleanup`. Remove any copies of the MCP fragment imported manually into another client.
+
+## Adaptive admission
+
+The default is one heavy reservation in FIFO order. Each host has its own policy. For a foreground daemon, the following flags select two slots with the default adaptive thresholds for that invocation.
+
+```sh
+puffkip daemon --adaptive --max-active 2 --cpu-high 85 --cpu-low 65 --backfill-mib 256 --max-bypasses 2
+```
+
+For the managed service use the same local state directory as the service. Preview, confirm and inspect the saved configuration.
+
+```sh
+puffkip policy set --adaptive --max-active 2 --dry-run
+puffkip policy set --adaptive --max-active 2 --yes
+puffkip policy show --json
+```
+
+The service reads `policy.json` in its private runtime directory at startup. Verify an empty queue, drain, recheck for queued, running or uncertain jobs and restart only when all are resolved. Use `puffkip service restart` for the managed service and verify the host and the admission line in `puffkip doctor`. Resume only if the queue was previously open. Use `puffkip policy reset --yes` and the same restart steps to restore serial admission. A foreground `puffkip daemon --serial` overrides the file for one invocation. Invalid configuration stops startup. A 0.6 daemon ignores the new file and uses serial admission. Reset the file before downgrade if you want subsequent upgrades to start serially.
+
+* Adaptive mode has 2–8 slots. A missing CPU reading blocks admission. The first valid reading below the high watermark can admit work. At 85% busy the gate closes. After closure it needs three seconds of readings at or below 65%. Missing readings and gaps over 1.5 seconds interrupt recovery. Thresholds are whole percentages with low strictly below high. Memory and swap protections apply independently.
+* Each active job reserves its remaining growth. Only recent Linux private dirty memory from an identified local tree can offset that job's reservation, capped by its RSS and request. Shared pages give no credit. macOS, constrained ancestor budgets, external builds, unknown counters and stale measurements retain the full request. The RSS display is observational and can include shared pages.
+* If only memory blocks the oldest job, the daemon considers the next eight queued requests in order. A fitting request up to 256 MiB may pass. Each skipped job can be passed at most twice, even if a different job later becomes the head. Set either limit to zero for strict FIFO. The permitted ranges are 0–1024 MiB and 0–8 passes. A protected job still needs enough free memory to run.
+* `plan` previews a new tail request. `why ID` evaluates an existing ticket. JSON evidence includes capacity, credit, CPU closure, unresolved work and passes. The dashboard shows blockers in the selected job details. Older clients see the existing pressure and capacity reasons. Profile calibration remains advisory. Drain, stale measurements, memory pressure and uncertain jobs block new grants in both modes.

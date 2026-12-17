@@ -3346,7 +3346,11 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                 )));
                 for reason in &decision.reasons {
                     lines.push(Line::from(Span::styled(
-                        format!("  · {}", reason_explanation(*reason)),
+                        format!(
+                            "  · {}",
+                            specific_reason(decision, *reason)
+                                .unwrap_or_else(|| reason_explanation(*reason))
+                        ),
                         theme.muted(),
                     )));
                 }
@@ -3373,6 +3377,26 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                         format_optional_bp(e.cpu_bp),
                         e.age_ms.map_or("unknown".into(), |age| format!("{age} ms"))
                     )));
+                    if e.uncertain {
+                        lines.push(Line::from("Uncertain job · verify before recovery"));
+                    }
+                    if e.adaptive {
+                        lines.push(Line::from(format!(
+                            "Adaptive · CPU {} · passes {}/{}",
+                            if e.cpu_blocked { "blocked" } else { "open" },
+                            e.bypasses,
+                            e.bypass_limit
+                        )));
+                        lines.push(Line::from(format!(
+                            "Private credit {} MiB{}",
+                            format_mib(e.credited_bytes),
+                            if e.backfill {
+                                " · small job may pass"
+                            } else {
+                                ""
+                            }
+                        )));
+                    }
                     if let Some(reason) = &e.pressure {
                         lines.push(Line::from(reason.replace('_', " ")));
                     }
@@ -3942,6 +3966,14 @@ fn render_integrations(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect
     frame.render_widget(paragraph, content);
 }
 
+fn specific_reason(decision: &Decision, reason: Reason) -> Option<&'static str> {
+    let e = decision.evidence.as_ref()?;
+    match reason {
+        Reason::Pressure if e.cpu_blocked => Some("CPU gate closed"),
+        Reason::AtCapacity if e.uncertain => Some("unresolved reservation"),
+        _ => None,
+    }
+}
 fn decision_blockers(decision: &Decision) -> String {
     if decision.reasons.is_empty() {
         return "none".to_owned();
@@ -3949,7 +3981,7 @@ fn decision_blockers(decision: &Decision) -> String {
     decision
         .reasons
         .iter()
-        .map(|reason| reason_label(*reason))
+        .map(|reason| specific_reason(decision, *reason).unwrap_or_else(|| reason_label(*reason)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -5213,7 +5245,7 @@ mod tests {
     #[test]
     fn diagnostic_view_parses_versions_swap_agents_and_external_fields() {
         let view = DiagnosticView::parse(&[
-            "daemon_version=0.6.0".to_owned(),
+            format!("daemon_version={}", crate::brand::VERSION),
             format!("swap_total_bytes={}", 4 * GIB),
             "swap_free_bytes=unknown".to_owned(),
             "swapout_bytes_per_sec=8192".to_owned(),
@@ -5225,7 +5257,7 @@ mod tests {
             "external=vitest rss_bytes=unknown".to_owned(),
             "unrelated_field=ignored".to_owned(),
         ]);
-        assert_eq!(view.daemon_version.as_deref(), Some("0.6.0"));
+        assert_eq!(view.daemon_version.as_deref(), Some(crate::brand::VERSION));
         assert!(!view.version_mismatch());
         assert_eq!(view.swap_total_bytes, Some(4 * GIB));
         assert_eq!(view.swap_free_bytes, None);

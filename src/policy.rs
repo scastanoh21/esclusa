@@ -65,6 +65,20 @@ pub struct Decision {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Evidence {
+    #[serde(default)]
+    pub adaptive: bool,
+    #[serde(default)]
+    pub cpu_blocked: bool,
+    #[serde(default)]
+    pub uncertain: bool,
+    #[serde(default)]
+    pub backfill: bool,
+    #[serde(default)]
+    pub bypasses: u32,
+    #[serde(default)]
+    pub bypass_limit: u32,
+    #[serde(default)]
+    pub credited_bytes: u64,
     pub requested: u64,
     pub margin: u64,
     pub available: Option<u64>,

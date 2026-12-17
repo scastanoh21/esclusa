@@ -15,10 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Fixed;
+struct Fixed(bool);
 impl Sampler for Fixed {
     fn new(_: u64) -> Self {
-        Self
+        Self(false)
     }
     fn read(&mut self, now: u64) -> Reading {
         Reading {
@@ -30,7 +30,11 @@ impl Sampler for Fixed {
                 pressure_closed: false,
             }),
             degraded: false,
-            diagnostics: vec![],
+            diagnostics: if self.0 {
+                vec!["cpu_bp=1000".into()]
+            } else {
+                vec![]
+            },
         }
     }
 }
@@ -54,7 +58,7 @@ impl Host {
         self.stop.store(false, Ordering::Release);
         let flag = self.stop.clone();
         self.worker = Some(thread::spawn(move || {
-            daemon::serve(&path, Fixed, 2048 << 20, &flag)
+            daemon::serve(&path, Fixed(false), 2048 << 20, &flag)
         }));
         let start = Instant::now();
         while UnixStream::connect(self.dir.path().join("socket")).is_err() {
@@ -63,13 +67,18 @@ impl Host {
         }
     }
     fn new() -> Self {
+        Self::configured(Default::default())
+    }
+    fn configured(config: puffkip::adaptive::Config) -> Self {
         let dir = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().to_owned();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let worker = thread::spawn(move || daemon::serve(&path, Fixed, 2048 << 20, &flag));
+        let worker = thread::spawn(move || {
+            daemon::serve_config(&path, Fixed(config.adaptive), 2048 << 20, &flag, config)
+        });
         let host = Self {
             dir,
             stop,
@@ -938,7 +947,7 @@ fn transition_preserves_legacy_host_drain_and_ticket_history() {
     fs::rename(old, &new).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
-    let worker = thread::spawn(move || daemon::serve(&new, Fixed, 2048 << 20, &flag));
+    let worker = thread::spawn(move || daemon::serve(&new, Fixed(false), 2048 << 20, &flag));
     let start = Instant::now();
     let status = loop {
         let response = cli(&["status", "--json"]);
@@ -1104,4 +1113,101 @@ fn wait_exposes_local_budget_and_old_decisions_deserialize() {
     h.call(Request::Cancel { id: "2".into() });
     assert!(matches!(reply(&mut queued), Reply::Job { .. }));
     finish(&mut active, 1);
+}
+
+#[test]
+fn adaptive_two_children_overlap_and_second_root_reuses_without_a_ticket() {
+    let h = Host::configured(puffkip::adaptive::Config {
+        adaptive: true,
+        max_active: 2,
+        cpu_high: 85,
+        cpu_low: 65,
+        backfill_mib: 256,
+        max_bypasses: 2,
+    });
+    let home = h.dir.path();
+    let launch = |id: &str| {
+        Command::new(env!("CARGO_BIN_EXE_puffkip"))
+            .current_dir(home)
+            .env_clear()
+            .env("HOME", home)
+            .env("PUFFKIP_HOME", home)
+            .env("PUFFKIP_NO_PROCESS_SCAN", "1")
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                "run",
+                "--id",
+                id,
+                "--mib",
+                "32",
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"
+        if [ "$0" = second ]; then
+          "$1" run --id nested-small --mib 1 -- /bin/echo reused > nested
+        fi
+        : > "$0.ready"
+        i=0
+        while [ ! -f release ]; do
+            i=$((i+1))
+            [ "$i" -lt 200 ] || exit 55
+            /bin/sleep 0.05
+        done
+        "#,
+                id,
+                env!("CARGO_BIN_EXE_puffkip"),
+            ])
+            .spawn()
+            .unwrap()
+    };
+    let wait = |file: &str| {
+        let now = Instant::now();
+        while !home.join(file).exists() {
+            assert!(now.elapsed() < Duration::from_secs(7), "missing {file}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut first = launch("first");
+    wait("first.ready");
+    // A 6320 MiB request fits only after both small reservations finish.
+    let mut large = h.send(Request::Submit {
+        id: "2".into(),
+        bytes: 6320 << 20,
+        attribution: None,
+    });
+    assert!(matches!(reply(&mut large),Reply::Queued(j) if j.ticket==2));
+    let Reply::Plan(d) = h.call(Request::Plan { bytes: 32 << 20 }).result else {
+        panic!()
+    };
+    assert!(d.evidence.unwrap().backfill);
+    let mut second = launch("second");
+    wait("second.ready");
+    let status = h.call(Request::Status);
+    let why = h.call(Request::Why { id: "2".into() });
+    std::fs::write(home.join("release"), "").unwrap();
+    assert!(first.wait().unwrap().success());
+    assert!(second.wait().unwrap().success());
+    grant(&mut large, 2);
+    finish(&mut large, 2);
+    assert_eq!(
+        std::fs::read_to_string(home.join("nested")).unwrap(),
+        "reused\n"
+    );
+    let Reply::Status { jobs, total, .. } = status.result else {
+        panic!()
+    };
+    assert_eq!(total, 3);
+    assert_eq!(
+        jobs.iter().map(|j| j.phase.clone()).collect::<Vec<_>>(),
+        [Phase::Running, Phase::Queued, Phase::Running]
+    );
+    let Reply::Job {
+        decision: Some(d), ..
+    } = why.result
+    else {
+        panic!()
+    };
+    assert_eq!(d.pending_growth, 64 << 20);
+    assert_eq!(d.evidence.unwrap().bypasses, 1);
 }

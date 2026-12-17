@@ -120,7 +120,13 @@ def test(home):
     invoke(entry, "rollback")
     assert entry.resolve(strict=True) == updated
     invoke(entry, "integrations", "disable", "pi", "--yes")
+    # Antigravity still owns a reference to the shared skill.
+    assert managed.read_bytes() == content
+    assert "puffkip" in json.loads(agy.read_text())["mcpServers"]
+    invoke(entry, "integrations", "disable", "agy", "--yes")
     assert not managed.exists()
+    assert json.loads(agy.read_text()).get("other") == 42
+    assert "puffkip" not in json.loads(agy.read_text()).get("mcpServers", {})
     # A previous binary modified after installation is never activated.
     original.write_bytes(b"changed")
     invoke(entry, "rollback", ok=False)

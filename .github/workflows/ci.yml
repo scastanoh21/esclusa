@@ -25,6 +25,7 @@ jobs:
       - name: Build and verify native archive without publishing
         run: |
           cargo build --locked --bin puffkip
+          python3 scripts/test_policy.py
           python3 scripts/test_dashboard.py
           python3 scripts/test_integrations.py
           python3 scripts/test_setup.py

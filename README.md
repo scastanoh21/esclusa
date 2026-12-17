@@ -10,7 +10,7 @@ Each execution host owns its queue. A Mac running Herdr schedules its own builds
 
 ## Start a Herdr agent with build coverage
 
-With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.6.0 development branch.
+With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.7.0 development branch.
 
 For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agent -- agy` after enabling Standard shims. The shared skill and optional host-pinned MCP connection are independent of process interception.
 
@@ -22,7 +22,7 @@ Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live read
 
 ## Install the latest stable release without Rust
 
-The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.6.0 in development. Check the installed version before using features described here.
+The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.7.0 in development. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -46,7 +46,11 @@ To inspect and pin a version, download `install.sh`, `install.sh.sha256` and the
 
 Installing the executable alone leaves shell startup files and services untouched.
 
-## Updates in 0.6.0
+## Adaptive admission in 0.7.0
+
+A new queue runs one heavy job at a time. To try two slots in a foreground daemon on an isolated host, use `puffkip daemon --adaptive --max-active 2`. For a managed service, preview `puffkip policy set --adaptive --dry-run` and review the [limits and restart procedure](docs/OPERATIONS.md#adaptive-admission). Use `puffkip doctor` for the running policy and `puffkip policy show` for the saved one.
+
+## Updates since 0.6.0
 
 Use `puffkip update --check` to query GitHub and `puffkip update` to upgrade. Periodic checks and unattended upgrades require separate opt-in. See [upgrade, scheduling and rollback](docs/OPERATIONS.md#upgrade-and-rollback), including the manual transition from 0.5.0.
 

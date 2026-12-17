@@ -1,0 +1,254 @@
+//! Shared decision path for preview, offers and confirmation.
+use super::*;
+use policy::Reason;
+
+impl Queue {
+    fn cpu_bp(&self) -> Option<u64> {
+        self.reading
+            .diagnostics
+            .iter()
+            .find_map(|s| s.strip_prefix("cpu_bp=")?.parse().ok())
+    }
+    pub(super) fn update_cpu(&mut self, now: u64) {
+        self.cpu.update(
+            now,
+            self.cpu_bp(),
+            self.config.cpu_high,
+            self.config.cpu_low,
+        );
+    }
+    fn raw(&self, bytes: u64, ticket: u64, head: u64, backfill: bool) -> Decision {
+        let mut uncertain = false;
+        let mut credited = 0u64;
+        let active: Vec<_> = self
+            .state
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.phase, Phase::Running | Phase::Uncertain))
+            .map(|j| {
+                uncertain |= j.phase == Phase::Uncertain;
+                // Private dirty pages can offset host growth, never an unverified cgroup charge.
+                let resident = if self.config.adaptive
+                    && j.phase == Phase::Running
+                    && self
+                        .reading
+                        .sample
+                        .is_some_and(|s| s.ancestor_free.is_none())
+                    && self
+                        .state
+                        .launches
+                        .get(&j.ticket)
+                        .is_some_and(|l| !l.external && l.main_exit.is_none())
+                {
+                    self.usage.credit(j.ticket).min(j.bytes)
+                } else {
+                    0
+                };
+                credited = credited.saturating_add(resident);
+                Reservation {
+                    requested: j.bytes,
+                    resident,
+                }
+            })
+            .collect();
+        let mut d = policy::decide(Input {
+            now_ms: self.start.elapsed().as_millis() as u64,
+            max_age_ms: 1500,
+            sample: self.reading.sample,
+            margin: self.margin,
+            active: &active,
+            max_active: self.config.max_active,
+            head_ticket: if backfill { ticket } else { head },
+            ticket,
+            requested: bytes,
+        });
+        let cpu_blocked = self.config.adaptive && !self.cpu.open();
+        if let Some(e) = &mut d.evidence {
+            e.cpu_bp = self.cpu_bp();
+            e.pressure = self
+                .reading
+                .diagnostics
+                .iter()
+                .find_map(|s| s.strip_prefix("pressure_reason="))
+                .map(str::to_owned);
+            e.adaptive = self.config.adaptive;
+            e.uncertain = uncertain;
+            e.cpu_blocked = cpu_blocked;
+            e.backfill = backfill;
+            e.head = head;
+            e.bypasses = self.overtakes.get(&head).copied().unwrap_or_default();
+            e.bypass_limit = self.config.max_bypasses;
+            e.credited_bytes = credited;
+            // Keep the 0.6 wire vocabulary. New clients can distinguish each gate.
+            for (closed, reason) in [
+                (cpu_blocked, Reason::Pressure),
+                (uncertain, Reason::AtCapacity),
+                (self.state.draining, Reason::Draining),
+            ] {
+                if closed && !d.reasons.contains(&reason) {
+                    d.reasons.push(reason);
+                    if d.outcome == Outcome::Grant {
+                        d.outcome = Outcome::Wait;
+                    }
+                }
+            }
+        }
+        d
+    }
+    pub(super) fn backfill(&self, preview: Option<u64>) -> Option<usize> {
+        if !self.config.adaptive || self.config.max_bypasses == 0 || self.config.backfill_mib == 0 {
+            return None;
+        }
+        let mut waiting = self
+            .state
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.phase == Phase::Queued);
+        let (_, head) = waiting.next()?;
+        if self
+            .raw(head.bytes, head.ticket, head.ticket, false)
+            .reasons
+            != [Reason::InsufficientMemory]
+        {
+            return None;
+        }
+        let mut previous = head.ticket;
+        let candidates = waiting
+            .map(|(i, j)| (i, j.ticket, j.bytes))
+            .chain(preview.map(|bytes| (usize::MAX, u64::MAX, bytes)));
+        for (i, ticket, bytes) in candidates.take(8) {
+            if self.overtakes.get(&previous).copied().unwrap_or(0) >= self.config.max_bypasses {
+                return None;
+            }
+            if bytes <= self.config.backfill_mib << 20
+                && self.raw(bytes, ticket, head.ticket, true).outcome == Outcome::Grant
+            {
+                return Some(i);
+            }
+            previous = ticket;
+        }
+        None
+    }
+    pub(super) fn record_grant(&mut self, index: usize) {
+        let Some(job) = self.state.jobs.get(index) else {
+            return;
+        };
+        self.overtakes.retain(|t, _| {
+            *t > job.ticket
+                || self.state.jobs[..index]
+                    .iter()
+                    .any(|j| j.ticket == *t && j.phase == Phase::Queued)
+        });
+        for j in self.state.jobs[..index]
+            .iter()
+            .filter(|j| j.phase == Phase::Queued)
+        {
+            *self.overtakes.entry(j.ticket).or_default() += 1;
+        }
+    }
+    pub(super) fn decision(&self, bytes: u64, ticket: u64) -> Decision {
+        let head = self
+            .state
+            .jobs
+            .iter()
+            .find(|j| j.phase == Phase::Queued)
+            .map_or(ticket, |j| j.ticket);
+        let backfill = ticket != head
+            && self
+                .backfill((ticket == u64::MAX).then_some(bytes))
+                .is_some_and(|i| self.state.jobs.get(i).map_or(u64::MAX, |j| j.ticket) == ticket);
+        self.raw(bytes, ticket, head, backfill)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn queue(dir: &Path) -> Queue {
+        let mut q = Queue {
+            config: crate::adaptive::Config {
+                adaptive: true,
+                max_active: 3,
+                ..Default::default()
+            },
+            cpu: Default::default(),
+            overtakes: Default::default(),
+            usage: Default::default(),
+            observations: Default::default(),
+            state: State::open(dir).unwrap(),
+            streams: Default::default(),
+            issued: Default::default(),
+            margin: 100,
+            start: Instant::now(),
+            reading: Reading {
+                sample: Some(policy::Sample {
+                    measured_ms: 0,
+                    total: 2000,
+                    available: 600,
+                    ancestor_free: None,
+                    pressure_closed: false,
+                }),
+                degraded: false,
+                diagnostics: vec!["cpu_bp=1000".into()],
+            },
+        };
+        q.update_cpu(0);
+        for bytes in [800, 700, 400, 300, 200] {
+            q.state.enqueue(bytes.to_string(), bytes).unwrap();
+        }
+        q
+    }
+    #[test]
+    fn bounded_passes_protect_every_skipped_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = queue(dir.path());
+        assert_eq!(q.decision(1, u64::MAX).outcome, Outcome::Wait);
+        for i in [2, 3] {
+            assert_eq!(q.backfill(None), Some(i));
+            let j = &q.state.jobs[i];
+            assert_eq!(q.decision(j.bytes, j.ticket).outcome, Outcome::Grant);
+            q.state.transition(i, Phase::Running).unwrap();
+            q.record_grant(i);
+            q.state.transition(i, Phase::Finished(0)).unwrap();
+        }
+        assert_eq!(q.backfill(None), None);
+        q.state.transition(0, Phase::Cancelled).unwrap();
+        assert_eq!(q.backfill(None), None);
+        assert_eq!(q.decision(200, 5).outcome, Outcome::Wait);
+        q.reading.sample.as_mut().unwrap().available = 800;
+        assert_eq!(q.decision(700, 2).outcome, Outcome::Grant);
+    }
+    #[test]
+    fn no_shortcut_around_safety_or_serial_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = queue(dir.path());
+        q.config.adaptive = false;
+        q.config.max_active = 1;
+        assert_eq!(q.backfill(None), None);
+        q.config.adaptive = true;
+        q.config.max_active = 3;
+        q.state.draining = true;
+        assert_eq!(q.backfill(None), None);
+        q.state.draining = false;
+        q.reading.sample.as_mut().unwrap().pressure_closed = true;
+        assert_eq!(q.backfill(None), None);
+        q.reading.sample.as_mut().unwrap().pressure_closed = false;
+        q.cpu.update(500, Some(8500), 85, 65);
+        assert_eq!(q.backfill(None), None);
+        assert!(q.decision(400, 3).evidence.unwrap().cpu_blocked);
+        for ms in (1000..=4000).step_by(500) {
+            q.cpu.update(ms, Some(6500), 85, 65);
+        }
+        assert_eq!(q.backfill(None), Some(2));
+        q.start = Instant::now() - Duration::from_secs(2);
+        assert_eq!(q.backfill(None), None);
+        q.start = Instant::now();
+        q.state.transition(4, Phase::Uncertain).unwrap();
+        assert_eq!(q.backfill(None), None);
+        let d = q.decision(1, 1);
+        assert_eq!(d.outcome, Outcome::Wait);
+        assert!(d.evidence.unwrap().uncertain);
+        assert_eq!(d.pending_growth, 200);
+    }
+}
