@@ -150,7 +150,8 @@ esac
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
+    # The installer can probe a Unix socket under the synthetic home.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         staging(Path(tmp))
         simulate(Path(tmp) / "temporary home")
     print("Release gate, eight assets, anonymous curl, truncation and pin checks passed")

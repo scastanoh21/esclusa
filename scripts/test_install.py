@@ -202,5 +202,6 @@ esac
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
+    # Keep the Unix socket path below macOS SUN_LEN even with a long runner TMPDIR.
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         test(Path(directory) / "home with spaces & punctuation")
