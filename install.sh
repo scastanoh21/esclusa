@@ -6,7 +6,7 @@ set -eu
 umask 077
 unset GH_DEBUG DEBUG GH_TRACE GIT_TRACE GIT_CURL_VERBOSE TAR_OPTIONS
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
-PUFFKIP_VERSION=0.5.0
+PUFFKIP_VERSION=0.6.0
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 usage() {
     echo 'Usage: sh install.sh [--version X.Y.Z] | --from ARCHIVE.tar.gz | --repo OWNER/REPO [--version X.Y.Z | --run ID]'
@@ -79,10 +79,10 @@ else
         valid_version "$version" || fail 'Invalid version.'
         file=puffkip-$version-$target.tar.gz
         command -v curl >/dev/null || fail 'Install curl or use --from.'
-        curl -q --fail --location --proto '=https' --proto-redir '=https' --silent --show-error \
+        curl -q --connect-timeout 10 --max-time 120 --fail --location --proto '=https' --proto-redir '=https' --silent --show-error \
             -o "$tmp/$file" "https://github.com/scastanoh21/puffkip/releases/download/v$version/$file" ||
             fail 'Download failed. Check network access and release assets.'
-        curl -q --fail --location --proto '=https' --proto-redir '=https' --silent --show-error \
+        curl -q --connect-timeout 10 --max-time 120 --fail --location --proto '=https' --proto-redir '=https' --silent --show-error \
             -o "$tmp/$file.sha256" "https://github.com/scastanoh21/puffkip/releases/download/v$version/$file.sha256" ||
             fail 'Download failed. Check network access and release assets.'
     fi

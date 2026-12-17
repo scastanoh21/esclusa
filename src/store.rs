@@ -111,6 +111,12 @@ impl State {
         Ok(state)
     }
 
+    pub(crate) fn admission_guard(&self) -> io::Result<File> {
+        let guard = File::open(&self.dir)?;
+        guard.try_lock_shared().map_err(io::Error::from)?;
+        Ok(guard)
+    }
+
     pub fn save(&self) -> io::Result<()> {
         let tmp = self.dir.join("state.next");
         let mut file = OpenOptions::new()

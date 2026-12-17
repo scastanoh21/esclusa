@@ -338,10 +338,32 @@ impl Queue {
                     Reply::Error("not queued".into())
                 }
             }
+            Request::Maintenance {
+                host,
+                expected,
+                draining,
+            } => {
+                if host != self.state.host
+                    || expected != self.state.draining
+                    || jobs.iter().any(|j| {
+                        matches!(j.phase, Phase::Running | Phase::Queued | Phase::Uncertain)
+                    })
+                {
+                    Reply::Error("maintenance preconditions changed".into())
+                } else {
+                    self.state.draining = draining;
+                    self.state.save()?;
+                    Reply::Ok
+                }
+            }
             Request::Drain | Request::Resume => {
-                self.state.draining = matches!(request, Request::Drain);
-                self.state.save()?;
-                Reply::Ok
+                if let Ok(_guard) = self.state.admission_guard() {
+                    self.state.draining = matches!(request, Request::Drain);
+                    self.state.save()?;
+                    Reply::Ok
+                } else {
+                    Reply::Error("maintenance in progress".into())
+                }
             }
             _ => Reply::Error("reservation connection required".into()),
         };

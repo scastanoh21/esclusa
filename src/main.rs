@@ -33,20 +33,21 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Install a verified archive offline or fetch a GitHub release.
-    Update {
-        #[arg(long,alias="archive",conflicts_with_all=["repo","run"])]
-        from: Option<std::path::PathBuf>,
-        #[arg(long)]
-        repo: Option<String>,
-        #[arg(long)]
-        version: Option<String>,
-        /// Download an Actions artifact by run ID instead of a release.
-        #[arg(long, conflicts_with = "version")]
-        run: Option<u64>,
+    /// Discover a stable release or verify a chosen archive before upgrading.
+    Update(distribution::Update),
+    /// Manage optional daily update checks or automatic updates.
+    #[command(subcommand)]
+    Updates(puffkip::schedule::Command),
+    #[command(name = "__scheduled", hide = true)]
+    Scheduled {
+        #[arg(value_parser=["notify","apply"])]
+        mode: String,
     },
     /// Restore the previous locally installed binary.
-    Rollback,
+    Rollback {
+        #[arg(long,default_value_t=45,value_parser=clap::value_parser!(u64).range(0..=600))]
+        wait_seconds: u64,
+    },
     /// Preview removal of managed files. Scheduler state is preserved.
     Uninstall {
         #[arg(long, conflicts_with = "dry_run")]
@@ -131,8 +132,9 @@ fn run() -> io::Result<i32> {
             | Action::Integrations(integrations::Command::Enable { .. })
             | Action::Shims(integrations::ShimCommand::Enable { .. })
             | Action::Install { .. }
-            | Action::Update { .. }
-            | Action::Rollback
+            | Action::Update(_)
+            | Action::Scheduled { .. }
+            | Action::Rollback { .. }
             | Action::Service {
                 action: service::Action::Start | service::Action::Restart,
                 ..
@@ -143,13 +145,10 @@ fn run() -> io::Result<i32> {
     }
     match cli.command {
         Action::Install { digest } => distribution::install(&digest),
-        Action::Update {
-            from,
-            repo,
-            version,
-            run,
-        } => distribution::update(from, repo, version, run),
-        Action::Rollback => distribution::rollback(),
+        Action::Update(opts) => distribution::update(opts, cli.json, false),
+        Action::Updates(cmd) => puffkip::schedule::execute(cmd, cli.json),
+        Action::Scheduled { mode } => distribution::scheduled(&mode),
+        Action::Rollback { wait_seconds } => distribution::rollback(wait_seconds),
         Action::Uninstall { yes, .. } => distribution::uninstall(yes),
         Action::Init(options) if options.skill || options.shell.is_some() || options.mcp => {
             setup::execute(options, cli.json)
@@ -303,8 +302,9 @@ fn guard_service_change() -> io::Result<()> {
 
 fn doctor(json: bool) -> io::Result<i32> {
     use puffkip::protocol::Request;
-    let coverage = integrations::diagnostics()
+    let mut coverage = integrations::diagnostics()
         .unwrap_or_else(|e| vec![format!("Integration check failed · {e}")]);
+    coverage.extend(distribution::notice());
     match status_query(Request::Doctor) {
         Ok(mut response) => {
             if let puffkip::protocol::Reply::Doctor { diagnostics, .. } = &mut response.result {

@@ -135,7 +135,7 @@ esac
     assert pipe("--version", "v" + VERSION).returncode == 0
     subprocess.run([entry, "update", "--version", VERSION], env=env, cwd=home,
                    check=True, stdout=subprocess.DEVNULL, timeout=20)
-    assert len(requests.read_text().splitlines()) == 6
+    assert len(requests.read_text().splitlines()) == 4
     # Match the original bootstrap PATH. No curl, gh, wc, tr or cmp.
     for tool in tools.iterdir():
         if tool.name not in {"uname", "mktemp", "rm", "cp", "grep", "tar", "gzip", "chmod",
@@ -146,7 +146,7 @@ esac
     (home / (name + ".sha256")).write_text(line)
     result = pipe("--from", str(local))
     assert result.returncode == 0, result.stderr
-    assert len(requests.read_text().splitlines()) == 6
+    assert len(requests.read_text().splitlines()) == 4
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 //! The shell bootstrap streams one verified binary. All changes to the
 //! installation are serialized here, including offline rollback.
+mod maintenance;
 use crate::{
     brand::{SLUG, VERSION},
     protocol::Phase,
@@ -216,10 +217,20 @@ pub fn install(archive_hash: &str) -> io::Result<i32> {
     let install = Install::open(true)?;
     let _ = install.target(&install.link)?;
     let _ = install.target(&install.previous)?;
-    let bytes = fs::read(env::current_exe()?)?;
+    let dest = stage(&install, &env::current_exe()?, VERSION)?;
+    install.activate(&dest)?;
+    println!(
+        "Installed {SLUG} {VERSION} at {}\nArchive SHA-256 {archive_hash}\nRun {SLUG} init to preview integrations.",
+        install.link.display()
+    );
+    Ok(0)
+}
+
+fn stage(install: &Install, binary: &Path, version: &str) -> io::Result<PathBuf> {
+    let bytes = fs::read(binary)?;
     let dest = install
         .root
-        .join(format!("{SLUG}-{VERSION}-{}", digest(&bytes)));
+        .join(format!("{SLUG}-{version}-{}", digest(&bytes)));
     if !dest.try_exists()? {
         let tmp = install.root.join(format!(".binary-{}", std::process::id()));
         let mut output = OpenOptions::new()
@@ -234,50 +245,35 @@ pub fn install(archive_hash: &str) -> io::Result<i32> {
         fs::remove_file(tmp)?;
         result?;
     }
-    install.activate(&dest)?;
-    println!(
-        "Installed {SLUG} {VERSION} at {}\nArchive SHA-256 {archive_hash}\nRun {SLUG} init to preview integrations.",
-        install.link.display()
-    );
-    Ok(0)
+    install.verify(&dest)?;
+    Ok(dest)
 }
 
-pub fn rollback() -> io::Result<i32> {
-    let _state = stopped()?;
+pub fn rollback(wait: u64) -> io::Result<i32> {
     let install = Install::open(false)?;
     let next = install
         .target(&install.previous)?
         .ok_or_else(|| invalid("no previous version"))?;
-    install.activate(&next)?;
+    let name = next.file_name().unwrap_or_default().to_string_lossy();
+    if (name.starts_with("puffkip-0.5.") || name.starts_with("puffkip-0.4."))
+        && crate::schedule::installed()?
+    {
+        return Err(invalid(
+            "before rollback to an older CLI run puffkip updates disable --yes",
+        ));
+    }
+    maintenance::replace(&install, &next, wait, false)?;
     println!("Restored {}", next.display());
     Ok(0)
 }
 
-pub fn update(
-    from: Option<PathBuf>,
-    repo: Option<String>,
-    version: Option<String>,
-    run: Option<u64>,
-) -> io::Result<i32> {
-    let mut command = Command::new("/bin/sh");
-    command.args(["-c", include_str!("../install.sh"), "install.sh"]);
-    if let Some(file) = from {
-        command.arg("--from").arg(file);
-    }
-    if let Some(repository) = repo {
-        command.arg("--repo").arg(repository);
-    }
-    if let Some(id) = run {
-        command.arg("--run").arg(id.to_string());
-    }
-    if let Some(tag) = version {
-        command.arg("--version").arg(tag);
-    }
-    Ok(command.status()?.code().unwrap_or(1))
-}
-
 pub fn uninstall(apply: bool) -> io::Result<i32> {
     let install = Install::open(false)?;
+    if crate::schedule::installed()? {
+        return Err(invalid(
+            "disable scheduled updates first with puffkip updates disable --yes",
+        ));
+    }
     let current = install
         .target(&install.link)?
         .ok_or_else(|| invalid("no managed installation"))?;
@@ -319,4 +315,190 @@ pub fn uninstall(apply: bool) -> io::Result<i32> {
     }
     // Leave the directory and any files we do not own untouched.
     Ok(0)
+}
+
+#[derive(clap::Args, Default)]
+pub struct Update {
+    /// Query release metadata without downloading or installing anything.
+    #[arg(long,conflicts_with_all=["from","run"])]
+    check: bool,
+    #[arg(long,alias="archive",conflicts_with_all=["repo","run"])]
+    from: Option<PathBuf>,
+    #[arg(long)]
+    repo: Option<String>,
+    #[arg(long)]
+    version: Option<String>,
+    /// Download an Actions artifact by run ID instead of a release.
+    #[arg(long, conflicts_with = "version")]
+    run: Option<u64>,
+    /// Maximum seconds to wait for queued and running jobs.
+    #[arg(long,default_value_t=45,value_parser=clap::value_parser!(u64).range(0..=600))]
+    wait_seconds: u64,
+}
+
+fn fetch(opts: &Update, dir: &Path) -> io::Result<String> {
+    // Keep platform selection, checksum sidecar validation and binary probing
+    // identical to bootstrap. The updater alone activates the staged file.
+    let (verify, _) = include_str!("../install.sh")
+        .split_once(r#""$tmp/puffkip" __install "$hash""#)
+        .ok_or_else(|| invalid("missing bootstrap verification boundary"))?;
+    let script = format!(
+        r#"{verify}cp "$tmp/puffkip" "$stage/binary"
+printf '%s' "$selected" > "$stage/version"
+}}
+{{ main "$@"; }}
+"#
+    );
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", &script, "install.sh"])
+        .env("stage", dir)
+        .env_remove("PUFFKIP_REPO");
+    if let Some(file) = &opts.from {
+        command.arg("--from").arg(file);
+    }
+    if let Some(repo) = &opts.repo {
+        command.arg("--repo").arg(repo);
+    }
+    if let Some(run) = opts.run {
+        command.arg("--run").arg(run.to_string());
+    }
+    if let Some(version) = &opts.version {
+        command.arg("--version").arg(version);
+    }
+    if !command.status()?.success() {
+        return Err(invalid("could not verify update archive"));
+    }
+    fs::read_to_string(dir.join("version"))
+}
+
+pub fn update(mut opts: Update, json: bool, automatic: bool) -> io::Result<i32> {
+    if !automatic && opts.repo.is_none() && opts.from.is_none() {
+        opts.repo = env::var("PUFFKIP_REPO").ok().filter(|s| !s.is_empty());
+    }
+    if opts.from.is_none() && opts.run.is_none() {
+        let latest = match &opts.version {
+            Some(tag) => tag.strip_prefix('v').unwrap_or(tag).to_owned(),
+            None => crate::latest::resolve(opts.repo.as_deref())?,
+        };
+        let available = crate::latest::compare(&latest, VERSION)?.is_gt();
+        if automatic {
+            let _guard = schedule_guard()?;
+            if !crate::schedule::matches_mode(if opts.check { "notify" } else { "apply" })? {
+                return Err(invalid("schedule changed during lookup"));
+            }
+            save_notice(&latest)?
+        }
+        if opts.check || !available {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"current":VERSION,"latest":latest,"available":available})
+                )
+            } else {
+                println!(
+                    "Installed {VERSION} · selected {latest} · {}",
+                    if available {
+                        "update available"
+                    } else {
+                        "no upgrade needed"
+                    }
+                )
+            }
+            return Ok(0);
+        }
+        opts.version = Some(latest);
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("puffkip-update-")
+        .tempdir()?;
+    let selected = fetch(&opts, dir.path())?;
+    if crate::latest::compare(&selected, VERSION)?.is_lt() {
+        return Err(invalid("refusing a downgrade, use rollback"));
+    }
+    let install = Install::open(false)?;
+    if automatic && !crate::schedule::matches_mode("apply")? {
+        return Err(invalid("automatic updates disabled during download"));
+    }
+    let next = stage(&install, &dir.path().join("binary"), &selected)?;
+    if maintenance::replace(&install, &next, opts.wait_seconds, automatic)? {
+        println!("Updated {SLUG} to {selected}");
+    }
+    Ok(0)
+}
+
+pub(crate) fn schedule_guard() -> io::Result<File> {
+    let install = Install::open(false)?;
+    if install.target(&install.link)?.as_deref()
+        != Some(env::current_exe()?.canonicalize()?.as_path())
+    {
+        return Err(invalid(
+            "manage updates with the installed ~/.local/bin/puffkip",
+        ));
+    }
+    Ok(install._lock)
+}
+
+pub(crate) fn notice_removal(home: &Path) -> io::Result<Option<crate::changes::Change>> {
+    use crate::changes::{Change, Node, read};
+    let path = home.join(".puffkip/update-notice.json");
+    let before = read(&path)?;
+    Ok(parse_notice(&before).is_ok().then_some(Change {
+        path,
+        before,
+        after: Node::Missing,
+    }))
+}
+fn save_notice(version: &str) -> io::Result<()> {
+    use crate::changes::{Change, Node, read};
+    let path = home()?.join(".puffkip/update-notice.json");
+    let before = read(&path)?;
+    if before != Node::Missing {
+        parse_notice(&before)?;
+    }
+    let after = Node::File(serde_json::to_vec(
+        &serde_json::json!({"puffkip_latest":version}),
+    )?);
+    crate::changes::commit(&[Change {
+        path,
+        before,
+        after,
+    }])
+}
+fn parse_notice(node: &crate::changes::Node) -> io::Result<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Notice {
+        puffkip_latest: String,
+    }
+    let crate::changes::Node::File(data) = node else {
+        return Err(invalid("unexpected update notice"));
+    };
+    let latest = serde_json::from_slice::<Notice>(data)?.puffkip_latest;
+    crate::latest::compare(&latest, VERSION)?;
+    Ok(latest)
+}
+pub fn notice() -> Option<String> {
+    let path = home().ok()?.join(".puffkip/update-notice.json");
+    let version = parse_notice(&crate::changes::read(&path).ok()?).ok()?;
+    (crate::latest::compare(&version, VERSION).ok()?.is_gt()
+        && crate::schedule::installed().ok()?)
+    .then(|| format!("Puffkip {version} available · run puffkip update"))
+}
+pub fn scheduled(mode: &str) -> io::Result<i32> {
+    if !crate::schedule::matches_mode(mode)? {
+        return Err(invalid("scheduled updates not enabled for this mode"));
+    }
+    if maintenance::busy()? {
+        println!("Skipped update while busy");
+        return Ok(0);
+    }
+    update(
+        Update {
+            check: mode == "notify",
+            ..Update::default()
+        },
+        false,
+        true,
+    )
 }

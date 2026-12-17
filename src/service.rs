@@ -7,14 +7,19 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::brand::{NAME, SERVICE, SLUG, STATE_ENV};
 
 const MAX_DEFINITION_BYTES: u64 = 1024 * 1024;
+const MAX_COMMAND_OUTPUT: usize = 1024 * 1024;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const COMMAND_POLL: Duration = Duration::from_millis(20);
 const TEMP_ATTEMPTS: u64 = 100;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -75,11 +80,11 @@ struct ServiceStatus {
 }
 
 #[derive(Clone, Debug)]
-struct CommandOutcome {
-    success: bool,
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
+pub(crate) struct CommandOutcome {
+    pub(crate) success: bool,
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 trait Runner {
@@ -90,16 +95,168 @@ struct SystemRunner;
 
 impl Runner for SystemRunner {
     fn run(&mut self, program: &str, args: &[String]) -> io::Result<CommandOutcome> {
-        let output = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?;
-        Ok(CommandOutcome {
-            success: output.status.success(),
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        })
+        run_bounded(program, args, COMMAND_TIMEOUT, MAX_COMMAND_OUTPUT)
+    }
+}
+
+pub(crate) fn run_bounded(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    max_output: usize,
+) -> io::Result<CommandOutcome> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let result = collect_bounded_output(&mut child, program, timeout, max_output);
+    match result {
+        Ok((status, stdout, stderr)) => Ok(CommandOutcome {
+            success: status.success(),
+            code: status.code(),
+            stdout: String::from_utf8_lossy(&stdout).trim().to_string(),
+            stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
+        }),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
+    }
+}
+
+fn collect_bounded_output(
+    child: &mut Child,
+    program: &str,
+    timeout: Duration,
+    max_output: usize,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other(format!("{program}: missing stdout pipe")))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other(format!("{program}: missing stderr pipe")))?;
+    set_nonblocking(&stdout)?;
+    set_nonblocking(&stderr)?;
+    let deadline = Instant::now() + timeout;
+    let mut stdout_buffer = Vec::new();
+    let mut stderr_buffer = Vec::new();
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut status: Option<ExitStatus> = None;
+    loop {
+        if stdout_open {
+            read_available(
+                &mut stdout,
+                &mut stdout_open,
+                &mut stdout_buffer,
+                max_output,
+            )?;
+        }
+        if stderr_open {
+            read_available(
+                &mut stderr,
+                &mut stderr_open,
+                &mut stderr_buffer,
+                max_output,
+            )?;
+        }
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        if status.is_some() && !stdout_open && !stderr_open {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{program} timed out"),
+            ));
+        }
+        let mut poll_fds = Vec::with_capacity(2);
+        if stdout_open {
+            poll_fds.push(libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if stderr_open {
+            poll_fds.push(libc::pollfd {
+                fd: stderr.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if poll_fds.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        } else {
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_ms = remaining.min(COMMAND_POLL).as_millis().max(1) as libc::c_int;
+            // SAFETY: poll reads the live pollfd array for the duration of this call.
+            let ready = unsafe {
+                libc::poll(
+                    poll_fds.as_mut_ptr(),
+                    poll_fds.len() as libc::nfds_t,
+                    wait_ms,
+                )
+            };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    let status = status.ok_or_else(|| io::Error::other(format!("{program}: missing status")))?;
+    Ok((status, stdout_buffer, stderr_buffer))
+}
+
+fn set_nonblocking<F: AsRawFd>(pipe: &F) -> io::Result<()> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl only reads flags from this owned descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl only updates flags on this owned descriptor.
+    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn read_available<R: Read>(
+    pipe: &mut R,
+    open: &mut bool,
+    buffer: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => {
+                *open = false;
+                return Ok(());
+            }
+            Ok(count) => {
+                if buffer.len().saturating_add(count) > limit {
+                    return Err(io::Error::other("command output exceeded limit"));
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -142,6 +299,27 @@ impl Spec {
         path_text(&current_exe)?;
 
         let binary = resolve_binary(&home, &current_exe)?;
+        Self::with_binary(kind, home, state_home, binary, uid)
+    }
+
+    fn build_stable(kind: Kind, home: PathBuf, state_home: PathBuf, uid: u32) -> io::Result<Self> {
+        validate_identifier(SLUG, "slug")?;
+        validate_identifier(SERVICE, "service")?;
+        require_absolute(&home, "HOME")?;
+        require_absolute(&state_home, "PUFFKIP_HOME")?;
+        path_text(&home)?;
+        path_text(&state_home)?;
+        let binary = stable_binary_path(&home);
+        Self::with_binary(kind, home, state_home, binary, uid)
+    }
+
+    fn with_binary(
+        kind: Kind,
+        home: PathBuf,
+        state_home: PathBuf,
+        binary: PathBuf,
+        uid: u32,
+    ) -> io::Result<Self> {
         require_absolute(&binary, "service executable")?;
         let binary_text = path_text(&binary)?.to_string();
         let state_text = path_text(&state_home)?.to_string();
@@ -207,21 +385,39 @@ impl<'a> SystemManager<'a> {
         if outcome.success {
             return Ok(outcome);
         }
-        let raw = if !outcome.stderr.is_empty() {
-            outcome.stderr.as_str()
-        } else if !outcome.stdout.is_empty() {
-            outcome.stdout.as_str()
-        } else {
-            "command failed"
-        };
-        let detail: String = raw.chars().take(512).collect();
-        let code = outcome
-            .code
-            .map_or_else(|| "unknown".to_string(), |value| value.to_string());
-        Err(io::Error::other(format!(
-            "{program} failed (exit {code}): {}",
-            detail.trim()
-        )))
+        Err(command_failure(program, &outcome))
+    }
+
+    fn stop_for_maintenance(&mut self, spec: &Spec) -> io::Result<()> {
+        match self.kind {
+            Kind::Launchd => {
+                let args = vec!["bootout".to_string(), spec.launchd_target()];
+                self.checked("launchctl", &args)?;
+            }
+            Kind::Systemd => {
+                let unit = spec.systemd_unit();
+                self.systemctl_checked(&["stop", &unit])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_for_maintenance(&mut self, spec: &Spec) -> io::Result<()> {
+        match self.kind {
+            Kind::Launchd => {
+                let args = vec![
+                    "bootstrap".to_string(),
+                    spec.launchd_domain(),
+                    path_text(&spec.definition_path)?.to_string(),
+                ];
+                self.checked("launchctl", &args)?;
+            }
+            Kind::Systemd => {
+                let unit = spec.systemd_unit();
+                self.systemctl_checked(&["start", &unit])?;
+            }
+        }
+        Ok(())
     }
 
     fn launchd_loaded(&mut self, spec: &Spec) -> io::Result<bool> {
@@ -431,7 +627,7 @@ struct Environment {
 }
 
 impl Environment {
-    fn from_process() -> io::Result<Self> {
+    fn base() -> io::Result<(PathBuf, PathBuf, u32)> {
         let home = std::env::var_os("HOME")
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing HOME"))?;
         let home = PathBuf::from(home);
@@ -439,9 +635,12 @@ impl Environment {
             Some(value) => PathBuf::from(value),
             None => home.join(format!(".{SLUG}")),
         };
+        Ok((home, state_home, current_uid()))
+    }
+
+    fn from_process() -> io::Result<Self> {
+        let (home, state_home, uid) = Self::base()?;
         let current_exe = std::env::current_exe()?;
-        // SAFETY: geteuid has no preconditions and does not mutate state.
-        let uid = unsafe { libc::geteuid() };
         Ok(Self {
             home,
             state_home,
@@ -449,6 +648,291 @@ impl Environment {
             uid,
         })
     }
+}
+
+/// Return the verified main PID of the currently installed managed user
+/// service, or `None` when the service is absent or clearly stopped.
+pub(crate) fn managed_pid() -> io::Result<Option<u32>> {
+    let spec = stable_spec_for_process()?;
+    let mut runner = SystemRunner;
+    managed_pid_with(&spec, &mut runner)
+}
+
+/// Stop the managed user service only after confirming its main PID still
+/// matches `expected`. Keep the definition and startup policy intact.
+pub(crate) fn maintenance_stop(expected: u32) -> io::Result<()> {
+    let spec = stable_spec_for_process()?;
+    let mut runner = SystemRunner;
+    maintenance_stop_with(&spec, expected, &mut runner)
+}
+
+/// Validate the exact current service definition and stable executable link,
+/// then start the managed user service without changing its configuration.
+pub(crate) fn maintenance_start() -> io::Result<()> {
+    let spec = stable_spec_for_process()?;
+    let mut runner = SystemRunner;
+    maintenance_start_with(&spec, &mut runner)
+}
+
+fn stable_spec_for_process() -> io::Result<Spec> {
+    let kind = Kind::current()?;
+    let (home, state_home, uid) = Environment::base()?;
+    Spec::build_stable(kind, home, state_home, uid)
+}
+
+fn managed_pid_with(spec: &Spec, runner: &mut dyn Runner) -> io::Result<Option<u32>> {
+    let state = match inspect_definition(spec) {
+        Ok(state) => state,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match state {
+        DefinitionState::Missing => return Ok(None),
+        DefinitionState::Current => {}
+        DefinitionState::Outdated => {
+            return Err(refuse(format!(
+                "service definition is not current for the stable installation: {}",
+                spec.definition_path.display()
+            )));
+        }
+    }
+    match spec.kind {
+        Kind::Launchd => launchd_managed_pid(spec, runner),
+        Kind::Systemd => systemd_managed_pid(spec, runner),
+    }
+}
+
+fn systemd_managed_pid(spec: &Spec, runner: &mut dyn Runner) -> io::Result<Option<u32>> {
+    let unit = spec.systemd_unit();
+    let args = vec![
+        "--user".to_string(),
+        "show".to_string(),
+        unit,
+        "--property=MainPID".to_string(),
+        "--value".to_string(),
+    ];
+    let outcome = runner.run("systemctl", &args)?;
+    if !outcome.success {
+        return Err(command_failure("systemctl show", &outcome));
+    }
+    parse_systemd_main_pid(&outcome.stdout)
+}
+
+fn launchd_managed_pid(spec: &Spec, runner: &mut dyn Runner) -> io::Result<Option<u32>> {
+    let args = vec!["print".to_string(), spec.launchd_target()];
+    let outcome = runner.run("launchctl", &args)?;
+    if !outcome.success {
+        return if launchd_not_loaded(&outcome) {
+            Ok(None)
+        } else {
+            Err(command_failure("launchctl", &outcome))
+        };
+    }
+    parse_launchd_pid(&outcome.stdout)
+}
+
+fn parse_systemd_main_pid(stdout: &str) -> io::Result<Option<u32>> {
+    let text = stdout.trim();
+    if text.is_empty() || text.lines().count() != 1 {
+        return Err(ambiguous("systemd reported no single MainPID value"));
+    }
+    if text == "0" {
+        return Ok(None);
+    }
+    parse_positive_pid(text)
+        .map(Some)
+        .ok_or_else(|| ambiguous(format!("systemd reported invalid MainPID: {text}")))
+}
+
+fn brace_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for character in line.chars() {
+        match (in_quotes, escaped, character) {
+            (true, true, _) => escaped = false,
+            (true, false, '\\') => escaped = true,
+            (true, false, '"') => in_quotes = false,
+            (false, _, '"') => in_quotes = true,
+            (false, _, '{') => delta += 1,
+            (false, _, '}') => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn parse_launchd_pid(stdout: &str) -> io::Result<Option<u32>> {
+    let has_blocks = stdout.lines().any(|line| brace_delta(line) > 0);
+    let top_level_depth = if has_blocks { 1 } else { 0 };
+    let mut depth = 0i32;
+    let mut found: Option<u32> = None;
+    let mut state: Option<String> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let delta = brace_delta(trimmed);
+        let top_level = depth == top_level_depth && delta == 0;
+        if top_level && let Some(value) = trimmed.strip_prefix("state = ") {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(ambiguous("launchd reported an empty state"));
+            }
+            if let Some(previous) = state.as_deref()
+                && previous != value
+            {
+                return Err(ambiguous("launchd reported conflicting states"));
+            }
+            if state.is_none() {
+                state = Some(value.to_string());
+            }
+        } else if top_level && let Some(value) = trimmed.strip_prefix("pid = ") {
+            let pid = parse_positive_pid(value.trim())
+                .ok_or_else(|| ambiguous(format!("launchd reported invalid pid: {value}")))?;
+            if found.replace(pid).is_some() {
+                return Err(ambiguous("launchd reported multiple pid values"));
+            }
+        }
+        depth += delta;
+    }
+    if let Some(pid) = found {
+        return match state.as_deref() {
+            None | Some("running") => Ok(Some(pid)),
+            Some(other) => Err(ambiguous(format!(
+                "launchd reported pid with unexpected state: {other}"
+            ))),
+        };
+    }
+    match state.as_deref() {
+        Some("running") => Err(ambiguous("launchd reported running without pid")),
+        Some("not running" | "waiting" | "exited" | "spawn scheduled" | "stopped") => Ok(None),
+        Some(other) => Err(ambiguous(format!(
+            "launchd reported an ambiguous state: {other}"
+        ))),
+        None => Err(ambiguous("launchd reported no state or pid")),
+    }
+}
+
+fn parse_positive_pid(value: &str) -> Option<u32> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let pid = value.parse::<u32>().ok()?;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    Some(pid)
+}
+
+fn launchd_not_loaded(outcome: &CommandOutcome) -> bool {
+    if outcome.success {
+        return false;
+    }
+    if outcome.code == Some(113) {
+        return true;
+    }
+    let combined = format!("{}\n{}", outcome.stdout, outcome.stderr).to_ascii_lowercase();
+    combined.contains("could not find service")
+        || combined.contains("service not found")
+        || combined.contains("not loaded")
+}
+
+fn maintenance_stop_with(spec: &Spec, expected: u32, runner: &mut dyn Runner) -> io::Result<()> {
+    match managed_pid_with(spec, runner)? {
+        Some(pid) if pid == expected => {}
+        Some(pid) => {
+            return Err(refuse(format!(
+                "managed service pid changed from {expected} to {pid}"
+            )));
+        }
+        None => return Err(refuse("managed service is not running")),
+    }
+    let mut manager = SystemManager::new(spec.kind, runner);
+    manager.stop_for_maintenance(spec)
+}
+
+fn maintenance_start_with(spec: &Spec, runner: &mut dyn Runner) -> io::Result<()> {
+    let stable = stable_binary_path(&spec.home);
+    if spec.binary != stable {
+        return Err(refuse(format!(
+            "service definition does not use the stable executable: {}",
+            stable.display()
+        )));
+    }
+    match inspect_definition(spec)? {
+        DefinitionState::Current => {}
+        DefinitionState::Missing => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "service definition is not installed: {}",
+                    spec.definition_path.display()
+                ),
+            ));
+        }
+        DefinitionState::Outdated => {
+            return Err(refuse(format!(
+                "service definition is not current for the stable installation: {}",
+                spec.definition_path.display()
+            )));
+        }
+    }
+    validate_stable_link(&spec.home, &spec.binary)?;
+    let mut manager = SystemManager::new(spec.kind, runner);
+    manager.start_for_maintenance(spec)
+}
+
+fn validate_stable_link(home: &Path, link: &Path) -> io::Result<()> {
+    if link != stable_binary_path(home) {
+        return Err(refuse(format!(
+            "refusing non-stable executable link: {}",
+            link.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(link).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            refuse(format!(
+                "stable executable link is missing: {}",
+                link.display()
+            ))
+        } else {
+            error
+        }
+    })?;
+    if !meta.file_type().is_symlink() {
+        return Err(refuse(format!(
+            "stable executable link is not a symlink: {}",
+            link.display()
+        )));
+    }
+    if meta.uid() != current_uid() {
+        return Err(refuse(format!(
+            "refusing stable executable link not owned by this user: {}",
+            link.display()
+        )));
+    }
+    let target = fs::metadata(link).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            refuse(format!(
+                "stable executable link target is missing: {}",
+                link.display()
+            ))
+        } else {
+            error
+        }
+    })?;
+    if !target.is_file() || target.mode() & 0o111 == 0 {
+        return Err(refuse(format!(
+            "stable executable link target is not executable: {}",
+            link.display()
+        )));
+    }
+    if target.uid() != current_uid() {
+        return Err(refuse(format!(
+            "refusing stable executable target not owned by this user: {}",
+            link.display()
+        )));
+    }
+    Ok(())
 }
 
 fn execute_with<M: Manager>(
@@ -746,8 +1230,12 @@ fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+fn stable_binary_path(home: &Path) -> PathBuf {
+    home.join(".local").join("bin").join(SLUG)
+}
+
 fn resolve_binary(home: &Path, current_exe: &Path) -> io::Result<PathBuf> {
-    let link = home.join(".local").join("bin").join(SLUG);
+    let link = stable_binary_path(home);
     let is_link = fs::symlink_metadata(&link)
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false);
@@ -920,6 +1408,25 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
 
 fn refuse(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
+}
+
+fn ambiguous(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn command_failure(program: &str, outcome: &CommandOutcome) -> io::Error {
+    let raw = if !outcome.stderr.is_empty() {
+        outcome.stderr.as_str()
+    } else if !outcome.stdout.is_empty() {
+        outcome.stdout.as_str()
+    } else {
+        "command failed"
+    };
+    let detail: String = raw.chars().take(512).collect();
+    let code = outcome
+        .code
+        .map_or_else(|| "unknown".to_string(), |value| value.to_string());
+    io::Error::other(format!("{program} failed (exit {code}): {}", detail.trim()))
 }
 
 fn current_uid() -> u32 {
@@ -1179,7 +1686,7 @@ fn remove_definition(spec: &Spec) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -1990,5 +2497,583 @@ mod tests {
                 .join("LaunchAgents/io.puffkip.daemon.plist")
                 .exists()
         );
+    }
+
+    enum ScriptedResponse {
+        Outcome(CommandOutcome),
+        Error(io::ErrorKind, &'static str),
+    }
+
+    impl ScriptedResponse {
+        fn ok(stdout: &str) -> Self {
+            Self::Outcome(CommandOutcome {
+                success: true,
+                code: Some(0),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        }
+
+        fn fail(code: i32, stderr: &str) -> Self {
+            Self::Outcome(CommandOutcome {
+                success: false,
+                code: Some(code),
+                stdout: String::new(),
+                stderr: stderr.to_string(),
+            })
+        }
+    }
+
+    struct ScriptedRunner {
+        calls: Vec<(String, Vec<String>)>,
+        responses: VecDeque<ScriptedResponse>,
+    }
+
+    impl ScriptedRunner {
+        fn new(responses: Vec<ScriptedResponse>) -> Self {
+            Self {
+                calls: Vec::new(),
+                responses: responses.into_iter().collect(),
+            }
+        }
+    }
+
+    impl Runner for ScriptedRunner {
+        fn run(&mut self, program: &str, args: &[String]) -> io::Result<CommandOutcome> {
+            self.calls.push((program.to_string(), args.to_vec()));
+            match self.responses.pop_front() {
+                Some(ScriptedResponse::Outcome(outcome)) => Ok(outcome),
+                Some(ScriptedResponse::Error(kind, message)) => Err(io::Error::new(kind, message)),
+                None => Err(io::Error::other(format!(
+                    "unexpected command: {program} {args:?}"
+                ))),
+            }
+        }
+    }
+
+    fn stable_spec_for(kind: Kind, home: &Path) -> Spec {
+        Spec::build_stable(
+            kind,
+            home.to_path_buf(),
+            home.join(".puffkip"),
+            current_uid(),
+        )
+        .unwrap()
+    }
+
+    fn write_current_definition(spec: &Spec) {
+        fs::create_dir_all(spec.definition_path.parent().unwrap()).unwrap();
+        fs::write(&spec.definition_path, spec.content.as_bytes()).unwrap();
+    }
+
+    fn write_stable_link(home: &Path) -> PathBuf {
+        let target = home.join("opt/puffkip-1/bin/puffkip");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"binary").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = home.join(".local/bin/puffkip");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&target, &link).unwrap();
+        link
+    }
+
+    #[test]
+    fn stable_spec_uses_absolute_link_regardless_of_current_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let link = write_stable_link(home);
+        let other = home.join("opt/puffkip-2/bin/puffkip");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, b"newer").unwrap();
+        for kind in [Kind::Launchd, Kind::Systemd] {
+            let build = Spec::build(
+                kind,
+                home.to_path_buf(),
+                home.join(".puffkip"),
+                other.clone(),
+                current_uid(),
+            )
+            .unwrap();
+            assert_eq!(build.binary, other);
+            let stable = stable_spec_for(kind, home);
+            assert_eq!(stable.binary, link);
+            assert_eq!(stable.binary, home.join(".local/bin/puffkip"));
+            assert!(stable.content.contains(link.to_str().unwrap()));
+            assert!(!stable.content.contains(other.to_str().unwrap()));
+            assert!(is_owned_definition(kind, &stable.content));
+        }
+    }
+
+    #[test]
+    fn managed_pid_requires_current_definition_for_stable_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let systemd = stable_spec_for(Kind::Systemd, home);
+        let mut runner = ScriptedRunner::new(Vec::new());
+        assert_eq!(managed_pid_with(&systemd, &mut runner).unwrap(), None);
+        assert!(runner.calls.is_empty());
+
+        let launchd = stable_spec_for(Kind::Launchd, home);
+        assert_eq!(managed_pid_with(&launchd, &mut runner).unwrap(), None);
+        assert!(runner.calls.is_empty());
+
+        write_current_definition(&systemd);
+        let mut ok_runner = ScriptedRunner::new(vec![ScriptedResponse::ok("1234\n")]);
+        assert_eq!(
+            managed_pid_with(&systemd, &mut ok_runner).unwrap(),
+            Some(1234)
+        );
+        assert_eq!(
+            ok_runner.calls,
+            vec![(
+                "systemctl".to_string(),
+                strings(&[
+                    "--user",
+                    "show",
+                    "io.puffkip.daemon.service",
+                    "--property=MainPID",
+                    "--value"
+                ])
+            )]
+        );
+
+        let other = home.join("opt/other/puffkip");
+        let outdated = Spec::build(
+            Kind::Systemd,
+            home.to_path_buf(),
+            home.join(".puffkip"),
+            other,
+            current_uid(),
+        )
+        .unwrap();
+        fs::write(&systemd.definition_path, &outdated.content).unwrap();
+        let mut outdated_runner = ScriptedRunner::new(Vec::new());
+        let error = managed_pid_with(&systemd, &mut outdated_runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(outdated_runner.calls.is_empty());
+
+        let other_state = Spec::build_stable(
+            Kind::Systemd,
+            home.to_path_buf(),
+            home.join("other-state"),
+            current_uid(),
+        )
+        .unwrap();
+        fs::write(&systemd.definition_path, &other_state.content).unwrap();
+        let mut state_runner = ScriptedRunner::new(Vec::new());
+        let error = managed_pid_with(&systemd, &mut state_runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(state_runner.calls.is_empty());
+    }
+
+    #[test]
+    fn systemd_managed_pid_parses_exact_main_pid_and_refuses_ambiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(Kind::Systemd, home);
+        write_current_definition(&spec);
+
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok("4321\n")]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), Some(4321));
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok("0\n")]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), None);
+
+        for stdout in [
+            "",
+            "not-a-pid",
+            "12 34",
+            "-1",
+            "12\n34",
+            "2147483648",
+            "4294967296",
+        ] {
+            let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok(stdout)]);
+            let error = managed_pid_with(&spec, &mut runner).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "stdout {stdout:?}"
+            );
+            assert_eq!(runner.calls.len(), 1);
+        }
+
+        let mut runner =
+            ScriptedRunner::new(vec![ScriptedResponse::fail(1, "Failed to connect to bus")]);
+        let error = managed_pid_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("Failed to connect to bus"));
+        assert_eq!(runner.calls.len(), 1);
+
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::Error(
+            io::ErrorKind::NotFound,
+            "systemctl missing",
+        )]);
+        let error = managed_pid_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn launchd_managed_pid_parses_exact_pid_and_refuses_ambiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(Kind::Launchd, home);
+        write_current_definition(&spec);
+        let target = spec.launchd_target();
+
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok(
+            "\tstate = running\n\tpid = 2468\n",
+        )]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), Some(2468));
+        assert_eq!(
+            runner.calls,
+            vec![("launchctl".to_string(), strings(&["print", &target]))]
+        );
+
+        let mut runner =
+            ScriptedRunner::new(vec![ScriptedResponse::ok("state = running\npid = 1\n")]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), Some(1));
+
+        let nested_running = "gui/501/io.puffkip.daemon = {\n\
+\tactive count = 1\n\
+\tpath = /tmp/io.puffkip.daemon.plist\n\
+\ttype = LaunchAgent\n\
+\tstate = running\n\
+\tprogram = /tmp/.local/bin/puffkip\n\
+\targuments = {\n\
+\t\t/tmp/.local/bin/puffkip\n\
+\t\tdaemon\n\
+\t}\n\
+\tpid = 3210\n\
+\tresource coalition = {\n\
+\t\tstate = active\n\
+\t\tpid = 3210\n\
+\t\tpath = /tmp/io.puffkip.daemon.plist\n\
+\t}\n\
+\tendpoints = {\n\
+\t\tstate = active\n\
+\t}\n\
+\tlast exit code = 0\n\
+}\n";
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok(nested_running)]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), Some(3210));
+
+        let nested_stopped = "gui/501/io.puffkip.daemon = {\n\
+\tactive count = 0\n\
+\tstate = not running\n\
+\tresource coalition = {\n\
+\t\tstate = active\n\
+\t}\n\
+}\n";
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok(nested_stopped)]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), None);
+
+        let nested_single_line = "gui/501/io.puffkip.daemon = {\n\
+\tstate = running\n\
+\tpid = 4321\n\
+\tresource coalition = { state = active }\n\
+}\n";
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok(nested_single_line)]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), Some(4321));
+
+        for stdout in [
+            "state = not running\n",
+            "state = waiting\n",
+            "state = exited\n",
+            "state = spawn scheduled\n",
+        ] {
+            let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok(stdout)]);
+            assert_eq!(
+                managed_pid_with(&spec, &mut runner).unwrap(),
+                None,
+                "stdout {stdout:?}"
+            );
+        }
+
+        for stdout in [
+            "",
+            "state = running\n",
+            "state = running\npid = 0\n",
+            "state = running\npid = abc\n",
+            "state = running\npid = -5\n",
+            "state = running\npid = 1\npid = 2\n",
+            "state = running\npid = 1\npid = 1\n",
+            "state = not running\npid = 1\n",
+            "state = unknown\n",
+            "state = suspended\n",
+        ] {
+            let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok(stdout)]);
+            let error = managed_pid_with(&spec, &mut runner).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "stdout {stdout:?}"
+            );
+        }
+
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::fail(
+            113,
+            "Could not find service \"io.puffkip.daemon\" in domain for port",
+        )]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), None);
+
+        let mut runner =
+            ScriptedRunner::new(vec![ScriptedResponse::fail(1, "Could not find service")]);
+        assert_eq!(managed_pid_with(&spec, &mut runner).unwrap(), None);
+
+        let mut runner =
+            ScriptedRunner::new(vec![ScriptedResponse::fail(1, "Operation not permitted")]);
+        let error = managed_pid_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("Operation not permitted"));
+    }
+
+    #[test]
+    fn systemd_maintenance_stop_rechecks_expected_pid_and_only_stops() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(Kind::Systemd, home);
+        write_current_definition(&spec);
+        let original = fs::read_to_string(&spec.definition_path).unwrap();
+
+        let mut runner = ScriptedRunner::new(vec![
+            ScriptedResponse::ok("555\n"),
+            ScriptedResponse::ok(""),
+        ]);
+        maintenance_stop_with(&spec, 555, &mut runner).unwrap();
+        assert_eq!(
+            runner.calls,
+            vec![
+                (
+                    "systemctl".to_string(),
+                    strings(&[
+                        "--user",
+                        "show",
+                        "io.puffkip.daemon.service",
+                        "--property=MainPID",
+                        "--value"
+                    ])
+                ),
+                (
+                    "systemctl".to_string(),
+                    strings(&["--user", "stop", "io.puffkip.daemon.service"])
+                ),
+            ]
+        );
+        assert_eq!(fs::read_to_string(&spec.definition_path).unwrap(), original);
+        assert!(spec.definition_path.exists());
+
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok("556\n")]);
+        let error = maintenance_stop_with(&spec, 555, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(runner.calls.len(), 1);
+        assert_eq!(fs::read_to_string(&spec.definition_path).unwrap(), original);
+
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok("0\n")]);
+        let error = maintenance_stop_with(&spec, 555, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(runner.calls.len(), 1);
+        assert_eq!(fs::read_to_string(&spec.definition_path).unwrap(), original);
+
+        let mut runner = ScriptedRunner::new(vec![
+            ScriptedResponse::ok("555\n"),
+            ScriptedResponse::fail(1, "stop refused"),
+        ]);
+        let error = maintenance_stop_with(&spec, 555, &mut runner).unwrap_err();
+        assert!(error.to_string().contains("stop refused"));
+        assert_eq!(runner.calls.len(), 2);
+        assert_eq!(fs::read_to_string(&spec.definition_path).unwrap(), original);
+    }
+
+    #[test]
+    fn launchd_maintenance_stop_rechecks_expected_pid_and_only_boots_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(Kind::Launchd, home);
+        write_current_definition(&spec);
+        let original = fs::read_to_string(&spec.definition_path).unwrap();
+        let target = spec.launchd_target();
+
+        let mut runner = ScriptedRunner::new(vec![
+            ScriptedResponse::ok("\tstate = running\n\tpid = 777\n"),
+            ScriptedResponse::ok(""),
+        ]);
+        maintenance_stop_with(&spec, 777, &mut runner).unwrap();
+        assert_eq!(
+            runner.calls,
+            vec![
+                ("launchctl".to_string(), strings(&["print", &target])),
+                ("launchctl".to_string(), strings(&["bootout", &target])),
+            ]
+        );
+        assert_eq!(fs::read_to_string(&spec.definition_path).unwrap(), original);
+        assert!(spec.definition_path.exists());
+
+        let mut runner =
+            ScriptedRunner::new(vec![ScriptedResponse::ok("state = running\npid = 778\n")]);
+        let error = maintenance_stop_with(&spec, 777, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(runner.calls.len(), 1);
+        assert_eq!(fs::read_to_string(&spec.definition_path).unwrap(), original);
+
+        let mut runner =
+            ScriptedRunner::new(vec![ScriptedResponse::fail(113, "Could not find service")]);
+        let error = maintenance_stop_with(&spec, 777, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(runner.calls.len(), 1);
+
+        let mut runner = ScriptedRunner::new(vec![
+            ScriptedResponse::ok("state = running\npid = 777\n"),
+            ScriptedResponse::fail(1, "bootout failed"),
+        ]);
+        let error = maintenance_stop_with(&spec, 777, &mut runner).unwrap_err();
+        assert!(error.to_string().contains("bootout failed"));
+        assert_eq!(runner.calls.len(), 2);
+        assert_eq!(fs::read_to_string(&spec.definition_path).unwrap(), original);
+    }
+
+    fn exercise_maintenance_start(kind: Kind) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(kind, home);
+        write_current_definition(&spec);
+        let link = write_stable_link(home);
+        let original = fs::read_to_string(&spec.definition_path).unwrap();
+        let mut runner = ScriptedRunner::new(vec![ScriptedResponse::ok("")]);
+        maintenance_start_with(&spec, &mut runner).unwrap();
+        let expected = match kind {
+            Kind::Systemd => vec![(
+                "systemctl".to_string(),
+                strings(&["--user", "start", "io.puffkip.daemon.service"]),
+            )],
+            Kind::Launchd => {
+                let domain = spec.launchd_domain();
+                let path = spec.definition_path.to_str().unwrap();
+                vec![(
+                    "launchctl".to_string(),
+                    strings(&["bootstrap", &domain, path]),
+                )]
+            }
+        };
+        assert_eq!(runner.calls, expected);
+        assert_eq!(fs::read_to_string(&spec.definition_path).unwrap(), original);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(kind, home);
+        write_stable_link(home);
+        let mut runner = ScriptedRunner::new(Vec::new());
+        let error = maintenance_start_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(runner.calls.is_empty());
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(kind, home);
+        let other_state = Spec::build_stable(
+            kind,
+            home.to_path_buf(),
+            home.join("other-state"),
+            current_uid(),
+        )
+        .unwrap();
+        fs::create_dir_all(spec.definition_path.parent().unwrap()).unwrap();
+        fs::write(&spec.definition_path, &other_state.content).unwrap();
+        write_stable_link(home);
+        let mut runner = ScriptedRunner::new(Vec::new());
+        let error = maintenance_start_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(runner.calls.is_empty());
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(kind, home);
+        write_current_definition(&spec);
+        let mut runner = ScriptedRunner::new(Vec::new());
+        let error = maintenance_start_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(runner.calls.is_empty());
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(kind, home);
+        write_current_definition(&spec);
+        let link = home.join(".local/bin/puffkip");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(&link, b"not a symlink").unwrap();
+        let mut runner = ScriptedRunner::new(Vec::new());
+        let error = maintenance_start_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(runner.calls.is_empty());
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(kind, home);
+        write_current_definition(&spec);
+        let link = home.join(".local/bin/puffkip");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(home.join("missing-target"), &link).unwrap();
+        let mut runner = ScriptedRunner::new(Vec::new());
+        let error = maintenance_start_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(runner.calls.is_empty());
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let spec = stable_spec_for(kind, home);
+        write_current_definition(&spec);
+        let target = home.join("opt/puffkip-1/bin/puffkip");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"binary").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = home.join(".local/bin/puffkip");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&target, &link).unwrap();
+        let mut runner = ScriptedRunner::new(Vec::new());
+        let error = maintenance_start_with(&spec, &mut runner).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(runner.calls.is_empty());
+    }
+
+    #[test]
+    fn systemd_maintenance_start_validates_current_definition_and_stable_link() {
+        exercise_maintenance_start(Kind::Systemd);
+    }
+
+    #[test]
+    fn launchd_maintenance_start_validates_current_definition_and_stable_link() {
+        exercise_maintenance_start(Kind::Launchd);
+    }
+
+    #[test]
+    fn bounded_runner_returns_output_and_enforces_timeout() {
+        let outcome = run_bounded(
+            "/bin/sh",
+            &strings(&["-c", "printf out; printf err >&2"]),
+            Duration::from_secs(2),
+            1024,
+        )
+        .unwrap();
+        assert!(outcome.success);
+        assert_eq!(outcome.stdout, "out");
+        assert_eq!(outcome.stderr, "err");
+
+        let error = run_bounded(
+            "/bin/sh",
+            &strings(&["-c", "exec sleep 5"]),
+            Duration::from_millis(50),
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        let error = run_bounded(
+            "/bin/sh",
+            &strings(&["-c", "printf 1234567890"]),
+            Duration::from_secs(2),
+            4,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
     }
 }

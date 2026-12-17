@@ -15,7 +15,7 @@ Daemon startup requires an absolute HOME even with a custom runtime. Preflight c
 
 ## Public GitHub Releases
 
-Puffkip 0.5.0 is distributed through public GitHub Releases. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.6.0 in development. Examples using that version require a corresponding release or a local archive. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -31,16 +31,16 @@ puffkip top --demo
 puffkip init --non-interactive --shell zsh --skill --dry-run
 ```
 
-The installer reads its default version from the downloaded script. A script from the v0.5.0 release installs 0.5.0 even if a newer release exists. Use `sh install.sh --version X.Y.Z` to override that version. Without `--from`, `--repo`, `--run` or `PUFFKIP_REPO`, the script downloads the matching archive and checksum anonymously with `curl` from the public GitHub Release. No GitHub account or `gh` installation is required for this path.
+The installer reads its default version from the downloaded script. A versioned script keeps its embedded pin even when a newer release exists. Use `sh install.sh --version X.Y.Z` to override that version. Without `--from`, `--repo`, `--run` or `PUFFKIP_REPO`, the script downloads the matching archive and checksum anonymously with `curl` from the public GitHub Release. No GitHub account or `gh` installation is required for this path.
 
-For a reviewed and pinned v0.5.0 install, download the installer and matching archive from the v0.5.0 release, verify both checksums against a trusted source and inspect the script before executing it. Substitute your platform suffix from the table below. Use `sha256sum -c` on Linux and `shasum -a 256 -c` on macOS.
+For a reviewed and pinned v0.6.0 install, download the installer and matching archive from the v0.6.0 release, verify both checksums against a trusted source and inspect the script before executing it. Substitute your platform suffix from the table below. Use `sha256sum -c` on Linux and `shasum -a 256 -c` on macOS.
 
 ```sh
 (
 set -eu
 target=aarch64-apple-darwin
-archive=puffkip-0.5.0-$target.tar.gz
-base=https://github.com/scastanoh21/puffkip/releases/download/v0.5.0
+archive=puffkip-0.6.0-$target.tar.gz
+base=https://github.com/scastanoh21/puffkip/releases/download/v0.6.0
 curl -fsSL "$base/install.sh" -o install.sh
 curl -fsSL "$base/install.sh.sha256" -o install.sh.sha256
 curl -fsSL "$base/$archive" -o "$archive"
@@ -54,7 +54,7 @@ less install.sh
 After successful verification and review, install from that same directory.
 
 ```sh
-sh install.sh --from ./puffkip-0.5.0-aarch64-apple-darwin.tar.gz
+sh install.sh --from ./puffkip-0.6.0-aarch64-apple-darwin.tar.gz
 ```
 
 Fetch checksum files from an independently trusted source or compare them with values you already trust. The release files and the installer are unsigned. Checksums detect corruption but do not authenticate the publisher. There is no signature or notarization to prove who built or published the files.
@@ -65,7 +65,7 @@ With a trusted copy of `install.sh`, `--repo OWNER/REPO`, `--run ID` and the `PU
 repo=scastanoh21/puffkip
 run=123456
 sh install.sh --repo "$repo" --run "$run"
-sh install.sh --repo "$repo" --version 0.5.0
+sh install.sh --repo "$repo" --version 0.6.0
 sh install.sh --repo "$repo"
 PUFFKIP_REPO="$repo" sh install.sh
 ```
@@ -73,14 +73,14 @@ PUFFKIP_REPO="$repo" sh install.sh
 For an anonymous release override without `gh`, use a trusted installer with `--version`.
 
 ```sh
-sh install.sh --version 0.5.0
+sh install.sh --version 0.6.0
 ```
 
 The installer checks the platform, checksum and executable version. It places content-addressed binaries under `~/.local/opt/puffkip` and switches `~/.local/bin/puffkip` atomically. Foreign links and edited binaries are refused. For an older manual installation, first stop the old daemon, inspect the existing link and move it aside yourself. Keep the old binary and state.
 
 ## Puffkip packages
 
-Version 0.5.0 installs a native executable without Rust, Python or root access. Artifacts from this public repository are accessible to signed-in users. Homebrew and crates.io are deferred. Each archive contains one versioned directory with the binary, README, documentation and shared skill. The installer extracts the binary only. The skill and adapter generators are embedded.
+Version 0.6.0 installs a native executable without Rust, Python or root access. Artifacts from this public repository are accessible to signed-in users. Homebrew and crates.io are deferred. Each archive contains one versioned directory with the binary, README, documentation and shared skill. The installer extracts the binary only. The skill and adapter generators are embedded.
 
 | Machine | Artifact | Archive suffix |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ gh run download "$run" -R "$repo" -n "$artifact" -D package
 cd package
 ```
 
-Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.5.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. Pushing main or creating a tag alone never publishes anything.
+Artifacts expire after seven days. The **Puffkip packages** workflow runs only on `workflow_dispatch`. Ordinary dispatches upload manual build artifacts only. Publication happens only when a repository operator dispatches with `publish=true` on the version tag matching `Cargo.toml`, such as `v0.6.0`. The release job checks the version tag and all checksums, then creates the GitHub Release with the three archives, their `.sha256` sidecars, `install.sh` and `install.sh.sha256`. Pushing main or creating a tag alone never publishes anything.
 
 ## Verify and install offline
 
@@ -274,20 +274,56 @@ Never resubmit work under a fresh ID to bypass a queue or an uncertain reservati
 
 ## Upgrade and rollback
 
-After draining and resolving every job, stop the daemon. Keep the same private state directory. Choose one update source.
+### Moving from 0.5.0
+
+Check `puffkip --version` first. The 0.5.0 updater uses an embedded pin and requires a stopped daemon. Follow the drain procedure above, record the host ID and original admission state, then stop the managed service with `puffkip service stop`. Use a verified local archive with `puffkip update --from PATH`, or specify `puffkip update --version 0.6.0` once the release exists. Start the same service with `puffkip service start`, verify the host and job history with `puffkip status --json` and resume only if the queue was previously open.
+
+### Updating with 0.6.0
 
 ```sh
-puffkip update --from "/path/to/verified/puffkip-0.5.0-aarch64-apple-darwin.tar.gz"
-puffkip update --version 0.5.0
+puffkip update --check
+puffkip update --check --json
+puffkip update --wait-seconds 45
+```
+
+The check queries the latest stable public release anonymously using curl. It does not stage files or contact a service manager. An explicit `--check --version X.Y.Z` compares a pin locally. The JSON fields are `current`, `latest` and `available`. Bare `puffkip update` skips equal or older versions before downloading assets. A failed lookup exits without changing the installation. Unset `PUFFKIP_REPO` to use the anonymous default.
+
+Choose one alternative for a pin, an offline archive with adjacent checksum or an authenticated GitHub CLI source.
+
+```sh
+puffkip update --version 0.6.0
+puffkip update --from "/path/to/verified/puffkip-0.6.0-aarch64-apple-darwin.tar.gz"
 puffkip update --repo "$repo" --run "$run"
-puffkip update --repo "$repo" --version 0.5.0
+puffkip update --repo "$repo" --version 0.6.0
 PUFFKIP_REPO="$repo" puffkip update
 ```
 
-`puffkip update` runs the installer embedded in the installed binary. That embedded script defaults to the version installed with it, so a bare `puffkip update` reinstalls the current version from the public release. It does not discover a newer release. Specify `--version X.Y.Z` to upgrade to a published release, or use `--from`, `--repo` or `--run` as appropriate.
+The embedded verifier checks the platform, exact SHA-256 sidecar, archive member and executable version before service operations. Explicit archives and workflow runs may replace a same-version development build if its bytes differ. Identical binaries are skipped. Checksums are unsigned. Only install artifacts you trust.
 
-Use `puffkip rollback` while stopped to switch to the previous verified local binary. A second rollback switches back. This never rewinds state. The old binary must understand the existing state format. Keep backups private and avoid replaying a request after any uncertain result. Restart the service, compare the host ID with your saved value, review `doctor`, then run `puffkip resume`. Rerun init for any selected integrations you want to refresh.
+Run the active user installation at `~/.local/bin/puffkip`. For a managed daemon the updater compares the exact service definition, manager PID, authenticated socket peer, process identity and executable. It waits up to 45 seconds for running and queued jobs by default. Choose 0 to fail immediately when busy or up to 600 seconds. The limit covers job waiting. Downloads, verification and service operations take additional time. No job is cancelled. Uncertain work, a changed host or an external daemon blocks automatic maintenance. For a foreground or independently supervised daemon, drain and stop it yourself before updating.
+
+Once idle, the daemon checks the original drain state and queue together and persists a closed gate. The updater stops only that user service, locks the stopped state, switches the stable link, refreshes owned resources and starts the service. It verifies the new process and original host before restoring admission. A drained queue stays drained. An installation that was offline stays offline.
+
+Use `puffkip rollback` to restore the previous verified local binary under the same safeguards. It does not rewind job history. Before returning to 0.5.0, disable the update schedule. The older daemon accepts the original resume command after host and process verification. Older versions require manual service management for subsequent upgrades.
+
+If activation or startup fails, the updater attempts to restore the original links and service. On an incomplete recovery or interrupted update, leave admissions closed. Inspect `puffkip service status`, `puffkip --version`, `puffkip status --json` and `puffkip doctor`. Confirm the state directory, host ID, managed binary and outstanding work before restarting or resuming. Never launch another scheduler beside an unidentified process.
+
+### Optional daily updates
+
+There is no background lookup or telemetry by default. Enable one policy per host. Preview without `--yes`. Use the same HOME, PUFFKIP_HOME and CODEX_HOME during setup and removal.
+
+```sh
+puffkip updates enable --mode notify --dry-run
+puffkip updates enable --mode notify --yes
+puffkip updates status --json
+puffkip updates enable --mode apply --yes
+puffkip updates disable --yes
+```
+
+Notify checks the public release metadata and stores a local version notice for `puffkip doctor` in `~/.puffkip/update-notice.json`. Apply also permits automatic installation of newer public releases. Both skip busy queues. Automatic apply checks again before maintenance. Disabling removes managed definitions and the recognized notice. Edited or foreign definitions require manual inspection.
+
+On macOS the user LaunchAgent `~/Library/LaunchAgents/io.puffkip.schedule.plist` runs at 09:00 local time. Linux uses `~/.config/systemd/user/io.puffkip.schedule.service` and the persistent daily `io.puffkip.schedule.timer`. A persistent timer may catch up after a missed run. Neither mechanism updates another host.
 
 ## Uninstall
 
-Drain and resolve jobs first. Run `puffkip service remove` if managed, or stop the foreground daemon. Run `puffkip uninstall` to preview and `puffkip uninstall --yes` to apply. Managed binaries, the stable link and unchanged setup integrations are removed. Edited and unrelated files remain. The state directory and its host identity, tickets, events and calibration history are preserved. In open shells use `puffkip_adapters_cleanup`. Remove any copies of the MCP fragment imported manually into another client.
+Disable any daily schedule with `puffkip updates disable --yes`. Drain and resolve jobs first. Run `puffkip service remove` if managed, or stop the foreground daemon. Run `puffkip uninstall` to preview and `puffkip uninstall --yes` to apply. Managed binaries, the stable link and unchanged setup integrations are removed. Edited and unrelated files remain. The state directory and its host identity, tickets, events and calibration history are preserved. In open shells use `puffkip_adapters_cleanup`. Remove any copies of the MCP fragment imported manually into another client.

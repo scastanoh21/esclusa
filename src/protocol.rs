@@ -58,6 +58,12 @@ pub enum Request {
     Cancel {
         id: String,
     },
+    /// Change admission only when the pinned queue is still idle.
+    Maintenance {
+        host: String,
+        expected: bool,
+        draining: bool,
+    },
     Drain,
     Resume,
 }
