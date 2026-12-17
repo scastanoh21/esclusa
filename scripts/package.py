@@ -47,6 +47,10 @@ def build(target):
     extra = []
     if target:
         toolchain = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+        if target.endswith("-linux-musl"):
+            suffix = target.replace("-", "_")
+            env.setdefault("CC_" + suffix, str(ROOT / "scripts/zig-musl-cc"))
+            env.setdefault("AR_" + suffix, str(ROOT / "scripts/zig-musl-ar"))
         linker = toolchain / "lib/rustlib" / host / "bin/rust-lld"
         env["CARGO_TARGET_" + target.upper().replace("-", "_") + "_LINKER"] = str(linker)
         extra = ["--target", target]

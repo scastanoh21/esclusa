@@ -401,8 +401,7 @@ puffkip_adapters_cleanup
             h.call(Request::Status).result,
             Reply::Status { total: 2, .. }
         ));
-        let state: serde_json::Value =
-            serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&snapshot(root)).unwrap();
         assert_eq!(state["nested"].as_object().unwrap().len(), 1);
         assert_eq!(state["launches"]["2"]["external"], true);
         let (web, _) = run(r#"
@@ -435,8 +434,7 @@ pnpm build
         assert!(web.status.success(), "{shell}: {web:?}");
         assert!(web.stdout.ends_with(b"user<build>"));
         assert!(String::from_utf8_lossy(&web.stderr).contains("PUFFKIP_ADAPTER_MIB"));
-        let state: serde_json::Value =
-            serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&snapshot(root)).unwrap();
         let jobs = state["jobs"].as_array().unwrap();
         assert_eq!(jobs.len(), 11, "{shell}: {web:?}");
         for job in &jobs[2..] {
@@ -483,8 +481,7 @@ fn estimates_survive_restart_and_never_change_fixed_admission() {
     assert_eq!(report["estimate"]["fixed_bytes"], 5120_u64 << 20);
     assert_eq!(estimate(&h, "incremental")["estimate"]["samples"], 0);
     assert_eq!(estimate(&Host::new(), "cold")["estimate"]["samples"], 0);
-    let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(h.dir.path().join("state.json")).unwrap()).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&snapshot(h.dir.path())).unwrap();
     assert!(
         state["jobs"]
             .as_array()
@@ -520,7 +517,7 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
     {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
-    let before = std::fs::read(h.dir.path().join("state.json")).unwrap();
+    let before = snapshot(h.dir.path());
     let mut child = Command::new(env!("CARGO_BIN_EXE_puffkip"))
         .args(["mcp", "--host", &host])
         .env_clear()
@@ -575,10 +572,7 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
             .unwrap()
             .contains("unknown")
     );
-    assert_eq!(
-        before,
-        std::fs::read(h.dir.path().join("state.json")).unwrap()
-    );
+    assert_eq!(before, snapshot(h.dir.path()));
 }
 fn reply(s: &mut UnixStream) -> Reply {
     ipc::receive::<Response>(s).unwrap().result
@@ -671,8 +665,7 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
     let mut second = h.submit(2);
     grant(&mut second, 2);
     finish(&mut second, 2);
-    let snapshot: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(h.dir.path().join("state.json")).unwrap()).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(&snapshot(h.dir.path())).unwrap();
     assert_eq!(snapshot["recovered"], serde_json::json!([1]));
 }
 
@@ -849,8 +842,7 @@ fn bounded_cli_flow() {
 }
 
 fn verify_hundred(h: &Host) {
-    let data: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(h.dir.path().join("state.json")).unwrap()).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&snapshot(h.dir.path())).unwrap();
     let mut active = None;
     let mut completed = 0;
     for event in data["events"].as_array().unwrap() {
@@ -910,7 +902,7 @@ fn client_controls_and_exact_command() {
     assert_eq!(h.cli(&["wait", "alpha"]).status.code(), Some(23));
     assert!(h.cli(&["why", "alpha"]).status.success());
     assert!(
-        !std::fs::read_to_string(h.dir.path().join("state.json"))
+        !String::from_utf8(snapshot(h.dir.path()))
             .unwrap()
             .contains("two words")
     );
@@ -1298,7 +1290,8 @@ fn private_learning_clear_and_off_fence_active_and_legacy_samples() {
         control(&["show", "cargo-cold"])["rows"],
         serde_json::json!([])
     );
-    let bytes = std::fs::read_to_string(dir.join("learning.json")).unwrap();
+    let bytes =
+        String::from_utf8_lossy(&std::fs::read(dir.join("puffkip.db")).unwrap()).into_owned();
     assert!(!bytes.contains("private-marker") && !bytes.contains(dir.to_str().unwrap()));
 }
 
@@ -1389,4 +1382,25 @@ fn reaped_fixture_has_no_matching_native_identity() {
     assert!(child.wait().unwrap().success());
     let after = puffkip::identity::inspect(pid).unwrap();
     assert!(!after.is_some_and(|id| puffkip::identity::same_process(&id, &before)));
+}
+
+fn snapshot(dir: &std::path::Path) -> Vec<u8> {
+    let c = rusqlite::Connection::open_with_flags(
+        dir.join("puffkip.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let v: String = c
+        .query_row(
+            "SELECT json_object(
+'jobs',(SELECT json_group_array(json(data)) FROM jobs),
+'events',(SELECT json_group_array(json(data)) FROM events),
+'launches',(SELECT json_group_object(ticket,json(launch)) FROM jobs WHERE launch IS NOT NULL),
+'recovered',(SELECT json_group_array(ticket) FROM jobs WHERE recovered),
+'nested',(SELECT json_group_object(id,ticket) FROM nested))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    v.into_bytes()
 }

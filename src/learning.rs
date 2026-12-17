@@ -1,17 +1,14 @@
 //! Private per-host sampled tree history. No argv, identifiers or filesystem names.
 use crate::{
     calibration::{Mode, Profile},
-    changes::{self, Change, Node},
+    changes::{self, Node},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    io,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{io, path::Path, time::Instant};
 
 mod model;
+mod sql;
 use model::{History, Sample};
 
 #[derive(
@@ -94,34 +91,38 @@ struct Data {
 #[derive(Default)]
 pub(crate) struct Book {
     data: Data,
-    path: PathBuf,
-    saved: Option<Node>,
+    db: Option<rusqlite::Connection>,
     failed: bool,
 }
 impl Book {
-    pub fn open(dir: &Path) -> io::Result<Self> {
-        let path = dir.join("learning.json");
-        let saved = changes::read(&path)?;
-        let data = match &saved {
+    pub(crate) fn migrate(dir: &Path, c: &rusqlite::Connection) -> io::Result<()> {
+        let data = match changes::read(&dir.join("learning.json"))? {
             Node::Missing => Data::default(),
-            Node::File(bytes) if bytes.len() <= 131072 => serde_json::from_slice(bytes)?,
+            Node::File(bytes) if bytes.len() <= 131072 => serde_json::from_slice(&bytes)?,
             _ => return Err(io::Error::other("invalid learning file")),
         };
+        sql::write(c, &data)
+    }
+    pub(crate) fn legacy(c: &rusqlite::Connection) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&sql::read(c)?)?)
+    }
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let c = crate::database::open(dir, true)?;
         Ok(Self {
-            data,
-            path,
-            saved: Some(saved),
+            data: sql::read(&c)?,
+            db: Some(c),
             failed: false,
         })
     }
     fn save(&mut self, candidate: Data) -> io::Result<()> {
-        let after = Node::File(serde_json::to_vec(&candidate)?);
-        changes::commit(&[Change {
-            path: self.path.clone(),
-            before: self.saved.clone().unwrap_or(Node::Missing),
-            after: after.clone(),
-        }])?;
-        self.saved = Some(after);
+        let tx = self
+            .db
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no learning storage"))?
+            .transaction()
+            .map_err(crate::database::err)?;
+        sql::write(&tx, &candidate)?;
+        tx.commit().map_err(crate::database::err)?;
         self.data = candidate;
         self.failed = false;
         Ok(())
@@ -283,6 +284,7 @@ mod tests {
     #[test]
     fn separate_empirical_and_automatic_floors_survive_restart() {
         let dir = tempfile::tempdir().unwrap();
+        crate::store::State::open(dir.path()).unwrap();
         let mut book = Book::open(dir.path()).unwrap();
         let hint = |explicit| {
             Some(Hint {

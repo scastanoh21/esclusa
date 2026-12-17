@@ -349,6 +349,9 @@ where
     let is_events = matches!(request, Query::Events { .. });
     let result = match query(request) {
         Ok(result) => result,
+        Err(e) if is_events && e.kind() == io::ErrorKind::InvalidInput => {
+            return Err((-32602, "Expired cursor. Restart with after=0."));
+        }
         Err(_) => return Err(INTERNAL_ERROR),
     };
     let result = validate_result(result, host, is_events)?;

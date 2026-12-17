@@ -1,5 +1,7 @@
-//! The daemon is the only writer. Replace a complete snapshot before replying.
-//! A failed commit stops the loop so a partially acknowledged grant cannot be reused.
+//! One daemon owns queue transactions and imports JSON under the runtime lock.
+use crate::database::{self as db, err};
+use rusqlite::{Connection, params};
+// A failed commit stops the loop so a partially acknowledged grant cannot be reused.
 use crate::protocol::{Job, Phase};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,9 +15,8 @@ pub struct Launch {
     pub oom: Option<bool>,
 }
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -45,39 +46,88 @@ pub struct State {
     pub events: Vec<Event>,
     #[serde(skip)]
     dir: PathBuf,
+    #[serde(skip)]
+    db: Option<Connection>,
 }
 
 impl State {
     pub fn open(dir: &Path) -> io::Result<Self> {
-        let mut state: Self = match File::open(dir.join("state.json")) {
-            Ok(file) => serde_json::from_reader(file)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut key = [0u8; 16];
-                File::open("/dev/urandom")?.read_exact(&mut key)?;
-                Self {
-                    history: Default::default(),
-                    attributions: BTreeMap::new(),
-                    launches: BTreeMap::new(),
-                    recovered: vec![],
-                    nested: BTreeMap::new(),
-                    version: 1,
-                    host: format!("{:032x}", u128::from_be_bytes(key)),
-                    draining: false,
-                    jobs: vec![],
-                    events: vec![],
-                    dir: PathBuf::new(),
-                }
+        let file = dir.join("puffkip.db");
+        let pending = dir.join("migration.next");
+        let marker = dir.join("state.json");
+        let fenced = match marker.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                meta.len() == db::FENCE.len() as u64 && fs::read(&marker)? == db::FENCE
             }
+            Ok(_) => return Err(io::Error::other("unsafe queue snapshot")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
-        if state.version != 1
-            || state
-                .jobs
-                .iter()
-                .enumerate()
-                .any(|(i, j)| j.ticket != i as u64 + 1)
-        {
-            return Err(io::Error::other("invalid scheduler state"));
+        if !file.try_exists()? && fenced {
+            // The fence is durable before publishing the new database.
+            let source = if pending.try_exists()? {
+                pending.clone()
+            } else {
+                dir.join("export.next")
+            };
+            db::private(&source)?;
+            fs::rename(source, &file)?;
+            File::open(dir)?.sync_all()?;
+        }
+        if !fenced {
+            if file.symlink_metadata().is_ok() {
+                return Err(io::Error::other("database and legacy state disagree"));
+            }
+            let legacy: Self = match File::open(dir.join("state.json")) {
+                Ok(file) => serde_json::from_reader(file)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let mut key = [0u8; 16];
+                    File::open("/dev/urandom")?.read_exact(&mut key)?;
+                    Self {
+                        history: Default::default(),
+                        attributions: BTreeMap::new(),
+                        launches: BTreeMap::new(),
+                        recovered: vec![],
+                        nested: BTreeMap::new(),
+                        version: 1,
+                        host: format!("{:032x}", u128::from_be_bytes(key)),
+                        draining: false,
+                        jobs: vec![],
+                        events: vec![],
+                        dir: PathBuf::new(),
+                        db: None,
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            legacy.validate(true)?;
+            // An unpublished build can be discarded only while JSON is authoritative.
+            if pending.symlink_metadata().is_ok() {
+                fs::remove_file(&pending)?;
+            }
+            let mut c = db::create(&pending)?;
+            let tx = c.transaction().map_err(err)?;
+            tx.execute_batch(db::SCHEMA).map_err(err)?;
+            legacy.persist(&tx, true, None)?;
+            crate::learning::Book::migrate(dir, &tx)?;
+            crate::learning::Book::legacy(&tx)?;
+            tx.commit().map_err(err)?;
+            drop(c);
+            File::open(dir)?.sync_all()?;
+            db::replace(dir, "state.json", db::FENCE)?;
+            fs::rename(pending, file)?;
+            File::open(dir)?.sync_all()?;
+        }
+        // Open writable first so SQLite can recover a hot rollback journal.
+        let db = db::open(dir, true)?;
+        let mut state = Self::snapshot(dir)?;
+        state.db = Some(db);
+        for name in ["learning.json", "export.next"] {
+            match fs::remove_file(dir.join(name)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
         }
         state.dir = dir.into();
         for index in 0..state.jobs.len() {
@@ -108,6 +158,7 @@ impl State {
             state.record(index, phase);
         }
         state.save()?;
+        state.trim()?;
         Ok(state)
     }
 
@@ -117,26 +168,310 @@ impl State {
         Ok(guard)
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        let tmp = self.dir.join("state.next");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
-        fs::rename(tmp, self.dir.join("state.json"))?;
-        File::open(&self.dir)?.sync_all()
+    fn validate(&self, legacy: bool) -> io::Result<()> {
+        let mut ids = std::collections::BTreeSet::new();
+        if self.version != 1
+            || self.host.len() != 32
+            || !self.host.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.jobs.iter().enumerate().any(|(i, j)| {
+                j.ticket == 0
+                    || j.ticket >= i64::MAX as u64
+                    || !ids.insert(&j.id)
+                    || (legacy && j.ticket != i as u64 + 1)
+                    || (i > 0 && self.jobs[i - 1].ticket >= j.ticket)
+            })
+            || self.events.iter().enumerate().any(|(i, e)| {
+                e.seq == 0
+                    || e.seq >= i64::MAX as u64
+                    || (legacy && e.seq != i as u64 + 1)
+                    || (i > 0 && self.events[i - 1].seq + 1 != e.seq)
+            })
+        {
+            return Err(io::Error::other("invalid scheduler state"));
+        }
+        Ok(())
     }
-
+    pub fn snapshot(dir: &Path) -> io::Result<Self> {
+        let c = db::open(dir, false)?;
+        c.execute_batch("BEGIN").map_err(err)?;
+        let get = |key: &str| {
+            c.query_row("SELECT value FROM meta WHERE key=?", [key], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(err)
+        };
+        let mut s = State {
+            version: 1,
+            host: get("host")?,
+            draining: serde_json::from_str(&get("draining")?)?,
+            history: serde_json::from_str(&get("history")?)?,
+            jobs: vec![],
+            events: vec![],
+            launches: BTreeMap::new(),
+            attributions: BTreeMap::new(),
+            nested: BTreeMap::new(),
+            recovered: vec![],
+            dir: dir.into(),
+            db: None,
+        };
+        let mut stmt=c.prepare("SELECT ticket,data,launch,attribution,recovered,phase,bytes FROM jobs ORDER BY ticket").map_err(err)?;
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(r) = rows.next().map_err(err)? {
+            let ticket: u64 = r.get(0).map_err(err)?;
+            let j: Job = serde_json::from_str(&r.get::<_, String>(1).map_err(err)?)?;
+            if j.ticket != ticket
+                || phase(&j.phase) != r.get::<_, String>(5).map_err(err)?
+                || j.bytes.to_string() != r.get::<_, String>(6).map_err(err)?
+            {
+                return Err(io::Error::other("inconsistent job"));
+            }
+            s.jobs.push(j);
+            if let Some(l) = r.get::<_, Option<String>>(2).map_err(err)? {
+                s.launches.insert(ticket, serde_json::from_str(&l)?);
+            }
+            if let Some(a) = r.get::<_, Option<String>>(3).map_err(err)? {
+                s.attributions.insert(ticket, serde_json::from_str(&a)?);
+            }
+            if r.get::<_, bool>(4).map_err(err)? {
+                s.recovered.push(ticket);
+            }
+        }
+        for item in c
+            .prepare("SELECT seq,data FROM events ORDER BY seq")
+            .map_err(err)?
+            .query_map([], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(err)?
+        {
+            let (seq, data) = item.map_err(err)?;
+            let event: Event = serde_json::from_str(&data)?;
+            if event.seq != seq {
+                return Err(io::Error::other("inconsistent event"));
+            }
+            s.events.push(event);
+        }
+        s.nested = c
+            .prepare("SELECT id,ticket FROM nested")
+            .map_err(err)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        if s.next_ticket().to_string() != get("next_ticket")?
+            || s.next_seq().to_string() != get("next_seq")?
+            || s.jobs.len().to_string() != get("count")?
+        {
+            return Err(io::Error::other("incomplete scheduler state"));
+        }
+        s.validate(false)?;
+        Ok(s)
+    }
+    pub fn next_ticket(&self) -> u64 {
+        self.jobs.last().map_or(1, |j| j.ticket.saturating_add(1))
+    }
+    fn next_seq(&self) -> u64 {
+        self.events.last().map_or(1, |e| e.seq.saturating_add(1))
+    }
+    fn conn(&self) -> io::Result<&Connection> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| io::Error::other("read-only state"))
+    }
+    pub fn save(&self) -> io::Result<()> {
+        self.save_work(None)
+    }
+    fn save_work(&self, work: Option<crate::learning::Hint>) -> io::Result<()> {
+        let tx = self.conn()?.unchecked_transaction().map_err(err)?;
+        self.persist(&tx, false, work)?;
+        tx.commit().map_err(err)
+    }
+    fn persist(
+        &self,
+        c: &Connection,
+        legacy: bool,
+        work: Option<crate::learning::Hint>,
+    ) -> io::Result<()> {
+        for (k, v) in [
+            ("host", self.host.clone()),
+            ("draining", self.draining.to_string()),
+            ("history", serde_json::to_string(&self.history)?),
+            ("next_ticket", self.next_ticket().to_string()),
+            ("next_seq", self.next_seq().to_string()),
+            ("count", self.jobs.len().to_string()),
+        ] {
+            c.execute("INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",params![k,v]).map_err(err)?;
+        }
+        let last: u64 = c
+            .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
+            .map_err(err)?;
+        let mut changed = std::collections::BTreeSet::new();
+        for e in &self.events[self.events.partition_point(|e| e.seq <= last)..] {
+            changed.insert(e.ticket);
+            c.execute(
+                "INSERT INTO events VALUES(?,?,?)",
+                params![e.seq, e.ticket, serde_json::to_string(e)?],
+            )
+            .map_err(err)?;
+            let kind = match e.phase {
+                Phase::Finished(_)
+                    if self
+                        .launches
+                        .get(&e.ticket)
+                        .is_some_and(|l| l.scoped && l.oom == Some(true)) =>
+                {
+                    Some("scope_oom")
+                }
+                Phase::Finished(code) if code != 0 => Some("failed"),
+                Phase::Uncertain => Some("uncertain"),
+                Phase::Rejected => Some("rejected"),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                c.execute("INSERT INTO incidents VALUES(?,?,?,CASE WHEN ? THEN NULL ELSE unixepoch() END)",params![e.seq,e.ticket,kind,legacy]).map_err(err)?;
+            }
+        }
+        for j in &self.jobs {
+            let t = j.ticket;
+            if !legacy && !changed.contains(&t) && j.phase != Phase::Running {
+                continue;
+            }
+            let label = work
+                .filter(|_| t + 1 == self.next_ticket())
+                .map(|h| serde_json::to_value(h.work).unwrap_or_default());
+            c.execute("INSERT INTO jobs(ticket,phase,bytes,created,work,data,launch,attribution,recovered) VALUES(?,?,?,CASE WHEN ? THEN NULL ELSE unixepoch() END,?,?,?,?,?) ON CONFLICT(ticket) DO UPDATE SET phase=excluded.phase,data=excluded.data,launch=excluded.launch,recovered=excluded.recovered WHERE data<>excluded.data OR launch IS NOT excluded.launch OR recovered<>excluded.recovered",params![t,phase(&j.phase),j.bytes.to_string(),legacy,label.as_ref().and_then(|v|v.as_str()),serde_json::to_string(j)?,self.launches.get(&t).map(serde_json::to_string).transpose()?,self.attributions.get(&t).map(serde_json::to_string).transpose()?,self.recovered.contains(&t)]).map_err(err)?;
+        }
+        if legacy {
+            for (id, t) in &self.nested {
+                c.execute("INSERT INTO nested VALUES(?,?)", params![id, t])
+                    .map_err(err)?;
+            }
+        }
+        if self.next_seq() > last + 1 {
+            c.execute("DELETE FROM incidents WHERE seq <= (SELECT seq FROM incidents ORDER BY seq DESC LIMIT 1 OFFSET 2048)",[]).map_err(err)?;
+        }
+        Ok(())
+    }
+    pub fn export(&self, dir: &Path) -> io::Result<()> {
+        self.validate(true)?;
+        if self
+            .jobs
+            .iter()
+            .any(|j| matches!(j.phase, Phase::Running | Phase::Queued | Phase::Uncertain))
+        {
+            return Err(io::Error::other("resolve outstanding reservations first"));
+        }
+        let c = db::open(dir, false)?;
+        if c.query_row("SELECT EXISTS(SELECT 1 FROM retired)", [], |r| {
+            r.get::<_, bool>(0)
+        })
+        .map_err(err)?
+        {
+            return Err(io::Error::other(
+                "legacy cannot preserve retired identities",
+            ));
+        }
+        let bytes = crate::learning::Book::legacy(&c)?;
+        drop(c);
+        db::replace(dir, "learning.json", &bytes)?;
+        let old = dir.join("export.next");
+        fs::rename(dir.join("puffkip.db"), &old)?;
+        File::open(dir)?.sync_all()?;
+        db::replace(dir, "state.json", &serde_json::to_vec(self)?)?;
+        fs::remove_file(old)
+    }
+    pub fn consume_nested(&mut self, id: String, ticket: u64) -> io::Result<()> {
+        self.conn()?
+            .execute("INSERT INTO nested VALUES(?,?)", params![id, ticket])
+            .map_err(err)?;
+        self.nested.insert(id, ticket);
+        Ok(())
+    }
+    pub fn retired(&self, id: &str) -> io::Result<bool> {
+        for bit in bits(id) {
+            if !self
+                .conn()?
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM retired WHERE bit=?)",
+                    [bit],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(err)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    pub fn trim(&mut self) -> io::Result<bool> {
+        if self.jobs.len() <= 4096 && self.events.len() <= 16384 && self.nested.len() <= 4096 {
+            return Ok(false);
+        }
+        let mut remove = self.jobs.len().saturating_sub(3584);
+        let newest = self.next_ticket() - 1;
+        let mut retired = vec![];
+        self.jobs.retain(|j| {
+            if j.ticket == newest
+                || remove == 0
+                || matches!(j.phase, Phase::Uncertain | Phase::Queued | Phase::Running)
+            {
+                return true;
+            }
+            remove -= 1;
+            retired.push((j.id.clone(), j.ticket));
+            false
+        });
+        let expired = self.events.len().saturating_sub(14336);
+        self.events.drain(..expired);
+        let c = self
+            .db
+            .as_ref()
+            .unwrap()
+            .unchecked_transaction()
+            .map_err(err)?;
+        for (id, t) in retired {
+            for bit in bits(&id) {
+                c.execute("INSERT OR IGNORE INTO retired VALUES(?)", [bit])
+                    .map_err(err)?;
+            }
+            c.execute("DELETE FROM jobs WHERE ticket=?", [t])
+                .map_err(err)?;
+            self.launches.remove(&t);
+            self.attributions.remove(&t);
+            self.recovered.retain(|x| *x != t);
+        }
+        let mut nested: Vec<_> = self.nested.iter().map(|(id, t)| (*t, id.clone())).collect();
+        nested.sort();
+        for (_, id) in nested
+            .into_iter()
+            .take(self.nested.len().saturating_sub(3584))
+        {
+            for bit in bits(&id) {
+                c.execute("INSERT OR IGNORE INTO retired VALUES(?)", [bit])
+                    .map_err(err)?;
+            }
+            c.execute("DELETE FROM nested WHERE id=?", [&id])
+                .map_err(err)?;
+            self.nested.remove(&id);
+        }
+        if let Some(e) = self.events.first() {
+            c.execute("DELETE FROM events WHERE seq<?", [e.seq])
+                .map_err(err)?;
+        }
+        for (k, v) in [
+            ("count", self.jobs.len().to_string()),
+            ("next_ticket", self.next_ticket().to_string()),
+        ] {
+            c.execute("UPDATE meta SET value=? WHERE key=?", params![v, k])
+                .map_err(err)?;
+        }
+        c.commit().map_err(err)?;
+        Ok(true)
+    }
     fn record(&mut self, index: usize, phase: Phase) {
+        let seq = self.next_seq();
         let job = &mut self.jobs[index];
         job.phase = phase.clone();
         self.events.push(Event {
-            seq: self.events.len() as u64 + 1,
+            seq,
             ticket: job.ticket,
             phase,
         });
@@ -147,19 +482,45 @@ impl State {
         self.save()
     }
 
+    #[cfg(test)]
     pub fn enqueue(&mut self, id: String, bytes: u64) -> io::Result<usize> {
+        self.enqueue_work(id, bytes, None)
+    }
+    pub fn enqueue_work(
+        &mut self,
+        id: String,
+        bytes: u64,
+        work: Option<crate::learning::Hint>,
+    ) -> io::Result<usize> {
         let index = self.jobs.len();
         self.jobs.push(Job {
             id,
-            ticket: index as u64 + 1,
+            ticket: self.next_ticket(),
             bytes,
             phase: Phase::Queued,
         });
-        self.transition(index, Phase::Queued)?;
+        self.record(index, Phase::Queued);
+        self.save_work(work)?;
         Ok(index)
     }
 }
 
+fn bits(id: &str) -> impl Iterator<Item = u32> {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(id.as_bytes());
+    (0..5).map(move |i| u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap()) % (1 << 23))
+}
+fn phase(p: &Phase) -> &'static str {
+    match p {
+        Phase::Running => "running",
+        Phase::Queued => "queued",
+        Phase::Rejected => "rejected",
+        Phase::Uncertain => "uncertain",
+        Phase::Cancelled => "cancelled",
+        Phase::Finished(0) => "finished",
+        Phase::Finished(_) => "failed",
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +537,46 @@ mod tests {
         assert_eq!(next.jobs[1].phase, Phase::Cancelled);
         assert_eq!(next.events.len(), 5);
         assert_eq!(State::open(tmp.path())?.events.len(), 5);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod durability {
+    use super::*;
+    #[test]
+    fn unrelated_rows_are_not_rewritten_and_failed_commit_rolls_back() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut s = State::open(home.path())?;
+        let first = s.enqueue("one".into(), 1)?;
+        s.transition(first, Phase::Finished(0))?;
+        s.conn()?
+            .execute_batch(
+                "
+           CREATE TEMP TRIGGER immutable BEFORE UPDATE ON jobs WHEN old.ticket=1
+           BEGIN SELECT RAISE(ABORT,'rewrote terminal job'); END;
+           CREATE TEMP TRIGGER fail_grant BEFORE UPDATE ON jobs WHEN new.phase='running'
+           BEGIN SELECT RAISE(ABORT,'fault'); END;",
+            )
+            .map_err(err)?;
+        let second = s.enqueue("two".into(), 2)?;
+        assert!(s.transition(second, Phase::Running).is_err());
+        let snapshot = State::snapshot(home.path())?;
+        assert_eq!(snapshot.jobs[second].phase, Phase::Queued);
+        assert_eq!(snapshot.events.len(), 3);
+        Ok(())
+    }
+    #[test]
+    fn missing_database_or_symlink_never_reinitializes_the_host() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        drop(State::open(home.path())?);
+        let path = home.path().join("puffkip.db");
+        let other = home.path().join("preserved");
+        fs::rename(&path, &other)?;
+        assert!(State::open(home.path()).is_err());
+        std::os::unix::fs::symlink(&other, &path)?;
+        assert!(State::open(home.path()).is_err());
+        assert!(other.is_file());
         Ok(())
     }
 }

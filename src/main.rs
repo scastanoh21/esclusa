@@ -17,6 +17,10 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    #[command(flatten)]
+    Reports(puffkip::reports::Command),
+    #[command(subcommand)]
+    Db(puffkip::database::Command),
     /// Detect available integrations and preview opt-in setup.
     #[command(visible_alias = "setup")]
     Init(setup::Options),
@@ -243,6 +247,11 @@ fn run() -> io::Result<i32> {
                 )?;
                 let response: Response = ipc::receive(&mut stream)?;
                 if response.host == host
+                    && matches!(&response.result,Reply::Error(s) if s=="expired cursor; restart with after=0")
+                {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                }
+                if response.host == host
                     && let Reply::Read(mut value) = response.result
                 {
                     if status {
@@ -261,6 +270,8 @@ fn run() -> io::Result<i32> {
             })?;
             Ok(0)
         }
+        Action::Reports(command) => puffkip::reports::execute(command, cli.json),
+        Action::Db(command) => puffkip::database::execute(command, cli.json),
         Action::Policy(command) => puffkip::adaptive::execute(command, cli.json),
         Action::Daemon {
             options,

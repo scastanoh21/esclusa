@@ -38,6 +38,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/tool" ziglang==0.13.0
+            export PATH="$RUNNER_TEMP/tool/ziglang:$PATH"
+          fi
           case "$TARGET" in
             aarch64-apple-darwin)
               test "$(uname -m)" = arm64

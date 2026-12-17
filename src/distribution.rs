@@ -66,7 +66,11 @@ fn stopped() -> io::Result<Option<File>> {
         .open(dir.join("state.json"))
     {
         Ok(file) => {
-            let state: crate::store::State = serde_json::from_reader(file)?;
+            let state: crate::store::State = if dir.join("puffkip.db").try_exists()? {
+                crate::store::State::snapshot(&dir)?
+            } else {
+                serde_json::from_reader(file)?
+            };
             if state
                 .jobs
                 .iter()
@@ -260,6 +264,16 @@ pub fn rollback(wait: u64) -> io::Result<i32> {
     {
         return Err(invalid(
             "before rollback to an older CLI run puffkip updates disable --yes",
+        ));
+    }
+    if let Some(version) = name
+        .strip_prefix("puffkip-")
+        .and_then(|v| v.split('-').next())
+        && crate::latest::compare(version, "0.9.0")?.is_lt()
+        && runtime::existing_directory().is_ok_and(|dir| dir.join("puffkip.db").exists())
+    {
+        return Err(invalid(
+            "drain and stop, then use puffkip db export-legacy --yes before JSON rollback",
         ));
     }
     maintenance::replace(&install, &next, wait, false)?;

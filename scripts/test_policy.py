@@ -55,12 +55,13 @@ def exercise(home, old):
         assert same == host
         assert ask("plan", "--mib", "1")["result"]["Plan"]["evidence"]["limit"] == 1
     if old:
+        ask('db','export-legacy','--yes')
         with daemon(binary=old) as same:
             assert same == host
             version = subprocess.check_output([old, "--version"], env=env, text=True).split()[1]
-            assert version in ("0.6.0", "0.7.0")
+            assert version in ("0.6.0", "0.7.0", "0.8.0")
             plan = ask("plan", "--mib", "1")["result"]["Plan"]
-            assert ("evidence" in plan) == (version == "0.7.0")
+            assert ("evidence" in plan) == (version != "0.6.0")
         with daemon() as same:
             assert same == host
             assert ask("learning", "status")["result"]["Read"]["mode"] == "off"

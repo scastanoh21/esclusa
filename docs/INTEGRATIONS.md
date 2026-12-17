@@ -107,7 +107,7 @@ ssh -T build-example 'puffkip status --json'
 ssh -T build-example 'puffkip mcp --host 0123456789abcdef0123456789abcdef'
 ```
 
-Replace the example alias and synthetic host ID. A remote MCP connection makes no local reservation. All four tools require a matching host argument. Status returns active and queued tickets, plan accepts cargo, rustc, docker, tsc, vite, vitest or build, and why accepts a positive ticket. Events accepts after (default 0) and limit (1–100). Save the returned host and next sequence together. Advance only after consuming the page and deduplicate by host and sequence. A replaced database requires reselecting the host. Results omit command lines, environment, paths, request names and terminal handles.
+Replace the example alias and synthetic host ID. A remote MCP connection makes no local reservation. All four tools require a matching host argument. Status returns active and queued tickets, plan accepts cargo, rustc, docker, tsc, vite, vitest or build, and why accepts a positive ticket. Events accepts after (default 0) and limit (1–100). Save the returned host and next sequence together. Advance only after consuming the page and deduplicate by host and sequence. With schema 1, `after=0` starts at the oldest retained event. When a nonzero cursor expires, mark the gap explicitly and restart with `after=0` for that same host. A replaced database requires reselecting the host. Results omit command lines, environment, paths, request names and terminal handles.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"events","arguments":{"host":"0123456789abcdef0123456789abcdef","after":0,"limit":20}}}

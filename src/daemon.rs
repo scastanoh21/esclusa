@@ -95,14 +95,25 @@ impl Queue {
                     "adaptive":false,"cold":cold,"incremental":incremental})
             }
             Query::Events { after, limit } => {
-                if !(1..=100).contains(&limit) || after > self.state.events.len() as u64 {
+                if !(1..=100).contains(&limit)
+                    || after > self.state.events.last().map_or(0, |e| e.seq)
+                {
                     return Reply::Error("invalid cursor".into());
+                }
+                if after != 0
+                    && self
+                        .state
+                        .events
+                        .first()
+                        .is_some_and(|e| after.saturating_add(1) < e.seq)
+                {
+                    return Reply::Error("expired cursor; restart with after=0".into());
                 }
                 let events: Vec<_> = self
                     .state
                     .events
                     .iter()
-                    .skip(after as usize)
+                    .filter(|e| e.seq > after)
                     .take(limit.into())
                     .collect();
                 let next = events.last().map_or(after, |e| e.seq);
@@ -172,8 +183,10 @@ impl Queue {
                     } else {
                         self.view(i)
                     }
-                } else if self.state.nested.contains_key(&id) {
+                } else if self.state.nested.contains_key(&id) || self.state.retired(&id)? {
                     Reply::Error("nested request already consumed".into())
+                } else if jobs.len()>=4352 || self.state.nested.len()>=4352 {
+                    Reply::Error("retention limit reached, let active jobs finish".into())
                 } else if let Some((parent,membership)) = jobs.iter()
                     .filter(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
                     .find_map(|parent| {
@@ -184,19 +197,19 @@ impl Queue {
                     if parent.phase != Phase::Running || bytes > parent.bytes || !membership {
                         Reply::Error("incompatible or unverifiable nested reservation".into())
                     } else {
-                        self.state.nested.insert(id, parent.ticket);
-                        self.state.save()?;
+                        let parent=parent.clone();
+                        self.state.consume_nested(id,parent.ticket)?;
                         Reply::Reuse {
-                            parent: parent.clone(),
+                            parent,
                         }
                     }
                 } else if self.state.draining || self.streams.len() >= 160 {
                     Reply::Error("admission paused or queue full".into())
                 } else {
                     if let Some(a) = attribution {
-                        self.state.attributions.insert(jobs.len() as u64 + 1, a);
+                        self.state.attributions.insert(self.state.next_ticket(), a);
                     }
-                    let i = self.state.enqueue(id, bytes)?;
+                    let i = self.state.enqueue_work(id, bytes,hint)?;
                     if let Some(k)=key{self.keys.insert(self.state.jobs[i].ticket,k);}
                     if let Some(hint)=hint {self.hints.insert(i,hint);}
                     if respond(
@@ -400,8 +413,15 @@ impl Queue {
     }
 
     fn advance(&mut self) -> io::Result<()> {
-        self.keys
-            .retain(|t, _| self.streams.contains_key(&((*t - 1) as usize)));
+        if self.streams.is_empty() && self.state.trim()? {
+            self.ignore_before = 0;
+            self.overtakes.clear();
+        }
+        self.keys.retain(|t, _| {
+            self.streams
+                .keys()
+                .any(|i| self.state.jobs[*i].ticket == *t)
+        });
         self.hints.retain(|i, _| self.streams.contains_key(i));
         self.measurements
             .retain(|i, _| self.streams.contains_key(i));
@@ -680,6 +700,7 @@ pub fn serve_config(
     if monitor.native() {
         reading.diagnostics.extend(metrics.read(0));
     }
+    let state = State::open(dir)?;
     let mut queue = Queue {
         protection: crate::prevention::Protection::open(dir)?,
         keys: Default::default(),
@@ -692,7 +713,7 @@ pub fn serve_config(
         overtakes: Default::default(),
         usage: Default::default(),
         observations: BTreeMap::new(),
-        state: State::open(dir)?,
+        state,
         streams: BTreeMap::new(),
         issued: BTreeMap::new(),
         reading,

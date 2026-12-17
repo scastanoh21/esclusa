@@ -10,7 +10,7 @@ Each execution host owns its queue. A Mac running Herdr schedules its own builds
 
 ## Start a Herdr agent with build coverage
 
-With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.8.0 development branch.
+With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.9.0 development branch.
 
 For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agent -- agy` after enabling Standard shims. The shared skill and optional host-pinned MCP connection are independent of process interception.
 
@@ -22,7 +22,7 @@ Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live read
 
 ## Install the latest stable release without Rust
 
-The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.8.0 in development. Check the installed version before using features described here.
+The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.9.0 in development. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -45,6 +45,16 @@ The downloaded script installs the version embedded in that release. Pass `--ver
 To inspect and pin a version, download `install.sh`, `install.sh.sha256` and the matching archive and archive checksum from the selected release, verify both checksums from an independently trusted source, inspect the script and run it. On macOS use `shasum -a 256 -c` and on Linux use `sha256sum -c`. Release files are unsigned. Checksums detect corruption but do not authenticate the publisher.
 
 Installing the executable alone leaves shell startup files and services untouched.
+
+## Local history in 0.9.0
+
+Back up the stopped private state directory before upgrading. The first daemon start imports JSON into bundled SQLite. Older binaries need a [stopped export](docs/OPERATIONS.md#sqlite-storage-and-downgrade) before rollback.
+
+```sh
+puffkip history --since 7d
+puffkip stats --json
+puffkip incidents --since 24h
+```
 
 ## Prevention in 0.8.0
 

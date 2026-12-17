@@ -177,8 +177,8 @@ State continuity rules.
 
 - Keep `PUFFKIP_HOME` across daemon restarts, upgrades, rollbacks and normal uninstalls. It holds the host ID, jobs, events, drain flag, calibration history and launch attribution.
 - Never copy `state.json` or the state directory to another host. The host ID anchors status, MCP queries and event cursors.
-- The daemon writes `state.json` atomically with mode `0600`. `socket` and `lock` are runtime files.
-- The IPC protocol version is 2 and the state format version is 1. Update daemon and CLI together and do not mix binary versions.
+- The daemon owns `puffkip.db` with mode `0600`. Leave the `state.json` compatibility marker in place. `socket` and `lock` are runtime files.
+- The IPC protocol version is 2. SQLite schema 1 replaces JSON state version 1. Update daemon and CLI together and do not mix binary versions.
 - The daemon owns the queue. The CLI holds command output, environment and streams and sends only metadata.
 
 ## CLI examples
@@ -318,7 +318,7 @@ Run the active user installation at `~/.local/bin/puffkip`. For a managed daemon
 
 Once idle, the daemon checks the original drain state and queue together and persists a closed gate. The updater stops only that user service, locks the stopped state, switches the stable link, refreshes owned resources and starts the service. It verifies the new process and original host before restoring admission. A drained queue stays drained. An installation that was offline stays offline.
 
-Use `puffkip rollback` to restore the previous verified local binary under the same safeguards. It does not rewind job history. Before returning to 0.5.0, disable the update schedule. The older daemon accepts the original resume command after host and process verification. Older versions require manual service management for subsequent upgrades.
+For a target older than 0.9, follow the stopped export procedure below first. Use `puffkip rollback` to restore the previous verified local binary under the same safeguards. It does not rewind job history. Before returning to 0.5.0, disable the update schedule. The older daemon accepts the original resume command after host and process verification. Older versions require manual service management for subsequent upgrades.
 
 If activation or startup fails, the updater attempts to restore the original links and service. On an incomplete recovery or interrupted update, leave admissions closed. Inspect `puffkip service status`, `puffkip --version`, `puffkip status --json` and `puffkip doctor`. Confirm the state directory, host ID, managed binary and outstanding work before restarting or resuming. Never launch another scheduler beside an unidentified process.
 
@@ -389,3 +389,19 @@ If coverage remains uncertain, inspect the host before using `puffkip prevention
 ### Scope capability
 
 Linux doctor reports `scope_capability` and `scope_reason` from read-only cgroup v2 memory, busctl and user bus checks. A candidate still requires a successful transient scope attachment. Before releasing the child, Puffkip checks membership, reads back `memory.high`, `memory.max` and `memory.swap.max`, and captures the initial `memory.events` counter. Only a positive `oom_kill` delta is evidence of an OOM kill. An unavailable final counter stays unknown, including after scope removal. macOS limits remain advisory.
+
+## SQLite storage and downgrade
+
+Before upgrading, drain the queue, resolve outstanding jobs and stop the daemon. Keep a private backup of the **entire stopped state directory** on the same host. Do not copy an open database or combine snapshots. The first 0.9 daemon start takes the same exclusive lock as 0.6 through 0.8, validates JSON and commits a private staged database. It syncs the directory and replaces `state.json` with a marker that older daemons reject **before** renaming the staged file to `puffkip.db`. A restart before the marker retries JSON import. After the marker, startup completes the pending rename. Interrupted clients follow normal cancellation and uncertain-grant reconciliation. Never remove the marker to force startup.
+
+Schema 1 stores jobs, append-only retained events, incidents, profiles, samples, projects and scheduler metadata. The host, drain state, ticket sequence and event sequence survive migration. Legacy rows have unknown timestamps and appear in `unknown_time` outside time-window totals. Local reports omit request IDs and command arguments. Keep job IDs opaque because deduplication requires them in private storage. `puffkip history --since 7d --limit 50`, `puffkip stats` and `puffkip incidents` open the database read-only. Byte totals describe requests, not measured peaks.
+
+At startup and between batches, trim above 4096 jobs, 4096 nested IDs or 16384 events. During a continuous batch, admission pauses at 4352 jobs or nested IDs until clients finish. Keep unresolved jobs and the newest ticket. Never renumber. Retain the last 2048 incidents. A fixed-space membership filter can reject a fresh ID that collides with retired IDs. It errs toward refusing duplicates. For an expired MCP cursor record a gap, retain the pinned host and restart with `after=0` to read from the earliest retained event. A nonzero expired cursor returns an explicit error.
+
+With the daemon stopped, run `puffkip db compact` to validate and vacuum free pages. Allow space for a second copy. Physical corruption, unknown schema versions and inconsistent queue counters stop startup. Preserve the affected files and restore a verified stopped backup only after reconciling any jobs started since that backup.
+
+To return to a JSON version, drain and resolve the queue, stop the daemon and disable unattended updates. Back up the entire stopped directory. With the **new** CLI run `puffkip db export-legacy --yes`, then `puffkip rollback`. This replaces SQLite with the latest consistent JSON queue and global learning state. Start the selected daemon, verify the host and drain state, then resume explicitly. Never start the older daemon if export failed. Export refuses unresolved work, retired IDs or gaps that would lose duplicate protection or invalidate cursors. In that case keep a compatible SQLite version. Legacy JSON cannot represent historical timestamps or project-specific evidence.
+
+### Cross-compilation
+
+Both Linux musl targets use bundled SQLite, Zig 0.13.0 on PATH for C compilation and archiving, and Rust's bundled rust-lld. Install the Rust target first. For example, on a Linux x86_64 builder run `python3 scripts/package.py --target x86_64-unknown-linux-musl`. For ARM64 use `--target aarch64-unknown-linux-musl --emulator /usr/bin/qemu-aarch64`. The packaging workflow installs Zig in runner temporary storage. The C wrapper filters the redundant Rust target triple from cc-rs. A native musl toolchain may override both target-specific CC and AR variables.
