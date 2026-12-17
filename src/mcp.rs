@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Write};
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
-const SERVER_NAME: &str = "esclusa";
+const SERVER_NAME: &str = crate::brand::SLUG;
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_EVENTS_LIMIT: u16 = 20;

@@ -6,6 +6,20 @@ See [agent integrations](docs/INTEGRATIONS.md) for Herdr, Orca, MCP and SSH, and
 
 Each execution host owns its queue. A Mac running Herdr schedules its own builds. A Linux VPS schedules its own builds. An SSH client can inspect the remote queue without reserving local RAM. Editing and ordinary shell work stay independent.
 
+## Try 0.3.0 without Rust
+
+Use a trusted private Actions artifact for Apple Silicon, Linux amd64 or Linux arm64. From its extracted directory, check the SHA-256 files and install the matching archive. Keep the adjacent checksum. No tag, network or Rust installation is needed for the local path.
+
+```sh
+(shasum -a 256 -c ./*.sha256 || exit 1) && sh install.sh --from ./*.tar.gz
+export PATH="$HOME/.local/bin:$PATH"
+esclusa doctor
+esclusa top --demo
+esclusa init --non-interactive --shell zsh --skill --dry-run
+```
+
+See [private downloads and setup](docs/OPERATIONS.md) for authenticated `gh`, Linux checksum tools, opt-in user services, MCP, offline updates and rollback. Installing the executable alone leaves shell startup files and services untouched.
+
 ## Native packages
 
 See the [operations guide](docs/OPERATIONS.md) for compatibility, installation and rollback. Review the [threat model](docs/THREAT_MODEL.md) before enabling adapters or remote access.
@@ -16,11 +30,15 @@ From a clean source checkout with the pinned Rust toolchain and Python 3.9 or la
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
+cargo build --locked --bin esclusa
+python3 scripts/test_dashboard.py
 python3 scripts/package.py
-(cd target/dist && shasum -a 256 -c *.tar.gz.sha256)
+python3 scripts/test_install.py
+(cd target/dist && shasum -a 256 -c *.sha256)
 ```
 
-The script builds one native release with the lockfile, packs the same inputs twice with fixed metadata and compares the bytes. It checks every archive entry and runs the extracted CLI in temporary storage. The checks cover version, help, argv, exit status and refusal to start scheduled work without a daemon. The digest covers the unsigned archive. Reproducibility here applies to packaging identical inputs with the same tools. Independent builds can differ by compiler, SDK, linker and compression library. CI exercises both platforms and discards the packages without uploading them.
+The script builds one native release with the lockfile, packs the same inputs twice with fixed metadata and compares the bytes. It checks every archive entry and runs the extracted CLI in temporary storage. The checks cover version, help, argv, exit status and refusal to start scheduled work without a daemon. The digest covers the unsigned archive. Reproducibility here applies to packaging identical inputs with the same tools. Independent builds can differ by compiler, SDK, linker and compression library. Push CI discards its test packages. The separate manual Private packages workflow retains access-controlled artifacts for seven days.
 
 ## Local workflow
 
@@ -39,7 +57,7 @@ Use `run --mib N -- command ...` for explicit reservations. Ordinary commands by
 
 ## Terminal dashboard and shell adapters
 
-Open `esclusa dashboard` in an interactive terminal. Use ↑ and ↓ to select a job, Page Up and Page Down to scroll diagnostics, and q or Esc to leave. The view pins the host on first refresh and only reads status, doctor and why. For scripts use `esclusa status --json`.
+Open `esclusa top` or `esclusa dashboard` in an interactive terminal. Use `?` for help, `d` for diagnostics or `NO_COLOR=1 esclusa top` for monochrome. Try `esclusa top --demo --snapshot 80x24` without a daemon. Use ↑ and ↓ to select a job, Page Up and Page Down to scroll diagnostics, and q or Esc to leave. The view pins the host on first refresh and only reads status, doctor and why. For scripts use `esclusa status --json`.
 
 To opt in for the current session, activate mise first, ensure Esclusa is on PATH and review the generated functions with `esclusa adapters bash` or `esclusa adapters zsh`. In Bash, including macOS Bash 3.2, use a private regular file. Process substitution can return success without installing the functions.
 

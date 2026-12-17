@@ -870,7 +870,7 @@ impl Connection {
     }
 }
 
-fn print_response(response: &Response, json: bool) -> io::Result<()> {
+pub fn print_response(response: &Response, json: bool) -> io::Result<()> {
     let stdout = io::stdout();
     let mut output = stdout.lock();
     write_response(&mut output, response, json)?;

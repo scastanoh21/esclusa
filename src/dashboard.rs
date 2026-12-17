@@ -1,6 +1,8 @@
 //! Read-only terminal dashboard for one pinned Esclusa host.
 
 use std::{
+    collections::VecDeque,
+    ffi::OsStr,
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
@@ -13,21 +15,60 @@ use crossterm::{
 };
 use ratatui::{
     Terminal,
-    backend::CrosstermBackend,
-    layout::{Constraint, Rect},
+    backend::{CrosstermBackend, TestBackend},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
 
 use crate::{
-    policy::{Decision, Reason},
+    policy::{Decision, Outcome, Reason},
     protocol::{Job, Phase, Reply, Request, Response},
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MIB: u64 = 1024 * 1024;
 const DETAIL_STEP: i32 = 3;
+const HISTORY_LIMIT: usize = 32;
+
+/// Soft RGB palette: mint health, cyan signal, amber attention, slate borders
+/// and a petrol-blue selection wash. NO_COLOR collapses all of these to plain
+/// styles while keeping bold/reverse emphasis readable.
+const MINT: Color = Color::Rgb(105, 223, 179);
+const CYAN: Color = Color::Rgb(100, 206, 231);
+const AMBER: Color = Color::Rgb(244, 188, 107);
+const SLATE: Color = Color::Rgb(92, 118, 148);
+const SLATE_DIM: Color = Color::Rgb(58, 78, 104);
+const PETROL: Color = Color::Rgb(16, 54, 72);
+const INK: Color = Color::Rgb(228, 238, 246);
+const MUTED_INK: Color = Color::Rgb(128, 150, 172);
+
+const SPARK_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const SIGNATURE: [char; 4] = ['▂', '▄', '▆', '█'];
+const GIB: u64 = 1024 * MIB;
+
+const DEMO_HOST: &str = "a17c9e42d1b84f06a17c9e42d1b84f06";
+const DEMO_SCENES: usize = 4;
+const DEMO_SNAPSHOT_SCENE: usize = 2;
+const DEMO_BASE_SAMPLES: usize = 12;
+const DEMO_SAMPLES: [(u64, bool); 15] = [
+    (6840, true),
+    (6612, true),
+    (6730, true),
+    (7020, true),
+    (7480, false),
+    (7880, false),
+    (8110, false),
+    (8240, false),
+    (8300, false),
+    (8342, false),
+    (8370, false),
+    (8394, false),
+    (8260, false),
+    (7980, true),
+    (8394, false),
+];
 
 /// Run the interactive read-only dashboard against the caller's query function.
 pub fn run(mut query: impl FnMut(Request) -> io::Result<Response>) -> io::Result<()> {
@@ -36,34 +77,47 @@ pub fn run(mut query: impl FnMut(Request) -> io::Result<Response>) -> io::Result
             "dashboard requires an interactive terminal",
         ));
     }
-    let _guard = TerminalGuard::enter()?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-    let mut app = App::default();
-    let mut next_refresh = Instant::now();
-    loop {
-        if Instant::now() >= next_refresh {
-            refresh(&mut app, &mut query)?;
-            next_refresh = Instant::now() + REFRESH_INTERVAL;
-        }
-        terminal.draw(|frame| render(frame, &mut app))?;
-        if app.quit {
-            break;
-        }
-        let timeout = next_refresh.saturating_duration_since(Instant::now());
-        if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(key) if is_action_key(&key) => match handle_key(&mut app, key) {
-                    KeyOutcome::Quit => break,
-                    KeyOutcome::SelectionChanged => refresh_why(&mut app, &mut query)?,
-                    KeyOutcome::Unchanged => {}
-                },
-                _ => {}
-            }
-        }
+    let mut app = App::new(Theme::from_env());
+    let mut source = QuerySource { query: &mut query };
+    interactive_loop(&mut app, &mut source)
+}
+
+/// Run an interactive demo driven by a deterministic synthetic sequence.
+pub fn demo() -> io::Result<()> {
+    if !terminal_attached(io::stdin().is_terminal(), io::stdout().is_terminal()) {
+        return Err(io::Error::other(
+            "dashboard requires an interactive terminal",
+        ));
     }
-    Ok(())
+    let mut app = App::new(Theme::from_env());
+    app.demo = true;
+    let mut source = DemoSource::new();
+    interactive_loop(&mut app, &mut source)
+}
+
+/// Render the deterministic demo to plain text with an in-memory terminal.
+pub fn snapshot(width: u16, height: u16) -> io::Result<String> {
+    if width == 0 || height == 0 {
+        return Ok(String::new());
+    }
+    let mut app = App::new(Theme::plain());
+    app.demo = true;
+    let mut source = DemoSource::new();
+    source.load(DEMO_SNAPSHOT_SCENE, &mut app)?;
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.draw(|frame| render(frame, &mut app))?;
+    let buffer = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..height {
+        let mut line = String::new();
+        for x in 0..width {
+            line.push_str(buffer[(x, y)].symbol());
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 fn terminal_attached(stdin: bool, stdout: bool) -> bool {
@@ -88,6 +142,156 @@ impl Drop for TerminalGuard {
     }
 }
 
+trait Source {
+    fn refresh(&mut self, app: &mut App) -> io::Result<()>;
+    fn refresh_why(&mut self, app: &mut App) -> io::Result<()>;
+    fn interval(&self) -> Duration {
+        REFRESH_INTERVAL
+    }
+}
+
+struct QuerySource<'a, F> {
+    query: &'a mut F,
+}
+
+impl<F: FnMut(Request) -> io::Result<Response>> Source for QuerySource<'_, F> {
+    fn refresh(&mut self, app: &mut App) -> io::Result<()> {
+        refresh(app, &mut *self.query)
+    }
+
+    fn refresh_why(&mut self, app: &mut App) -> io::Result<()> {
+        refresh_why(app, &mut *self.query)
+    }
+}
+
+fn interactive_loop(app: &mut App, source: &mut impl Source) -> io::Result<()> {
+    let _guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+    let mut next_refresh = Instant::now();
+    loop {
+        if Instant::now() >= next_refresh {
+            source.refresh(app)?;
+            next_refresh = Instant::now() + source.interval();
+        }
+        terminal.draw(|frame| render(frame, app))?;
+        if app.quit {
+            break;
+        }
+        let timeout = next_refresh.saturating_duration_since(Instant::now());
+        if event::poll(timeout)? {
+            match event::read()? {
+                Event::Key(key) if is_action_key(&key) => match handle_key(app, key) {
+                    KeyOutcome::Quit => break,
+                    KeyOutcome::SelectionChanged => source.refresh_why(app)?,
+                    KeyOutcome::Unchanged => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Theme {
+    color: bool,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self { color: true }
+    }
+}
+
+impl Theme {
+    fn from_env() -> Self {
+        Self {
+            color: color_enabled(std::env::var_os("NO_COLOR").as_deref()),
+        }
+    }
+
+    fn plain() -> Self {
+        Self { color: false }
+    }
+
+    fn fg(&self, color: Color) -> Style {
+        if self.color {
+            Style::default().fg(color)
+        } else {
+            Style::default()
+        }
+    }
+
+    fn muted(&self) -> Style {
+        self.fg(MUTED_INK)
+    }
+
+    fn muted_bold(&self) -> Style {
+        self.muted().add_modifier(Modifier::BOLD)
+    }
+
+    fn text(&self) -> Style {
+        self.fg(INK)
+    }
+
+    fn text_bold(&self) -> Style {
+        self.text().add_modifier(Modifier::BOLD)
+    }
+
+    fn cyan(&self) -> Style {
+        self.fg(CYAN)
+    }
+
+    fn cyan_bold(&self) -> Style {
+        self.cyan().add_modifier(Modifier::BOLD)
+    }
+
+    fn mint(&self) -> Style {
+        self.fg(MINT)
+    }
+
+    fn mint_bold(&self) -> Style {
+        self.mint().add_modifier(Modifier::BOLD)
+    }
+
+    fn amber(&self) -> Style {
+        self.fg(AMBER)
+    }
+
+    fn amber_bold(&self) -> Style {
+        self.amber().add_modifier(Modifier::BOLD)
+    }
+
+    fn slate(&self) -> Style {
+        self.fg(SLATE)
+    }
+
+    fn slate_dim(&self) -> Style {
+        self.fg(SLATE_DIM)
+    }
+
+    fn border(&self) -> Style {
+        self.fg(SLATE)
+    }
+
+    fn selected(&self) -> Style {
+        if self.color {
+            Style::default()
+                .fg(INK)
+                .bg(PETROL)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        }
+    }
+}
+
+fn color_enabled(no_color: Option<&OsStr>) -> bool {
+    no_color.is_none_or(|value| value.is_empty())
+}
+
 #[derive(Clone, Debug)]
 struct StatusView {
     draining: bool,
@@ -102,6 +306,57 @@ struct DoctorView {
     available: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Metrics {
+    available: Option<u64>,
+    total_bytes: Option<u64>,
+    protected_mib: Option<u64>,
+    pressure_closed: Option<bool>,
+    sample_age: Option<u64>,
+}
+
+impl Metrics {
+    fn from_diagnostics(available: Option<u64>, diagnostics: &[String]) -> Self {
+        let mut metrics = Self {
+            available,
+            ..Self::default()
+        };
+        for diagnostic in diagnostics {
+            if let Some(value) = diagnostic
+                .strip_prefix("total_bytes=")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                metrics.total_bytes = Some(value);
+            } else if let Some(value) = diagnostic
+                .strip_prefix("protected=")
+                .and_then(|value| value.strip_suffix(" MiB"))
+                .and_then(|value| value.trim().parse::<u64>().ok())
+            {
+                metrics.protected_mib = Some(value);
+            } else if let Some(value) = diagnostic.strip_prefix("pressure=") {
+                if value == "closed" {
+                    metrics.pressure_closed = Some(true);
+                } else if value == "open" {
+                    metrics.pressure_closed = Some(false);
+                }
+            } else if let Some(value) = diagnostic
+                .strip_prefix("sample_age=")
+                .and_then(|value| value.strip_suffix(" ms"))
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                metrics.sample_age = Some(value);
+            }
+        }
+        metrics
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SamplePoint {
+    available: Option<u64>,
+    pressure_closed: Option<bool>,
+}
+
 #[derive(Clone, Debug)]
 struct WhyView {
     id: String,
@@ -109,18 +364,66 @@ struct WhyView {
     decision: Option<Decision>,
 }
 
-#[derive(Default)]
 struct App {
+    theme: Theme,
+    demo: bool,
     pinned_host: Option<String>,
     status: Option<StatusView>,
     doctor: Option<DoctorView>,
+    metrics: Metrics,
+    history: VecDeque<SamplePoint>,
     selected: Option<usize>,
     why: Option<WhyView>,
     why_error: Option<String>,
     list_scroll: usize,
+    active_scroll: usize,
+    queue_scroll: usize,
+    history_scroll: usize,
     detail_scroll: u16,
     detail_max_scroll: u16,
+    help: bool,
+    help_scroll: u16,
+    help_max_scroll: u16,
+    diagnostics: bool,
+    diagnostics_scroll: u16,
+    diagnostics_max_scroll: u16,
     quit: bool,
+}
+
+impl App {
+    fn new(theme: Theme) -> Self {
+        Self {
+            theme,
+            demo: false,
+            pinned_host: None,
+            status: None,
+            doctor: None,
+            metrics: Metrics::default(),
+            history: VecDeque::new(),
+            selected: None,
+            why: None,
+            why_error: None,
+            list_scroll: 0,
+            active_scroll: 0,
+            queue_scroll: 0,
+            history_scroll: 0,
+            detail_scroll: 0,
+            detail_max_scroll: 0,
+            help: false,
+            help_scroll: 0,
+            help_max_scroll: 0,
+            diagnostics: false,
+            diagnostics_scroll: 0,
+            diagnostics_max_scroll: 0,
+            quit: false,
+        }
+    }
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new(Theme::default())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +448,24 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyOutcome {
             app.quit = true;
             KeyOutcome::Quit
         }
-        KeyCode::Up => move_selection(app, -1),
-        KeyCode::Down => move_selection(app, 1),
+        KeyCode::Char('?') | KeyCode::Char('h') if !ctrl => {
+            app.help = !app.help;
+            if app.help {
+                app.help_scroll = 0;
+            }
+            KeyOutcome::Unchanged
+        }
+        KeyCode::Char('d') | KeyCode::Char('D') if !ctrl => {
+            app.diagnostics = !app.diagnostics;
+            if app.diagnostics {
+                app.diagnostics_scroll = 0;
+            }
+            KeyOutcome::Unchanged
+        }
+        KeyCode::Up | KeyCode::Char('k') if !ctrl => move_selection(app, -1),
+        KeyCode::Down | KeyCode::Char('j') if !ctrl => move_selection(app, 1),
+        KeyCode::Home | KeyCode::Char('g') if !ctrl => move_selection_to(app, 0),
+        KeyCode::End | KeyCode::Char('G') if !ctrl => move_selection_to_last(app),
         KeyCode::PageUp => {
             scroll_details(app, -DETAIL_STEP);
             KeyOutcome::Unchanged
@@ -168,6 +487,30 @@ fn move_selection(app: &mut App, delta: i32) -> KeyOutcome {
     }
     let current = app.selected.unwrap_or(0).min(count - 1) as i32;
     let next = (current + delta).clamp(0, count as i32 - 1) as usize;
+    select_index(app, next)
+}
+
+fn move_selection_to(app: &mut App, index: usize) -> KeyOutcome {
+    let Some(count) = app.status.as_ref().map(|status| status.jobs.len()) else {
+        return KeyOutcome::Unchanged;
+    };
+    if count == 0 {
+        return KeyOutcome::Unchanged;
+    }
+    select_index(app, index.min(count - 1))
+}
+
+fn move_selection_to_last(app: &mut App) -> KeyOutcome {
+    let Some(count) = app.status.as_ref().map(|status| status.jobs.len()) else {
+        return KeyOutcome::Unchanged;
+    };
+    if count == 0 {
+        return KeyOutcome::Unchanged;
+    }
+    select_index(app, count - 1)
+}
+
+fn select_index(app: &mut App, next: usize) -> KeyOutcome {
     if app.selected == Some(next) {
         return KeyOutcome::Unchanged;
     }
@@ -179,8 +522,24 @@ fn move_selection(app: &mut App, delta: i32) -> KeyOutcome {
 }
 
 fn scroll_details(app: &mut App, delta: i32) {
+    if app.help {
+        let requested = (i32::from(app.help_scroll) + delta).max(0);
+        app.help_scroll = requested.min(i32::from(app.help_max_scroll)) as u16;
+        return;
+    }
+    if app.diagnostics {
+        let requested = (i32::from(app.diagnostics_scroll) + delta).max(0);
+        app.diagnostics_scroll = requested.min(i32::from(app.diagnostics_max_scroll)) as u16;
+        return;
+    }
     let requested = (i32::from(app.detail_scroll) + delta).max(0);
     app.detail_scroll = requested.min(i32::from(app.detail_max_scroll)) as u16;
+}
+
+fn selected_job_id(app: &App) -> Option<String> {
+    app.selected
+        .and_then(|index| app.status.as_ref()?.jobs.get(index))
+        .map(|job| job.id.clone())
 }
 
 fn refresh(
@@ -220,12 +579,7 @@ fn refresh(
         _ => return Err(invalid_reply("unexpected doctor reply")),
     };
 
-    let previous_id = app.selected.and_then(|index| {
-        app.status
-            .as_ref()
-            .and_then(|status| status.jobs.get(index))
-            .map(|job| job.id.clone())
-    });
+    let previous_id = selected_job_id(app);
     let selected = previous_id
         .and_then(|id| jobs.iter().position(|job| job.id == id))
         .or_else(|| (!jobs.is_empty()).then_some(0));
@@ -233,6 +587,7 @@ fn refresh(
         Some(job) => fetch_why(&job.id, &expected_host, query)?,
         None => (None, None),
     };
+    let metrics = Metrics::from_diagnostics(available, &diagnostics);
 
     if app.pinned_host.is_none() {
         app.pinned_host = Some(expected_host);
@@ -250,10 +605,25 @@ fn refresh(
         diagnostics,
         available,
     });
+    app.metrics = metrics;
+    record_sample(app, metrics);
     app.selected = selected;
     app.why = why;
     app.why_error = why_error;
     Ok(())
+}
+
+fn record_sample(app: &mut App, metrics: Metrics) {
+    if metrics.available.is_none() && metrics.pressure_closed.is_none() {
+        return;
+    }
+    if app.history.len() >= HISTORY_LIMIT {
+        app.history.pop_front();
+    }
+    app.history.push_back(SamplePoint {
+        available: metrics.available,
+        pressure_closed: metrics.pressure_closed,
+    });
 }
 
 fn refresh_why(
@@ -263,11 +633,7 @@ fn refresh_why(
     let Some(expected_host) = app.pinned_host.clone() else {
         return Ok(());
     };
-    let selected_id = app
-        .selected
-        .and_then(|index| app.status.as_ref()?.jobs.get(index))
-        .map(|job| job.id.clone());
-    let Some(id) = selected_id else {
+    let Some(id) = selected_job_id(app) else {
         app.why = None;
         app.why_error = None;
         return Ok(());
@@ -318,6 +684,288 @@ fn invalid_reply(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn make_job(id: &str, ticket: u64, mib: u64, phase: Phase) -> Job {
+    Job {
+        id: id.to_owned(),
+        ticket,
+        bytes: mib * MIB,
+        phase,
+    }
+}
+
+#[derive(Clone)]
+struct DemoFrame {
+    host: String,
+    draining: bool,
+    degraded: bool,
+    available_bytes: u64,
+    total_mib: u64,
+    protected_mib: u64,
+    pressure_closed: bool,
+    sample_age: u64,
+    jobs: Vec<Job>,
+    total: usize,
+    decisions: Vec<(String, Option<Decision>)>,
+    prefer_id: &'static str,
+    diagnostics: Vec<String>,
+    history: Vec<SamplePoint>,
+}
+
+fn demo_frame(scene: usize) -> DemoFrame {
+    let scene = scene % DEMO_SCENES;
+    let prefix = (DEMO_BASE_SAMPLES + scene).min(DEMO_SAMPLES.len());
+    let (available_mib, pressure_closed) = DEMO_SAMPLES[prefix - 1];
+    let total_mib = 11671;
+    let protected_mib = 2048;
+    let sample_ms = 120 + scene as u64 * 20;
+    let history = DEMO_SAMPLES[..prefix]
+        .iter()
+        .map(|&(mib, closed)| SamplePoint {
+            available: Some(mib * MIB),
+            pressure_closed: Some(closed),
+        })
+        .collect();
+    let jobs = match scene {
+        0 | 1 => vec![
+            make_job("build-web", 1, 6144, Phase::Running),
+            make_job("typecheck", 2, 5120, Phase::Queued),
+            make_job("vitest", 3, 768, Phase::Queued),
+            make_job("package", 0, 256, Phase::Finished(0)),
+        ],
+        2 => vec![
+            make_job("build-web", 1, 6144, Phase::Running),
+            make_job("typecheck", 2, 5120, Phase::Queued),
+            make_job("vitest", 3, 768, Phase::Queued),
+            make_job("docker-compose", 4, 2048, Phase::Uncertain),
+            make_job("package", 0, 256, Phase::Finished(0)),
+        ],
+        _ => vec![
+            make_job("typecheck", 2, 5120, Phase::Running),
+            make_job("vitest", 3, 768, Phase::Queued),
+            make_job("docker-compose", 4, 2048, Phase::Queued),
+            make_job("build-web", 1, 6144, Phase::Finished(0)),
+            make_job("package", 0, 256, Phase::Finished(0)),
+        ],
+    };
+    let decisions = match scene {
+        0 | 1 => vec![
+            (
+                "typecheck".to_owned(),
+                Some(Decision {
+                    outcome: Outcome::Wait,
+                    reasons: vec![Reason::InsufficientMemory],
+                    pending_growth: 512 * MIB,
+                    budget: 2048 * MIB,
+                }),
+            ),
+            (
+                "vitest".to_owned(),
+                Some(Decision {
+                    outcome: Outcome::Wait,
+                    reasons: vec![Reason::BehindHead],
+                    pending_growth: 0,
+                    budget: 2048 * MIB,
+                }),
+            ),
+        ],
+        2 => vec![
+            (
+                "typecheck".to_owned(),
+                Some(Decision {
+                    outcome: Outcome::Wait,
+                    reasons: vec![Reason::Pressure, Reason::InsufficientMemory],
+                    pending_growth: 512 * MIB,
+                    budget: 2048 * MIB,
+                }),
+            ),
+            (
+                "vitest".to_owned(),
+                Some(Decision {
+                    outcome: Outcome::Wait,
+                    reasons: vec![Reason::Pressure, Reason::BehindHead],
+                    pending_growth: 0,
+                    budget: 2048 * MIB,
+                }),
+            ),
+        ],
+        _ => vec![
+            (
+                "vitest".to_owned(),
+                Some(Decision {
+                    outcome: Outcome::Wait,
+                    reasons: vec![Reason::InsufficientMemory],
+                    pending_growth: 512 * MIB,
+                    budget: 512 * MIB,
+                }),
+            ),
+            (
+                "docker-compose".to_owned(),
+                Some(Decision {
+                    outcome: Outcome::Wait,
+                    reasons: vec![Reason::BehindHead, Reason::InsufficientMemory],
+                    pending_growth: 512 * MIB,
+                    budget: 512 * MIB,
+                }),
+            ),
+        ],
+    };
+    let prefer_id = match scene {
+        3 => "vitest",
+        _ => "typecheck",
+    };
+    let mut diagnostics = Vec::new();
+    if scene == 2 {
+        diagnostics.push("sample_stale".to_owned());
+    }
+    diagnostics.push(format!("total_bytes={}", total_mib * MIB));
+    diagnostics.push(format!("protected={protected_mib} MiB"));
+    diagnostics.push(format!(
+        "pressure={}",
+        if pressure_closed { "closed" } else { "open" }
+    ));
+    diagnostics.push(format!("sample_ms={sample_ms}"));
+    diagnostics.push("sample_age=12 ms".into());
+    DemoFrame {
+        host: DEMO_HOST.to_owned(),
+        draining: false,
+        degraded: scene == 2,
+        available_bytes: available_mib * MIB,
+        total_mib,
+        protected_mib,
+        pressure_closed,
+        sample_age: 12,
+        total: jobs.len(),
+        jobs,
+        decisions,
+        prefer_id,
+        diagnostics,
+        history,
+    }
+}
+
+fn why_from_jobs(
+    jobs: &[Job],
+    decisions: &[(String, Option<Decision>)],
+    selected: Option<usize>,
+) -> (Option<WhyView>, Option<String>) {
+    let Some(index) = selected else {
+        return (None, None);
+    };
+    let Some(listed) = jobs.get(index) else {
+        return (None, None);
+    };
+    let decision = decisions
+        .iter()
+        .find(|pair| pair.0 == listed.id)
+        .and_then(|pair| pair.1.clone());
+    (
+        Some(WhyView {
+            id: listed.id.clone(),
+            job: listed.clone(),
+            decision,
+        }),
+        None,
+    )
+}
+
+struct DemoSource {
+    current_scene: usize,
+    next_scene: usize,
+    frame: Option<DemoFrame>,
+}
+
+impl DemoSource {
+    fn new() -> Self {
+        Self {
+            current_scene: 0,
+            next_scene: 0,
+            frame: None,
+        }
+    }
+
+    fn load(&mut self, scene: usize, app: &mut App) -> io::Result<()> {
+        let frame = demo_frame(scene);
+        let previous_id = selected_job_id(app);
+        let selected = previous_id
+            .and_then(|id| frame.jobs.iter().position(|job| job.id == id))
+            .or_else(|| frame.jobs.iter().position(|job| job.id == frame.prefer_id))
+            .or_else(|| (!frame.jobs.is_empty()).then_some(0));
+        let (why, why_error) = why_from_jobs(&frame.jobs, &frame.decisions, selected);
+        if let Some(pinned) = app.pinned_host.as_deref() {
+            check_same_host(pinned, &frame.host)?;
+        } else {
+            app.pinned_host = Some(frame.host.clone());
+        }
+        if app.selected != selected {
+            app.detail_scroll = 0;
+        }
+        let metrics = Metrics {
+            available: Some(frame.available_bytes),
+            total_bytes: Some(frame.total_mib * MIB),
+            protected_mib: Some(frame.protected_mib),
+            pressure_closed: Some(frame.pressure_closed),
+            sample_age: Some(frame.sample_age),
+        };
+        app.status = Some(StatusView {
+            draining: frame.draining,
+            total: frame.total,
+            jobs: frame.jobs.clone(),
+        });
+        app.doctor = Some(DoctorView {
+            degraded: frame.degraded,
+            diagnostics: frame.diagnostics.clone(),
+            available: Some(frame.available_bytes),
+        });
+        app.metrics = metrics;
+        app.history.clear();
+        for point in &frame.history {
+            app.history.push_back(*point);
+        }
+        app.selected = selected;
+        app.why = why;
+        app.why_error = why_error;
+        self.current_scene = scene % DEMO_SCENES;
+        self.next_scene = (self.current_scene + 1) % DEMO_SCENES;
+        self.frame = Some(frame);
+        Ok(())
+    }
+}
+
+impl Source for DemoSource {
+    fn refresh(&mut self, app: &mut App) -> io::Result<()> {
+        let scene = self.next_scene.min(DEMO_SCENES - 1);
+        self.load(scene, app)
+    }
+
+    fn refresh_why(&mut self, app: &mut App) -> io::Result<()> {
+        let Some(frame) = self.frame.as_ref() else {
+            return Ok(());
+        };
+        let Some(id) = selected_job_id(app) else {
+            app.why = None;
+            app.why_error = None;
+            return Ok(());
+        };
+        let Some(job) = frame.jobs.iter().find(|job| job.id == id).cloned() else {
+            app.why = None;
+            app.why_error = None;
+            return Ok(());
+        };
+        let decision = frame
+            .decisions
+            .iter()
+            .find(|pair| pair.0 == id)
+            .and_then(|pair| pair.1.clone());
+        app.why = Some(WhyView {
+            id: job.id.clone(),
+            job,
+            decision,
+        });
+        app.why_error = None;
+        Ok(())
+    }
+}
+
 fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -331,115 +979,290 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     let footer_h = 1u16;
     let max_header = area.height.saturating_sub(footer_h + 2).max(1);
     let header_h = (header_content.len() as u16).min(max_header);
-    let body_h = area.height.saturating_sub(header_h + footer_h);
+    let remaining_after_header = area.height.saturating_sub(header_h + footer_h);
+    let show_vitals = area.width >= 56 && area.height >= 18 && remaining_after_header >= 12;
+    let vitals_h = if show_vitals {
+        5.min(remaining_after_header.saturating_sub(4))
+    } else {
+        0
+    };
+    let body_h = remaining_after_header.saturating_sub(vitals_h);
     let header_area = Rect::new(area.x, area.y, area.width, header_h);
-    let body_area = Rect::new(area.x, area.y + header_h, area.width, body_h);
-    let footer_area = Rect::new(area.x, area.y + header_h + body_h, area.width, footer_h);
+    let vitals_area = Rect::new(area.x, area.y + header_h, area.width, vitals_h);
+    let body_area = Rect::new(area.x, area.y + header_h + vitals_h, area.width, body_h);
+    let footer_area = Rect::new(
+        area.x,
+        area.y + header_h + vitals_h + body_h,
+        area.width,
+        footer_h,
+    );
     if header_h > 0 {
         frame.render_widget(Paragraph::new(header_content), header_area);
     }
-    if body_h > 0 {
-        if area.width >= 76 && body_h >= 8 {
-            let left_w = ((u32::from(area.width) * 42) / 100) as u16;
-            let left_w = left_w.clamp(30, area.width - 34);
-            let jobs_area = Rect::new(body_area.x, body_area.y, left_w, body_h);
-            let details_area = Rect::new(
-                body_area.x + left_w,
-                body_area.y,
-                area.width - left_w,
-                body_h,
-            );
-            render_jobs(frame, app, jobs_area);
-            render_details(frame, app, details_area);
-        } else {
-            let jobs_h = if body_h >= 16 {
-                ((u32::from(body_h) * 38) / 100) as u16
-            } else if body_h >= 9 {
-                body_h / 3
-            } else {
-                body_h / 2
-            };
-            let jobs_h = if body_h <= 1 {
-                body_h
-            } else {
-                jobs_h.clamp(1, body_h - 1)
-            };
-            let jobs_area = Rect::new(body_area.x, body_area.y, area.width, jobs_h);
-            let details_area = Rect::new(
-                body_area.x,
-                body_area.y + jobs_h,
-                area.width,
-                body_h - jobs_h,
-            );
-            render_jobs(frame, app, jobs_area);
-            if details_area.height > 0 {
-                render_details(frame, app, details_area);
-            }
-        }
+    if vitals_h > 0 {
+        render_vitals(frame, app, vitals_area);
     }
-    let footer = Paragraph::new(footer_text(area.width).to_owned())
-        .style(Style::default().fg(Color::DarkGray));
+    if body_h > 0 {
+        render_body(frame, app, body_area);
+    }
+    let footer = Paragraph::new(footer_text(area.width, app.demo)).style(app.theme.muted());
     frame.render_widget(footer, footer_area);
 }
 
-fn header_lines(app: &App, width: u16) -> Vec<Line<'static>> {
-    let host = app.pinned_host.as_deref().unwrap_or("connecting");
-    let (draining, active, queued, uncertain, total) = summary(app);
-    let drain = if draining { "draining" } else { "accepting" };
-    let host_with_label = format!("Host {host}");
-    let drain_text = format!("Drain: {drain}");
-    let stats_single =
-        format!("active {active}  queued {queued}  uncertain {uncertain}  total {total}");
-    let mut lines = Vec::new();
-    let available = usize::from(width);
-    if available >= host_with_label.chars().count() + 3 + drain_text.chars().count() {
-        lines.push(Line::from(vec![
-            Span::styled("Host ", label_style()),
-            Span::styled(host.to_owned(), host_style()),
-            Span::raw("   "),
-            Span::styled(drain_text, drain_style(draining)),
-        ]));
-        lines.push(Line::from(stats_single));
-        return lines;
+fn render_body(frame: &mut ratatui::Frame<'_>, app: &mut App, body_area: Rect) {
+    if app.help {
+        render_help(frame, app, body_area);
+        return;
     }
-    if available >= host_with_label.chars().count() {
-        lines.push(Line::from(vec![
-            Span::styled("Host ", label_style()),
-            Span::styled(host.to_owned(), host_style()),
-        ]));
-    } else if available >= host.chars().count() {
-        lines.push(Line::from(Span::styled(host.to_owned(), host_style())));
-    } else {
-        let mut chunk = String::new();
-        for ch in host.chars() {
-            chunk.push(ch);
-            if chunk.chars().count() == available.max(1) {
-                lines.push(Line::from(Span::styled(
-                    std::mem::take(&mut chunk),
-                    host_style(),
-                )));
-            }
+    if app.diagnostics {
+        render_diagnostics(frame, app, body_area);
+        return;
+    }
+    if body_area.width >= 76 && body_area.height >= 8 {
+        let left_w = ((u32::from(body_area.width) * 42) / 100) as u16;
+        let left_w = left_w.clamp(40, body_area.width.saturating_sub(36));
+        let gap = 1u16;
+        let jobs_area = Rect::new(body_area.x, body_area.y, left_w, body_area.height);
+        let details_area = Rect::new(
+            body_area.x + left_w + gap,
+            body_area.y,
+            body_area.width.saturating_sub(left_w + gap),
+            body_area.height,
+        );
+        render_job_cards(frame, app, jobs_area);
+        if details_area.width > 0 {
+            render_details(frame, app, details_area);
         }
-        if !chunk.is_empty() {
-            lines.push(Line::from(Span::styled(chunk, host_style())));
+    } else {
+        let body_h = body_area.height;
+        let jobs_h = if body_h >= 16 {
+            ((u32::from(body_h) * 42) / 100) as u16
+        } else if body_h >= 6 {
+            ((body_h * 2) / 5).max(3)
+        } else {
+            body_h.div_ceil(2)
+        };
+        let jobs_h = if body_h <= 1 {
+            body_h
+        } else {
+            jobs_h.clamp(1, body_h - 1)
+        };
+        let jobs_area = Rect::new(body_area.x, body_area.y, body_area.width, jobs_h);
+        let details_area = Rect::new(
+            body_area.x,
+            body_area.y + jobs_h,
+            body_area.width,
+            body_h - jobs_h,
+        );
+        render_jobs_list(frame, app, jobs_area);
+        if details_area.height > 0 {
+            render_details(frame, app, details_area);
         }
     }
-    lines.push(Line::from(Span::styled(drain_text, drain_style(draining))));
-    if available >= stats_single.chars().count() {
-        lines.push(Line::from(stats_single));
-    } else {
-        lines.push(Line::from(format!("active {active}  queued {queued}")));
-        lines.push(Line::from(format!("uncertain {uncertain}  total {total}")));
-    }
-    lines
 }
 
-fn footer_text(width: u16) -> &'static str {
-    if width >= 64 {
-        "Up/Down select | PgUp/PgDn scroll | q/Esc/Ctrl-C quit | read-only | refresh 1s"
-    } else {
-        "Up/Down  PgUp/Dn  q  read-only"
+#[derive(Clone, Copy)]
+enum RightKind {
+    Full,
+    Both,
+    Minimal,
+}
+
+fn right_badges(theme: Theme, demo: bool, kind: RightKind) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    match kind {
+        RightKind::Full => {
+            spans.push(Span::styled("READ-ONLY".to_owned(), theme.cyan_bold()));
+            if demo {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(
+                    "DEMO · synthetic".to_owned(),
+                    theme.amber_bold(),
+                ));
+            }
+        }
+        RightKind::Both => {
+            spans.push(Span::styled("READ-ONLY".to_owned(), theme.cyan_bold()));
+            if demo {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled("DEMO".to_owned(), theme.amber_bold()));
+            }
+        }
+        RightKind::Minimal => {
+            if demo {
+                spans.push(Span::styled("DEMO".to_owned(), theme.amber_bold()));
+            } else {
+                spans.push(Span::styled("READ-ONLY".to_owned(), theme.cyan_bold()));
+            }
+        }
     }
+    spans
+}
+
+fn brand_spans(theme: Theme, tagline: bool) -> (Vec<Span<'static>>, usize) {
+    let mut spans = vec![Span::raw(" ")];
+    for (index, symbol) in SIGNATURE.iter().enumerate() {
+        let style = match index {
+            0 | 2 => theme.mint_bold(),
+            _ => theme.cyan_bold(),
+        };
+        let text = symbol.to_string();
+        spans.push(Span::styled(text, style));
+    }
+    spans.push(Span::raw("  "));
+    let name = crate::brand::NAME.to_owned();
+    spans.push(Span::styled(name, theme.text_bold()));
+    if tagline {
+        spans.push(Span::styled(" · ".to_owned(), theme.slate()));
+        let text = "control room".to_owned();
+        spans.push(Span::styled(text, theme.muted()));
+    }
+    let len = spans.iter().map(Span::width).sum();
+    (spans, len)
+}
+
+fn try_brand_line(
+    app: &App,
+    width: usize,
+    tagline: bool,
+    kind: RightKind,
+) -> Option<Line<'static>> {
+    let theme = app.theme;
+    let (mut spans, left_len) = brand_spans(theme, tagline);
+    let badges = right_badges(theme, app.demo, kind);
+    let right_len: usize = badges.iter().map(Span::width).sum();
+    let separator = if right_len > 0 { 2 } else { 0 };
+    if left_len + separator + right_len > width {
+        return None;
+    }
+    if right_len > 0 {
+        let pad = width.saturating_sub(left_len + right_len);
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad)));
+        }
+        spans.extend(badges);
+    }
+    Some(Line::from(spans))
+}
+
+fn header_brand_line(app: &App, width: u16) -> Line<'static> {
+    let width = usize::from(width);
+    if let Some(line) = try_brand_line(app, width, true, RightKind::Full) {
+        return line;
+    }
+    if let Some(line) = try_brand_line(app, width, true, RightKind::Both) {
+        return line;
+    }
+    if let Some(line) = try_brand_line(app, width, true, RightKind::Minimal) {
+        return line;
+    }
+    if let Some(line) = try_brand_line(app, width, false, RightKind::Minimal) {
+        return line;
+    }
+    if let Some(line) = try_brand_line(app, width, false, RightKind::Full) {
+        return line;
+    }
+    let (spans, _) = brand_spans(app.theme, false);
+    Line::from(spans)
+}
+
+fn status_chip(
+    theme: Theme,
+    symbol: &'static str,
+    style: Style,
+    count: usize,
+    word: &'static str,
+) -> (Vec<Span<'static>>, usize) {
+    let count_text = count.to_string();
+    let width = 1 + 1 + count_text.chars().count() + 1 + word.chars().count();
+    let spans = vec![
+        Span::styled(format!("{symbol} "), style),
+        Span::styled(count_text, theme.text_bold()),
+        Span::raw(" "),
+        Span::styled(word.to_owned(), theme.text()),
+    ];
+    (spans, width)
+}
+
+fn status_chips(
+    theme: Theme,
+    active: usize,
+    queued: usize,
+    uncertain: usize,
+) -> Vec<(Vec<Span<'static>>, usize)> {
+    vec![
+        status_chip(theme, "●", theme.mint_bold(), active, "running"),
+        status_chip(theme, "○", theme.cyan(), queued, "queued"),
+        status_chip(theme, "◐", theme.amber_bold(), uncertain, "uncertain"),
+    ]
+}
+
+fn host_mode_spans(theme: Theme, short: &str, draining: bool) -> (Vec<Span<'static>>, usize) {
+    let (symbol, word, style) = if draining {
+        ("▼", "draining", theme.amber_bold())
+    } else {
+        ("▲", "accepting", theme.mint_bold())
+    };
+    let spans = vec![
+        Span::raw(" "),
+        Span::styled("host ".to_owned(), theme.muted()),
+        Span::styled(short.to_owned(), theme.mint_bold()),
+        Span::raw("   "),
+        Span::styled(format!("{symbol} {word}"), style),
+    ];
+    let len = 1 + 5 + short.chars().count() + 3 + 1 + 1 + word.chars().count();
+    (spans, len)
+}
+
+fn header_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let theme = app.theme;
+    let width_usize = usize::from(width);
+    let mut lines = vec![header_brand_line(app, width)];
+    let host = app.pinned_host.as_deref().unwrap_or("connecting");
+    let short = short_host(host);
+    let (draining, active, queued, uncertain, _total) = summary(app);
+    let (host_spans, host_len) = host_mode_spans(theme, &short, draining);
+    let chips = status_chips(theme, active, queued, uncertain);
+    let chips_len: usize =
+        chips.iter().map(|(_, len)| *len).sum::<usize>() + 3 * chips.len().saturating_sub(1);
+    if host_len + 3 + chips_len <= width_usize {
+        let mut spans = host_spans;
+        spans.push(Span::raw("   "));
+        for (index, (chip_spans, _)) in chips.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw("   "));
+            }
+            spans.extend(chip_spans);
+        }
+        lines.push(Line::from(spans));
+        return lines;
+    }
+    lines.push(Line::from(host_spans));
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut current_len = 0usize;
+    let gap = "   ";
+    for (chip_spans, chip_len) in chips {
+        let needs_gap = usize::from(!current.is_empty()) * gap.chars().count();
+        let leading = usize::from(current.is_empty());
+        let needed = current_len + needs_gap + chip_len + leading;
+        if !current.is_empty() && needed > width_usize {
+            lines.push(Line::from(std::mem::take(&mut current)));
+            current_len = 0;
+        }
+        if current.is_empty() {
+            current.push(Span::raw(" "));
+            current_len = 1;
+        } else {
+            current.push(Span::raw(gap));
+            current_len += gap.chars().count();
+        }
+        current.extend(chip_spans);
+        current_len += chip_len;
+    }
+    if !current.is_empty() {
+        lines.push(Line::from(current));
+    }
+    lines
 }
 
 fn summary(app: &App) -> (bool, usize, usize, usize, usize) {
@@ -466,33 +1289,1028 @@ fn summary(app: &App) -> (bool, usize, usize, usize, usize) {
     }
 }
 
-fn render_tiny(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let host = app.pinned_host.as_deref().unwrap_or("connecting");
-    let mut lines = Vec::new();
-    if usize::from(area.width) >= host.chars().count() + 8 {
-        lines.push(Line::from(Span::styled(
-            format!("Esclusa {host}"),
-            host_style(),
-        )));
+fn short_host(host: &str) -> String {
+    const KEEP: usize = 8;
+    if host.chars().count() > 12 {
+        let mut short: String = host.chars().take(KEEP).collect();
+        short.push('…');
+        short
     } else {
-        lines.push(Line::from(Span::styled(host.to_owned(), host_style())));
+        host.to_owned()
     }
-    let (draining, active, queued, uncertain, total) = summary(app);
-    let drain = if draining { "draining" } else { "accepting" };
+}
+
+fn format_gib(bytes: u64) -> String {
+    let cents = (u128::from(bytes) * 100 + u128::from(GIB) / 2) / u128::from(GIB);
+    let whole = cents / 100;
+    let frac = cents % 100;
+    format!("{whole}.{frac:02}")
+}
+
+fn inset_h(rect: Rect, pad: u16) -> Rect {
+    if rect.width > pad.saturating_mul(2) {
+        Rect::new(
+            rect.x + pad,
+            rect.y,
+            rect.width - pad.saturating_mul(2),
+            rect.height,
+        )
+    } else {
+        rect
+    }
+}
+
+fn render_vitals(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let theme = app.theme;
+    let compact_title = area.width < 70;
+    let mut title_spans = vec![Span::styled(" Vitals ".to_owned(), theme.cyan_bold())];
+    if !compact_title {
+        title_spans.push(Span::styled(
+            "· memory & pressure history  ".to_owned(),
+            theme.muted(),
+        ));
+    } else {
+        title_spans.push(Span::raw(" "));
+    }
+    if let Some(doctor) = &app.doctor {
+        if doctor.degraded {
+            title_spans.push(Span::styled("Degraded ".to_owned(), theme.amber_bold()));
+        } else {
+            title_spans.push(Span::styled("Healthy ".to_owned(), theme.mint_bold()));
+        }
+    } else {
+        title_spans.push(Span::styled("doctor connecting ".to_owned(), theme.muted()));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border())
+        .title(Line::from(title_spans));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let content = inset_h(inner, 1);
+    if content.width == 0 {
+        return;
+    }
+    let width = usize::from(content.width);
+    let memory_values: Vec<u64> = app
+        .history
+        .iter()
+        .filter_map(|point| point.available)
+        .collect();
+    let pressure_values: Vec<bool> = app
+        .history
+        .iter()
+        .filter_map(|point| point.pressure_closed)
+        .collect();
+    let mut lines = vec![memory_bar_line(theme, app.metrics, width)];
+    if content.height >= 2 {
+        lines.push(memory_history_line(theme, &memory_values, width));
+    }
+    if content.height >= 3 {
+        lines.push(pressure_history_line(
+            theme,
+            &pressure_values,
+            app.metrics.sample_age,
+            width,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), content);
+}
+
+fn vital_label(theme: Theme, label: &str) -> Span<'static> {
+    let padded = format!("{label:<9}");
+    Span::styled(padded, theme.muted_bold())
+}
+
+fn memory_bar_fill(metrics: Metrics, bar_width: usize) -> usize {
+    match (metrics.available, metrics.total_bytes) {
+        (Some(available), Some(total)) if total > 0 => {
+            ((u128::from(available) * bar_width as u128) / u128::from(total)) as usize
+        }
+        _ => 0,
+    }
+    .min(bar_width)
+}
+
+fn memory_bar_line(theme: Theme, metrics: Metrics, width: usize) -> Line<'static> {
+    let bar_width = if width >= 96 {
+        34
+    } else if width >= 68 {
+        22
+    } else if width >= 48 {
+        14
+    } else {
+        8
+    };
+    let filled = memory_bar_fill(metrics, bar_width);
+    let mut spans = vec![vital_label(theme, "Memory"), Span::raw("  ")];
+    if filled > 0 {
+        spans.push(Span::styled("█".repeat(filled), theme.mint_bold()));
+    }
+    if bar_width > filled {
+        spans.push(Span::styled(
+            "░".repeat(bar_width - filled),
+            theme.slate_dim(),
+        ));
+    }
+    spans.push(Span::raw("  "));
+    let text = match (metrics.available, metrics.total_bytes) {
+        (Some(available), Some(total)) => {
+            format!("{} / {} GiB", format_gib(available), format_gib(total))
+        }
+        (Some(available), None) => format!("{} GiB available", format_gib(available)),
+        (None, Some(total)) => format!("unknown / {} GiB", format_gib(total)),
+        (None, None) => "available unknown".to_owned(),
+    };
+    spans.push(Span::styled(text, theme.text_bold()));
+    if let Some(mib) = metrics.protected_mib {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!("{} GiB margin", format_gib(mib.saturating_mul(MIB))),
+            theme.muted(),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn sample_count(count: usize) -> String {
+    format!("{count} sample{}", if count == 1 { "" } else { "s" })
+}
+
+fn memory_history_line(theme: Theme, values: &[u64], width: usize) -> Line<'static> {
+    let mut spans = vec![vital_label(theme, "History"), Span::raw("  ")];
+    if values.is_empty() {
+        spans.push(Span::styled("no samples yet".to_owned(), theme.muted()));
+        return Line::from(spans);
+    }
+    let last = values[values.len() - 1];
+    let min = values.iter().copied().min().unwrap_or(last);
+    let max = values.iter().copied().max().unwrap_or(last);
+    let full_summary = format!(
+        "{}–{} GiB · {}",
+        format_gib(min),
+        format_gib(max),
+        sample_count(values.len())
+    );
+    let compact_summary = format!("{} GiB · {}", format_gib(last), sample_count(values.len()));
+    let label_with_gap = 9 + 2 + 2;
+    let mut summary = full_summary;
+    let mut capacity = width.saturating_sub(label_with_gap + summary.chars().count());
+    if capacity < 4 {
+        summary = compact_summary;
+        capacity = width.saturating_sub(label_with_gap + summary.chars().count());
+    }
+    if capacity >= 4 {
+        let shown = &values[values.len().saturating_sub(capacity)..];
+        spans.push(Span::styled(sparkline_string(shown), theme.cyan_bold()));
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(summary, theme.text()));
+    } else {
+        spans.push(Span::styled(summary, theme.muted()));
+    }
+    Line::from(spans)
+}
+
+fn sparkline_string(values: &[u64]) -> String {
+    let min = values.iter().copied().min().unwrap_or(0);
+    let max = values.iter().copied().max().unwrap_or(0);
+    let mut out = String::new();
+    for &value in values {
+        let level = if max == min {
+            3
+        } else {
+            ((value.saturating_sub(min) as u128 * 7) / (max - min) as u128) as usize
+        };
+        out.push(SPARK_BLOCKS[level.min(SPARK_BLOCKS.len() - 1)]);
+    }
+    out
+}
+
+fn pressure_history_line(
+    theme: Theme,
+    values: &[bool],
+    sample_age: Option<u64>,
+    width: usize,
+) -> Line<'static> {
+    let mut spans = vec![vital_label(theme, "Pressure"), Span::raw("  ")];
+    let closed_count = values.iter().filter(|&&closed| closed).count();
+    let latest = values.last().copied();
+    let base_summary = match latest {
+        Some(closed) => format!(
+            "{} · {closed_count} closed / {}",
+            if closed { "closed" } else { "open" },
+            sample_count(values.len())
+        ),
+        None => "no samples yet".to_owned(),
+    };
+    let suffix = sample_age.map(|ms| format!(" · age {ms} ms"));
+    let full_summary = match &suffix {
+        Some(suffix) => format!("{base_summary}{suffix}"),
+        None => base_summary.clone(),
+    };
+    let label_with_gap = 9 + 2 + 2;
+    let full_capacity = width.saturating_sub(label_with_gap + full_summary.chars().count());
+    let (summary, capacity) = if full_capacity >= 4 {
+        (full_summary, full_capacity)
+    } else {
+        let compact = base_summary;
+        let capacity = width.saturating_sub(label_with_gap + compact.chars().count());
+        (compact, capacity)
+    };
+    if latest.is_some() && capacity >= 4 {
+        let shown = &values[values.len().saturating_sub(capacity)..];
+        for &closed in shown {
+            if closed {
+                spans.push(Span::styled("█".to_owned(), theme.amber_bold()));
+            } else {
+                spans.push(Span::styled("▂".to_owned(), theme.mint()));
+            }
+        }
+        spans.push(Span::raw("  "));
+        let style = if latest == Some(true) {
+            theme.amber_bold()
+        } else {
+            theme.mint_bold()
+        };
+        spans.push(Span::styled(summary, style));
+    } else {
+        spans.push(Span::styled(summary, theme.muted()));
+    }
+    Line::from(spans)
+}
+
+fn footer_text(width: u16, demo: bool) -> String {
+    let candidates: &[&str] = if demo {
+        &[
+            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · d diagnostics · ? help · q quit · read-only",
+            "DEMO · synthetic · ↑↓/PgUp/PgDn · d diagnostics · ? help · q quit · read-only",
+            "DEMO · synthetic · d diagnostics · ? help · q quit · read-only",
+            "DEMO · d diagnostics · ? help · q quit",
+        ]
+    } else {
+        &[
+            "↑↓ select · j/k move · PgUp/PgDn scroll · d diagnostics · ? help · q quit · read-only",
+            "↑↓ select · PgUp/PgDn scroll · d diagnostics · ? help · q quit · read-only",
+            "↑↓ select · PgUp/PgDn · d diagnostics · ? help · q quit · read-only",
+            "d diagnostics · ? help · q quit",
+        ]
+    };
+    let width = usize::from(width);
+    candidates
+        .iter()
+        .find(|candidate| candidate.chars().count() < width)
+        .map(|candidate| format!(" {candidate}"))
+        .unwrap_or_else(|| " d diagnostics · ? help · q quit".to_owned())
+}
+
+fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
+    let theme = app.theme;
+    let bordered = area.width >= 12 && area.height >= 3;
+    let inner = if bordered {
+        let (mut title, _) = brand_spans(theme, false);
+        title.push(Span::styled(
+            "  help & shortcuts ".to_owned(),
+            theme.cyan_bold(),
+        ));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.border())
+            .title(Line::from(title));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let content = inset_h(inner, 1);
+    let mut lines = Vec::new();
+    if app.demo {
+        lines.push(Line::from(Span::styled(
+            "DEMO · deterministic synthetic sequence — not live host data".to_owned(),
+            theme.amber_bold(),
+        )));
+        lines.push(Line::from(""));
+    }
     lines.push(Line::from(Span::styled(
-        format!("Drain: {drain}  active {active}"),
-        drain_style(draining),
+        "NAVIGATION".to_owned(),
+        theme.mint_bold(),
     )));
+    lines.push(Line::from(Span::styled(
+        "↑/↓ or j/k  select   Home/End or g/G  jump   PgUp/PgDn  scroll".to_owned(),
+        theme.text(),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("d".to_owned(), theme.cyan_bold()),
+        Span::styled(
+            "  diagnostics (full host, raw doctor, measurements)   ".to_owned(),
+            theme.text(),
+        ),
+        Span::styled("?".to_owned(), theme.cyan_bold()),
+        Span::styled(" or ".to_owned(), theme.text()),
+        Span::styled("h".to_owned(), theme.cyan_bold()),
+        Span::styled("  toggle help   ".to_owned(), theme.text()),
+        Span::styled("q / Esc / Ctrl-C".to_owned(), theme.cyan_bold()),
+        Span::styled("  quit".to_owned(), theme.text()),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "STATUS LEGEND".to_owned(),
+        theme.mint_bold(),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("●".to_owned(), theme.mint_bold()),
+        Span::styled(" running   ".to_owned(), theme.text()),
+        Span::styled("○".to_owned(), theme.cyan()),
+        Span::styled(" queued   ".to_owned(), theme.text()),
+        Span::styled("◐".to_owned(), theme.amber_bold()),
+        Span::styled(" uncertain   ".to_owned(), theme.text()),
+        Span::styled("✓".to_owned(), theme.muted_bold()),
+        Span::styled(" done   ".to_owned(), theme.text()),
+        Span::styled("×".to_owned(), theme.muted()),
+        Span::styled(" cancelled   ".to_owned(), theme.text()),
+        Span::styled("!".to_owned(), theme.amber()),
+        Span::styled(" rejected".to_owned(), theme.text()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("▲".to_owned(), theme.mint_bold()),
+        Span::styled(" accepting   ".to_owned(), theme.text()),
+        Span::styled("▼".to_owned(), theme.amber_bold()),
+        Span::styled(" draining".to_owned(), theme.text()),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "READING THE BOARD".to_owned(),
+        theme.mint_bold(),
+    )));
+    lines.push(Line::from(
+        "Active = running and uncertain jobs. Queue = FIFO waiting jobs; the head is never behind itself.",
+    ));
+    lines.push(Line::from(
+        "Memory bar is available / total GiB. Sparklines record real observed samples; missing values are not invented.",
+    ));
+    lines.push(Line::from(
+        "Blockers explain admission waits in plain language; the host margin is never overridden.",
+    ));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "READ-ONLY & PRIVACY".to_owned(),
+        theme.mint_bold(),
+    )));
+    lines.push(Line::from(
+        "Main view keeps the host short and hides full host, raw bytes and doctor diagnostics; press d for them.",
+    ));
+    lines.push(Line::from(
+        "Only Status, Doctor and Why queries are sent. Host identity stays pinned; a different host closes the view.",
+    ));
+    lines.push(Line::from(
+        "NO_COLOR disables color accents. No argv, environment, credentials or output are displayed.",
+    ));
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_rows = u16::try_from(paragraph.line_count(content.width)).unwrap_or(u16::MAX);
+    let visible = content.height.max(1);
+    let max_scroll = total_rows.saturating_sub(visible);
+    app.help_max_scroll = max_scroll;
+    if app.help_scroll > max_scroll {
+        app.help_scroll = max_scroll;
+    }
+    let scroll = app.help_scroll;
+    let paragraph = paragraph.scroll((scroll, 0));
+    frame.render_widget(paragraph, content);
+}
+
+#[derive(Clone, Copy)]
+enum CardAccent {
+    Active,
+    Queue,
+    Recent,
+}
+
+impl CardAccent {
+    fn style(self, theme: Theme) -> Style {
+        match self {
+            CardAccent::Active => theme.mint_bold(),
+            CardAccent::Queue => theme.cyan_bold(),
+            CardAccent::Recent => theme.muted_bold(),
+        }
+    }
+}
+
+struct JobCardSpec<'a> {
+    title: &'static str,
+    accent: CardAccent,
+    indices: &'a [usize],
+    selected: Option<usize>,
+    loaded: bool,
+    contains_selected: bool,
+    empty: &'static str,
+}
+
+fn render_job_cards(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = app.theme;
+    let loaded = app.status.is_some();
+    let jobs = app
+        .status
+        .as_ref()
+        .map(|status| status.jobs.clone())
+        .unwrap_or_default();
+    let selected = app.selected;
+    let active_indices: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| matches!(job.phase, Phase::Running | Phase::Uncertain))
+        .map(|(index, _)| index)
+        .collect();
+    let queued_indices: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| matches!(job.phase, Phase::Queued))
+        .map(|(index, _)| index)
+        .collect();
+    let recent_indices: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| !matches!(job.phase, Phase::Running | Phase::Uncertain | Phase::Queued))
+        .map(|(index, _)| index)
+        .collect();
+    let mut cards: Vec<(CardAccent, &'static str, Vec<usize>, &'static str)> = vec![
+        (
+            CardAccent::Active,
+            "Active",
+            active_indices,
+            "No active jobs — host is clear.",
+        ),
+        (
+            CardAccent::Queue,
+            "Queue",
+            queued_indices,
+            "Queue is empty — nothing waiting.",
+        ),
+    ];
+    if !recent_indices.is_empty() {
+        cards.push((
+            CardAccent::Recent,
+            "Recent",
+            recent_indices,
+            "No recent jobs.",
+        ));
+    }
+    if area.height < (cards.len() as u16) * 3 && cards.len() > 2 {
+        cards.pop();
+    }
+    let desired: Vec<u16> = cards
+        .iter()
+        .map(|(_, _, indices, _)| {
+            if indices.is_empty() {
+                3
+            } else {
+                (indices.len() as u16).saturating_add(3)
+            }
+        })
+        .collect();
+    let gap = card_gap(area.height, cards.len());
+    let count = cards.len() as u16;
+    let available = area.height.saturating_sub(gap * count.saturating_sub(1));
+    let heights = allocate_heights(&desired, available);
+    let mut y = area.y;
+    for (index, (accent, title, indices, empty)) in cards.into_iter().enumerate() {
+        let height = heights.get(index).copied().unwrap_or(0);
+        if height == 0 {
+            continue;
+        }
+        let rect = Rect::new(area.x, y, area.width, height);
+        let contains_selected = selected.is_some_and(|sel| indices.contains(&sel));
+        let scroll = match accent {
+            CardAccent::Active => &mut app.active_scroll,
+            CardAccent::Queue => &mut app.queue_scroll,
+            CardAccent::Recent => &mut app.history_scroll,
+        };
+        let spec = JobCardSpec {
+            title,
+            accent,
+            indices: &indices,
+            selected,
+            loaded,
+            contains_selected,
+            empty,
+        };
+        render_job_card(frame, theme, rect, &jobs, &spec, scroll);
+        y = y.saturating_add(height).saturating_add(gap);
+    }
+}
+
+fn card_gap(height: u16, count: usize) -> u16 {
+    if height >= 20 && count > 1 { 1 } else { 0 }
+}
+
+fn allocate_heights(desired: &[u16], available: u16) -> Vec<u16> {
+    let count = desired.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let count_u16 = count as u16;
+    let min_per = if available >= 3 * count_u16 {
+        3
+    } else {
+        (available / count_u16).max(1)
+    };
+    let mut heights = vec![min_per; count];
+    let mut remaining = available.saturating_sub(min_per * count_u16);
+    while remaining > 0 {
+        let mut best: Option<usize> = None;
+        for (index, &target) in desired.iter().enumerate() {
+            if heights[index] < target
+                && best.is_none_or(|current| {
+                    target.saturating_sub(heights[index])
+                        > desired[current].saturating_sub(heights[current])
+                })
+            {
+                best = Some(index);
+            }
+        }
+        if let Some(index) = best {
+            heights[index] += 1;
+            remaining -= 1;
+        } else {
+            for height in &mut heights {
+                if remaining == 0 {
+                    break;
+                }
+                *height += 1;
+                remaining -= 1;
+            }
+        }
+    }
+    heights
+}
+
+fn render_job_card(
+    frame: &mut ratatui::Frame<'_>,
+    theme: Theme,
+    area: Rect,
+    jobs: &[Job],
+    spec: &JobCardSpec<'_>,
+    scroll: &mut usize,
+) {
+    if area.width < 8 || area.height < 2 {
+        return;
+    }
+    let border_style = if spec.contains_selected {
+        theme.cyan()
+    } else {
+        theme.border()
+    };
+    let title_line = Line::from(vec![
+        Span::styled(format!(" {} ", spec.title), spec.accent.style(theme)),
+        Span::styled(format!("· {} ", spec.indices.len()), theme.muted()),
+    ]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title(title_line);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 2 || inner.height == 0 {
+        return;
+    }
+    if spec.indices.is_empty() {
+        let message = if spec.loaded {
+            spec.empty
+        } else {
+            "Waiting for status..."
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {message}"),
+                theme.muted(),
+            ))),
+            inner,
+        );
+        return;
+    }
+    let show_header = inner.height >= 2;
+    let rows_capacity = if show_header {
+        usize::from(inner.height - 1)
+    } else {
+        usize::from(inner.height)
+    };
+    let selected_position = spec
+        .selected
+        .and_then(|selected| spec.indices.iter().position(|&index| index == selected));
+    adjust_window(scroll, selected_position, spec.indices.len(), rows_capacity);
+    let start = (*scroll).min(spec.indices.len());
+    let end = (start + rows_capacity).min(spec.indices.len());
+    let name_width = job_name_width(inner.width);
+    let mut lines = Vec::new();
+    if show_header {
+        lines.push(job_header_line(theme, name_width));
+    }
+    if start < end {
+        for &job_index in &spec.indices[start..end] {
+            let Some(job) = jobs.get(job_index) else {
+                continue;
+            };
+            let selected = spec.selected == Some(job_index);
+            lines.push(job_row_line(theme, job, selected, name_width, inner.width));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn adjust_window(scroll: &mut usize, selected_row: Option<usize>, count: usize, capacity: usize) {
+    if count == 0 {
+        *scroll = 0;
+        return;
+    }
+    if capacity == 0 {
+        *scroll = (*scroll).min(count - 1);
+        return;
+    }
+    let max_scroll = count.saturating_sub(capacity);
+    if let Some(row) = selected_row {
+        if row < *scroll {
+            *scroll = row;
+        } else if row >= *scroll + capacity {
+            *scroll = row + 1 - capacity;
+        }
+    }
+    *scroll = (*scroll).min(max_scroll);
+}
+
+fn adjust_list_window(
+    scroll: &mut usize,
+    selected_row: Option<usize>,
+    anchor: Option<usize>,
+    count: usize,
+    capacity: usize,
+) {
+    if count == 0 {
+        *scroll = 0;
+        return;
+    }
+    if capacity == 0 {
+        *scroll = (*scroll).min(count - 1);
+        return;
+    }
+    let max_scroll = count.saturating_sub(capacity);
+    if let (Some(row), Some(anchor)) = (selected_row, anchor) {
+        if row < *scroll {
+            *scroll = anchor;
+        } else if row >= *scroll + capacity {
+            let mut target = row + 1 - capacity;
+            if capacity >= 2 && anchor > target {
+                target = anchor;
+            }
+            *scroll = target;
+        }
+    }
+    *scroll = (*scroll).min(max_scroll);
+}
+
+const STATUS_WIDTH: usize = 11;
+const MEMORY_WIDTH: usize = 5;
+const TICKET_WIDTH: usize = 3;
+const JOB_FIXED_WIDTH: usize = 22;
+
+fn job_name_width(inner_width: u16) -> usize {
+    usize::from(inner_width)
+        .saturating_sub(2)
+        .saturating_sub(JOB_FIXED_WIDTH)
+        .max(1)
+}
+
+fn fit_chars(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count <= width {
+        return text.to_owned();
+    }
+    if width <= 1 {
+        return text.chars().take(width).collect();
+    }
+    let mut out: String = text.chars().take(width - 1).collect();
+    out.push('…');
+    out
+}
+
+fn job_header_line(theme: Theme, name_width: usize) -> Line<'static> {
+    let text = format!(
+        " {:<ticket$} {:<name$} {:>memory$} {:<status$}",
+        "#",
+        "Job",
+        "MiB",
+        "Status",
+        ticket = TICKET_WIDTH,
+        name = name_width,
+        memory = MEMORY_WIDTH,
+        status = STATUS_WIDTH
+    );
+    Line::from(Span::styled(text, theme.muted_bold()))
+}
+
+fn job_row_line(
+    theme: Theme,
+    job: &Job,
+    selected: bool,
+    name_width: usize,
+    inner_width: u16,
+) -> Line<'static> {
+    let ticket = format!(
+        "{:<width$}",
+        fit_chars(&format!("#{}", job.ticket), TICKET_WIDTH),
+        width = TICKET_WIDTH
+    );
+    let id = format!(
+        "{:<width$}",
+        fit_chars(&job.id, name_width),
+        width = name_width
+    );
+    let mib = format!("{:>width$}", format_mib(job.bytes), width = MEMORY_WIDTH);
+    let status = format!(
+        "{:<width$}",
+        fit_chars(&phase_display(&job.phase), STATUS_WIDTH),
+        width = STATUS_WIDTH
+    );
+    let text = format!(" {ticket} {id} {mib} {status}");
+    if selected {
+        let padded = if text.chars().count() < usize::from(inner_width) {
+            format!("{text} ")
+        } else {
+            text
+        };
+        return Line::from(Span::styled(padded, theme.selected()));
+    }
+    Line::from(vec![
+        Span::styled(format!(" {ticket} "), theme.muted()),
+        Span::styled(id, theme.text()),
+        Span::raw(" "),
+        Span::styled(mib, theme.text()),
+        Span::raw(" "),
+        Span::styled(status, phase_style(theme, &job.phase)),
+    ])
+}
+
+fn phase_symbol(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Running => "●",
+        Phase::Queued => "○",
+        Phase::Uncertain => "◐",
+        Phase::Finished(_) => "✓",
+        Phase::Cancelled => "×",
+        Phase::Rejected => "!",
+    }
+}
+
+fn phase_word(phase: &Phase) -> String {
+    match phase {
+        Phase::Running => "running".to_owned(),
+        Phase::Queued => "queued".to_owned(),
+        Phase::Uncertain => "uncertain".to_owned(),
+        Phase::Cancelled => "cancelled".to_owned(),
+        Phase::Rejected => "rejected".to_owned(),
+        Phase::Finished(code) => format!("done {code}"),
+    }
+}
+
+fn phase_display(phase: &Phase) -> String {
+    format!("{} {}", phase_symbol(phase), phase_word(phase))
+}
+
+fn phase_style(theme: Theme, phase: &Phase) -> Style {
+    match phase {
+        Phase::Running => theme.mint_bold(),
+        Phase::Uncertain => theme.amber_bold(),
+        Phase::Queued => theme.cyan(),
+        Phase::Finished(_) => theme.muted_bold(),
+        Phase::Cancelled => theme.muted(),
+        Phase::Rejected => theme.amber(),
+    }
+}
+
+enum RowItem {
+    Section(&'static str, usize, CardAccent),
+    Job(usize),
+}
+
+fn render_jobs_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = app.theme;
+    let loaded = app.status.is_some();
+    let total = app.status.as_ref().map_or(0, |status| status.total);
+    let jobs = app
+        .status
+        .as_ref()
+        .map(|status| status.jobs.clone())
+        .unwrap_or_default();
+    let title = if loaded {
+        format!(" Jobs ({}/{}) ", jobs.len(), total)
+    } else {
+        " Jobs ".to_owned()
+    };
+    let bordered = area.width >= 12 && area.height >= 3;
+    let inner = if bordered {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.border())
+            .title(Line::from(Span::styled(title, theme.cyan_bold())));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    if !loaded {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Waiting for status...".to_owned(),
+                theme.muted(),
+            ))),
+            inner,
+        );
+        return;
+    }
+    if jobs.is_empty() {
+        let mut lines = vec![Line::from(Span::styled(
+            " ✓ Queue is clear.".to_owned(),
+            theme.mint_bold(),
+        ))];
+        if inner.height >= 2 {
+            lines.push(Line::from(Span::styled(
+                "   Nothing is running or waiting. Press ? for help.".to_owned(),
+                theme.muted(),
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        return;
+    }
+    if inner.height <= 1 {
+        let selected = app.selected.unwrap_or(0).min(jobs.len() - 1);
+        app.list_scroll = selected;
+        let name_width = job_name_width(inner.width);
+        let line = job_row_line(theme, &jobs[selected], true, name_width, inner.width);
+        frame.render_widget(Paragraph::new(line), inner);
+        return;
+    }
+    let active: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| matches!(job.phase, Phase::Running | Phase::Uncertain))
+        .map(|(index, _)| index)
+        .collect();
+    let queued: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| matches!(job.phase, Phase::Queued))
+        .map(|(index, _)| index)
+        .collect();
+    let recent: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| !matches!(job.phase, Phase::Running | Phase::Uncertain | Phase::Queued))
+        .map(|(index, _)| index)
+        .collect();
+    let mut items = Vec::new();
+    for (label, accent, indices) in [
+        ("ACTIVE", CardAccent::Active, &active),
+        ("QUEUE", CardAccent::Queue, &queued),
+        ("RECENT", CardAccent::Recent, &recent),
+    ] {
+        if indices.is_empty() {
+            continue;
+        }
+        items.push(RowItem::Section(label, indices.len(), accent));
+        for &index in indices {
+            items.push(RowItem::Job(index));
+        }
+    }
+    let show_header = inner.height >= 3;
+    let header_h = if show_header { 1 } else { 0 };
+    let list_capacity = usize::from(inner.height - header_h);
+    let selected_row = app.selected.and_then(|selected| {
+        items
+            .iter()
+            .position(|item| matches!(item, RowItem::Job(index) if *index == selected))
+    });
+    let anchor = selected_row.map(|row| {
+        if row > 0 && matches!(&items[row - 1], RowItem::Section(..)) {
+            row - 1
+        } else {
+            row
+        }
+    });
+    adjust_list_window(
+        &mut app.list_scroll,
+        selected_row,
+        anchor,
+        items.len(),
+        list_capacity,
+    );
+    let start = app.list_scroll.min(items.len());
+    let end = (start + list_capacity).min(items.len());
+    let name_width = job_name_width(inner.width);
+    if show_header {
+        let header_area = Rect::new(inner.x, inner.y, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(job_header_line(theme, name_width)),
+            header_area,
+        );
+    }
+    let list_area = Rect::new(
+        inner.x,
+        inner.y + header_h,
+        inner.width,
+        inner.height - header_h,
+    );
+    let mut lines = Vec::new();
+    if start < end {
+        for item in &items[start..end] {
+            match item {
+                RowItem::Section(label, count, accent) => {
+                    let text = format!(" ▸ {label} · {count} ");
+                    let used = text.chars().count();
+                    let mut spans = vec![Span::styled(text, accent.style(theme))];
+                    let fill = usize::from(inner.width).saturating_sub(used);
+                    if fill > 0 {
+                        spans.push(Span::styled("─".repeat(fill), theme.slate_dim()));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                RowItem::Job(index) => {
+                    if let Some(job) = jobs.get(*index) {
+                        let selected = app.selected == Some(*index);
+                        lines.push(job_row_line(theme, job, selected, name_width, inner.width));
+                    }
+                }
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), list_area);
+}
+
+fn render_tiny(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let theme = app.theme;
+    let mut lines = Vec::new();
+    let brand_text = if app.demo {
+        "▂▄▆█ Esclusa DEMO".to_owned()
+    } else {
+        "▂▄▆█ Esclusa".to_owned()
+    };
+    lines.push(Line::from(Span::styled(brand_text, theme.cyan_bold())));
+    let host = app
+        .pinned_host
+        .as_deref()
+        .map(short_host)
+        .unwrap_or_else(|| "connecting".to_owned());
+    let (draining, active, queued, uncertain, total) = summary(app);
+    let mode = if draining {
+        "▼ draining"
+    } else {
+        "▲ accepting"
+    };
+    let mode_style = if draining {
+        theme.amber_bold()
+    } else {
+        theme.mint_bold()
+    };
+    if usize::from(area.width) >= host.chars().count() + mode.chars().count() + 7 {
+        lines.push(Line::from(vec![
+            Span::styled(" host ".to_owned(), theme.muted()),
+            Span::styled(host, theme.mint_bold()),
+            Span::raw("  "),
+            Span::styled(mode.to_owned(), mode_style),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("host {host} {mode}"),
+            mode_style,
+        )));
+    }
+    lines.push(Line::from(format!("● {active} running  ○ {queued} queued")));
     lines.push(Line::from(format!(
-        "queued {queued}  uncertain {uncertain}  total {total}"
+        "◐ {uncertain} uncertain  total {total}"
     )));
     if let Some(why) = &app.why {
         lines.push(Line::from(format!(
-            "Job {} t{} {}MiB {}",
+            "Job {} {}MiB {}",
             why.job.id,
-            why.job.ticket,
             format_mib(why.job.bytes),
-            phase_label(&why.job.phase)
+            phase_display(&why.job.phase)
         )));
         if let Some(decision) = &why.decision {
             lines.push(Line::from(format!(
@@ -508,171 +2326,43 @@ fn render_tiny(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         && let Some(job) = app.selected.and_then(|index| status.jobs.get(index))
     {
         lines.push(Line::from(format!(
-            "Job {} t{} {}MiB {}",
+            "Job {} {}MiB {}",
             job.id,
-            job.ticket,
             format_mib(job.bytes),
-            phase_label(&job.phase)
+            phase_display(&job.phase)
         )));
     }
     if let Some(doctor) = &app.doctor {
-        let degraded = if doctor.degraded { "yes" } else { "no" };
-        let memory = match doctor.available {
-            Some(bytes) => format!("{} MiB", format_mib(bytes)),
-            None => "unknown".to_owned(),
+        let health = if doctor.degraded {
+            "Degraded"
+        } else {
+            "Healthy"
         };
-        lines.push(Line::from(format!(
-            "Doctor degraded {degraded} memory {memory}"
-        )));
-        for diagnostic in doctor.diagnostics.iter().take(2) {
-            lines.push(Line::from(format!("- {diagnostic}")));
-        }
+        let style = if doctor.degraded {
+            theme.amber_bold()
+        } else {
+            theme.mint_bold()
+        };
+        lines.push(Line::from(Span::styled(health.to_owned(), style)));
     }
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, area);
-}
-
-fn render_jobs(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let (count, total) = app
-        .status
-        .as_ref()
-        .map_or((0, 0), |status| (status.jobs.len(), status.total));
-    let title = if app.status.is_some() {
-        format!(" Jobs ({count}/{total}) ")
-    } else {
-        " Jobs ".to_owned()
-    };
-    let bordered = area.width >= 12 && area.height >= 3;
-    let inner = if bordered {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(title);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        inner
-    } else {
-        area
-    };
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    if app.status.is_none() {
-        frame.render_widget(Paragraph::new("Waiting for status..."), inner);
-        return;
-    }
-    let show_header = inner.height >= 2;
-    let rows_capacity = if show_header {
-        usize::from(inner.height - 1)
-    } else {
-        usize::from(inner.height)
-    };
-    adjust_list_scroll(app, count, rows_capacity);
-    let start = app.list_scroll.min(count);
-    let selected = app.selected;
-    let Some(status) = &app.status else {
-        return;
-    };
-    if status.jobs.is_empty() {
-        frame.render_widget(Paragraph::new("No jobs."), inner);
-        return;
-    }
-    let end = (start + rows_capacity).min(status.jobs.len());
-    let visible = &status.jobs[start..end];
-    if inner.width >= 38 {
-        let rows = visible.iter().enumerate().map(|(offset, job)| {
-            let index = start + offset;
-            let style = if selected == Some(index) {
-                selected_style()
-            } else {
-                Style::default()
-            };
-            Row::new(vec![
-                Cell::from(job.ticket.to_string()),
-                Cell::from(job.id.clone()),
-                Cell::from(format_mib(job.bytes)),
-                Cell::from(phase_label(&job.phase)),
-            ])
-            .style(style)
-        });
-        let widths = [
-            Constraint::Length(6),
-            Constraint::Min(8),
-            Constraint::Length(8),
-            Constraint::Length(12),
-        ];
-        let mut table = Table::new(rows, widths).column_spacing(1);
-        if show_header {
-            let header = Row::new(vec![
-                Cell::from("Ticket"),
-                Cell::from("Job"),
-                Cell::from("MiB"),
-                Cell::from("Phase"),
-            ])
-            .style(header_style());
-            table = table.header(header);
-        }
-        frame.render_widget(table, inner);
-    } else {
-        let mut lines = Vec::new();
-        if show_header {
-            lines.push(Line::from(Span::styled(
-                "Tkt Job MiB Phase",
-                header_style(),
-            )));
-        }
-        for (offset, job) in visible.iter().enumerate() {
-            let index = start + offset;
-            let style = if selected == Some(index) {
-                selected_style()
-            } else {
-                Style::default()
-            };
-            let text = format!(
-                "#{} {} {}MiB {}",
-                job.ticket,
-                job.id,
-                format_mib(job.bytes),
-                phase_label(&job.phase)
-            );
-            lines.push(Line::from(Span::styled(text, style)));
-        }
-        frame.render_widget(Paragraph::new(lines), inner);
-    }
-}
-
-fn adjust_list_scroll(app: &mut App, count: usize, rows_capacity: usize) {
-    if count == 0 {
-        app.list_scroll = 0;
-        return;
-    }
-    if rows_capacity == 0 {
-        app.list_scroll = app.list_scroll.min(count - 1);
-        return;
-    }
-    let selected = app.selected.unwrap_or(0).min(count - 1);
-    let max_scroll = count.saturating_sub(rows_capacity);
-    if selected < app.list_scroll {
-        app.list_scroll = selected;
-    } else if selected >= app.list_scroll + rows_capacity {
-        app.list_scroll = selected + 1 - rows_capacity;
-    }
-    app.list_scroll = app.list_scroll.min(max_scroll);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_details(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let theme = app.theme;
     let bordered = area.width >= 12 && area.height >= 3;
     let inner = if bordered {
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(" Details ");
+            .border_type(BorderType::Rounded)
+            .border_style(theme.border())
+            .title(Line::from(Span::styled(
+                " Selected job ",
+                theme.cyan_bold(),
+            )));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         inner
@@ -682,10 +2372,14 @@ fn render_details(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let content = inset_h(inner, 1);
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
     let lines = detail_lines(app);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let total_rows = u16::try_from(paragraph.line_count(inner.width)).unwrap_or(u16::MAX);
-    let visible = inner.height.max(1);
+    let total_rows = u16::try_from(paragraph.line_count(content.width)).unwrap_or(u16::MAX);
+    let visible = content.height.max(1);
     let max_scroll = total_rows.saturating_sub(visible);
     app.detail_max_scroll = max_scroll;
     if app.detail_scroll > max_scroll {
@@ -693,55 +2387,39 @@ fn render_details(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     }
     let scroll = app.detail_scroll;
     let paragraph = paragraph.scroll((scroll, 0));
-    frame.render_widget(paragraph, inner);
+    frame.render_widget(paragraph, content);
 }
 
 fn detail_lines(app: &App) -> Vec<Line<'static>> {
+    let theme = app.theme;
     let mut lines = Vec::new();
-    lines.push(Line::from(Span::styled("SELECTED JOB", heading_style())));
+
     render_selected_lines(app, &mut lines);
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("DOCTOR", heading_style())));
-    match &app.doctor {
-        Some(doctor) => {
-            let degraded = if doctor.degraded { "yes" } else { "no" };
-            let style = if doctor.degraded {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Green)
-            };
-            lines.push(Line::from(Span::styled(
-                format!("Degraded: {degraded}"),
-                style,
-            )));
-            let memory = match doctor.available {
-                Some(bytes) => format!("Memory available: {} MiB", format_mib(bytes)),
-                None => "Memory available: unknown".to_owned(),
-            };
-            lines.push(Line::from(memory));
-            if doctor.diagnostics.is_empty() {
-                lines.push(Line::from("Diagnostics: none"));
-            } else {
-                lines.push(Line::from("Diagnostics:"));
-                for diagnostic in &doctor.diagnostics {
-                    lines.push(Line::from(format!("- {diagnostic}")));
-                }
-            }
-        }
-        None => lines.push(Line::from("Waiting for doctor...")),
-    }
+    lines.push(Line::from(Span::styled(
+        "d diagnostics  ·  ? help".to_owned(),
+        theme.slate(),
+    )));
     lines
 }
 
 fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
+    let theme = app.theme;
     let Some(status) = &app.status else {
-        lines.push(Line::from("Waiting for status..."));
+        lines.push(Line::from(Span::styled(
+            "Waiting for status...".to_owned(),
+            theme.muted(),
+        )));
         return;
     };
     let Some(index) = app.selected else {
         lines.push(Line::from("No job selected."));
+        if status.jobs.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Nothing is queued or running — host is clear.".to_owned(),
+                theme.muted(),
+            )));
+        }
         return;
     };
     let Some(listed) = status.jobs.get(index) else {
@@ -752,25 +2430,35 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
         && why.id == listed.id
     {
         let job = &why.job;
-        lines.push(Line::from(format!("Job: {}", job.id)));
-        lines.push(Line::from(format!(
-            "Ticket: {}   Phase: {}",
-            job.ticket,
-            phase_label(&job.phase)
+        lines.push(Line::from(Span::styled(
+            format!("Job: {}", job.id),
+            theme.mint_bold(),
         )));
         lines.push(Line::from(format!(
-            "Memory: {} MiB ({} bytes)",
-            format_mib(job.bytes),
-            job.bytes
+            "Ticket: {}   Status: {}",
+            job.ticket,
+            phase_display(&job.phase)
+        )));
+        lines.push(Line::from(format!(
+            "Reservation: {} MiB",
+            format_mib(job.bytes)
         )));
         match &why.decision {
             Some(decision) => {
-                let outcome = format!("{:?}", decision.outcome);
-                lines.push(Line::from(format!("Outcome: {outcome}")));
                 lines.push(Line::from(format!(
-                    "Blockers: {}",
-                    decision_blockers(decision)
+                    "Outcome: {}",
+                    outcome_label(decision.outcome)
                 )));
+                lines.push(Line::from(Span::styled(
+                    format!("Blockers: {}", decision_blockers(decision)),
+                    theme.amber(),
+                )));
+                for reason in &decision.reasons {
+                    lines.push(Line::from(Span::styled(
+                        format!("  · {}", reason_explanation(*reason)),
+                        theme.muted(),
+                    )));
+                }
                 lines.push(Line::from(format!(
                     "Budget: {} MiB",
                     format_mib(decision.budget)
@@ -780,27 +2468,159 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                     format_mib(decision.pending_growth)
                 )));
             }
-            None => lines.push(Line::from(
-                "Decision: no admission decision (job is not queued)",
-            )),
+            None => lines.push(Line::from(Span::styled(
+                "Decision: no admission decision (job is not queued)".to_owned(),
+                theme.muted(),
+            ))),
         }
     } else if let Some(error) = &app.why_error {
-        lines.push(Line::from(format!("Job: {}", listed.id)));
-        lines.push(Line::from(format!("Why unavailable: {error}")));
+        lines.push(Line::from(Span::styled(
+            format!("Job: {}", listed.id),
+            theme.mint_bold(),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("Why unavailable: {error}"),
+            theme.amber(),
+        )));
     } else {
-        lines.push(Line::from("Loading why..."));
-        lines.push(Line::from(format!("Job: {}", listed.id)));
-        lines.push(Line::from(format!(
-            "Ticket: {}   Phase: {}",
-            listed.ticket,
-            phase_label(&listed.phase)
+        lines.push(Line::from(Span::styled(
+            "Loading why...".to_owned(),
+            theme.muted(),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("Job: {}", listed.id),
+            theme.mint_bold(),
         )));
         lines.push(Line::from(format!(
-            "Memory: {} MiB ({} bytes)",
-            format_mib(listed.bytes),
-            listed.bytes
+            "Ticket: {}   Status: {}",
+            listed.ticket,
+            phase_display(&listed.phase)
+        )));
+        lines.push(Line::from(format!(
+            "Reservation: {} MiB",
+            format_mib(listed.bytes)
         )));
     }
+}
+
+fn render_diagnostics(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = app.theme;
+    let bordered = area.width >= 12 && area.height >= 3;
+    let inner = if bordered {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.border())
+            .title(Line::from(Span::styled(" Diagnostics ", theme.cyan_bold())));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let content = inset_h(inner, 1);
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "HOST & MEASUREMENTS".to_owned(),
+        theme.mint_bold(),
+    )));
+    if let Some(host) = app.pinned_host.as_deref() {
+        lines.push(Line::from(vec![
+            Span::styled("Host: ".to_owned(), theme.muted()),
+            Span::styled(host.to_owned(), theme.text()),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Host: connecting".to_owned(),
+            theme.muted(),
+        )));
+    }
+    match &app.doctor {
+        Some(doctor) => {
+            let degraded = if doctor.degraded { "yes" } else { "no" };
+            let style = if doctor.degraded {
+                theme.amber_bold()
+            } else {
+                theme.mint_bold()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("Degraded: {degraded}"),
+                style,
+            )));
+            let memory = match doctor.available {
+                Some(bytes) => format!("Memory available: {} MiB", format_mib(bytes)),
+                None => "Memory available: unknown".to_owned(),
+            };
+            lines.push(Line::from(memory));
+            if let Some(total) = app.metrics.total_bytes {
+                lines.push(Line::from(format!(
+                    "Total memory: {} MiB",
+                    format_mib(total)
+                )));
+            }
+            if let Some(mib) = app.metrics.protected_mib {
+                lines.push(Line::from(format!("Protected margin: {mib} MiB")));
+            }
+            if let Some(closed) = app.metrics.pressure_closed {
+                let text = if closed {
+                    "Pressure: closed"
+                } else {
+                    "Pressure: open"
+                };
+                let style = if closed {
+                    theme.amber_bold()
+                } else {
+                    theme.mint_bold()
+                };
+                lines.push(Line::from(Span::styled(text.to_owned(), style)));
+            }
+            if let Some(ms) = app.metrics.sample_age {
+                lines.push(Line::from(format!("Sample age: {ms} ms")));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "RAW DIAGNOSTICS".to_owned(),
+                theme.mint_bold(),
+            )));
+            if doctor.diagnostics.is_empty() {
+                lines.push(Line::from("Diagnostics: none"));
+            } else {
+                lines.push(Line::from("Diagnostics:"));
+                for diagnostic in &doctor.diagnostics {
+                    lines.push(Line::from(format!("- {diagnostic}")));
+                }
+            }
+        }
+        None => lines.push(Line::from(Span::styled(
+            "Waiting for doctor...".to_owned(),
+            theme.muted(),
+        ))),
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "d close diagnostics  ·  PgUp/PgDn scroll  ·  ? help".to_owned(),
+        theme.slate(),
+    )));
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_rows = u16::try_from(paragraph.line_count(content.width)).unwrap_or(u16::MAX);
+    let visible = content.height.max(1);
+    let max_scroll = total_rows.saturating_sub(visible);
+    app.diagnostics_max_scroll = max_scroll;
+    if app.diagnostics_scroll > max_scroll {
+        app.diagnostics_scroll = max_scroll;
+    }
+    let scroll = app.diagnostics_scroll;
+    let paragraph = paragraph.scroll((scroll, 0));
+    frame.render_widget(paragraph, content);
 }
 
 fn decision_blockers(decision: &Decision) -> String {
@@ -828,6 +2648,28 @@ fn reason_label(reason: Reason) -> &'static str {
     }
 }
 
+fn reason_explanation(reason: Reason) -> &'static str {
+    match reason {
+        Reason::MissingSample => "no host sample yet",
+        Reason::StaleSample => "host sample too old",
+        Reason::Impossible => "cannot fit on an idle host",
+        Reason::Pressure => "pressure closed to new work",
+        Reason::BehindHead => "earlier ticket must clear first",
+        Reason::AtCapacity => "active job limit reached",
+        Reason::InsufficientMemory => "free memory below reservation",
+        Reason::Draining => "host is draining",
+    }
+}
+
+fn outcome_label(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Bypass => "ordinary command (bypass)",
+        Outcome::Reject => "rejected",
+        Outcome::Wait => "waiting for admission",
+        Outcome::Grant => "admitted",
+    }
+}
+
 fn format_mib(bytes: u64) -> String {
     let whole = bytes / MIB;
     let rem = bytes % MIB;
@@ -839,58 +2681,6 @@ fn format_mib(bytes: u64) -> String {
         (whole + 1).to_string()
     } else {
         format!("{whole}.{tenth}")
-    }
-}
-
-fn phase_label(phase: &Phase) -> String {
-    match phase {
-        Phase::Queued => "queued".to_owned(),
-        Phase::Running => "running".to_owned(),
-        Phase::Uncertain => "uncertain".to_owned(),
-        Phase::Cancelled => "cancelled".to_owned(),
-        Phase::Rejected => "rejected".to_owned(),
-        Phase::Finished(code) => format!("finished({code})"),
-    }
-}
-
-fn label_style() -> Style {
-    Style::default().fg(Color::DarkGray)
-}
-
-fn host_style() -> Style {
-    Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD)
-}
-
-fn heading_style() -> Style {
-    Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD)
-}
-
-fn header_style() -> Style {
-    Style::default()
-        .fg(Color::DarkGray)
-        .add_modifier(Modifier::BOLD)
-}
-
-fn selected_style() -> Style {
-    Style::default()
-        .fg(Color::White)
-        .bg(Color::DarkGray)
-        .add_modifier(Modifier::BOLD)
-}
-
-fn drain_style(draining: bool) -> Style {
-    if draining {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD)
     }
 }
 
@@ -1036,7 +2826,15 @@ mod tests {
         fixture.draining = true;
         fixture.degraded = true;
         fixture.available = Some(8394 * MIB);
-        fixture.diagnostics = vec!["swap_unavailable".to_owned(), "sample_stale".to_owned()];
+        fixture.diagnostics = vec![
+            "swap_unavailable".to_owned(),
+            "sample_stale".to_owned(),
+            format!("total_bytes={}", 11671 * MIB),
+            "protected=2048 MiB".to_owned(),
+            "pressure=closed".to_owned(),
+            "sample_ms=184".to_owned(),
+            "sample_age=9 ms".to_owned(),
+        ];
         fixture.decisions = vec![
             ("E41".to_owned(), None),
             (
@@ -1080,22 +2878,37 @@ mod tests {
         assert_eq!(fixture.requests, vec!["status", "doctor", "why"]);
         assert_eq!(fixture.mutations, 0);
         assert_eq!(app.selected, Some(0));
+        assert_eq!(app.history.len(), 1);
 
         let text = render_text(&mut app, 110, 30);
-        assert!(text.contains(HOST));
-        assert!(text.contains("Drain: draining"));
-        assert!(text.contains("active 1"));
-        assert!(text.contains("queued 1"));
-        assert!(text.contains("uncertain 1"));
-        assert!(text.contains("total 4"));
-        assert!(text.contains("Ticket"));
+        assert!(text.contains("▂▄▆█"));
+        assert!(text.contains("Esclusa"));
+        assert!(text.contains("READ-ONLY"));
+        assert!(text.contains(&short_host(HOST)));
+        assert!(!text.contains(HOST));
+        assert!(!text.contains("swap_unavailable"));
+        assert!(!text.contains("sample_stale"));
+        assert!(!text.contains("Degraded: yes"));
+        assert!(text.contains("▼ draining"));
+        assert!(text.contains("● 1 running"));
+        assert!(text.contains("○ 1 queued"));
+        assert!(text.contains("◐ 1 uncertain"));
+        assert!(text.contains("Job"));
         assert!(text.contains("E41"));
         assert!(text.contains("6144"));
-        assert!(text.contains("running"));
-        assert!(text.contains("Degraded: yes"));
-        assert!(text.contains("Memory available: 8394 MiB"));
-        assert!(text.contains("swap_unavailable"));
-        assert!(text.contains("sample_stale"));
+        assert!(text.contains("● running"));
+        assert!(text.contains("Active"));
+        assert!(text.contains("Queue"));
+        assert!(text.contains("Recent"));
+        assert!(text.contains("Vitals"));
+        assert!(text.contains("Degraded"));
+        assert!(text.contains("8.20 / 11.40 GiB"));
+        assert!(text.contains("2.00 GiB margin"));
+        assert!(text.contains("Pressure"));
+        assert!(text.contains("closed · 1 closed / 1 sample"));
+        assert!(text.contains("age 9 ms"));
+        assert!(text.contains("░"));
+        assert!(text.contains('█'));
 
         let outcome = handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(outcome, KeyOutcome::SelectionChanged);
@@ -1106,7 +2919,12 @@ mod tests {
 
         let text = render_text(&mut app, 110, 30);
         assert!(text.contains("Job: E42"));
+        assert!(text.contains("Ticket: 2   Status: ○ queued"));
+        assert!(text.contains("Reservation: 5120 MiB"));
+        assert!(!text.contains("bytes)"));
         assert!(text.contains("Blockers: insufficient memory, behind queue head"));
+        assert!(text.contains("free memory below reservation"));
+        assert!(text.contains("earlier ticket must clear first"));
         assert!(text.contains("Budget: 2048 MiB"));
         assert!(text.contains("Pending growth: 512 MiB"));
         assert!(
@@ -1116,6 +2934,31 @@ mod tests {
                 .all(|request| matches!(*request, "status" | "doctor" | "why"))
         );
         assert_eq!(fixture.mutations, 0);
+
+        let outcome = handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert_eq!(outcome, KeyOutcome::Unchanged);
+        assert!(app.diagnostics);
+        let diagnostics = render_text(&mut app, 110, 30);
+        assert!(diagnostics.contains("Diagnostics"));
+        assert!(diagnostics.contains(&format!("Host: {HOST}")));
+        assert!(diagnostics.contains("Degraded: yes"));
+        assert!(diagnostics.contains("Memory available: 8394 MiB"));
+        assert!(diagnostics.contains("Total memory: 11671 MiB"));
+        assert!(diagnostics.contains("Protected margin: 2048 MiB"));
+        assert!(diagnostics.contains("Pressure: closed"));
+        assert!(diagnostics.contains("Sample age: 9 ms"));
+        assert!(diagnostics.contains("- swap_unavailable"));
+        assert!(diagnostics.contains("- sample_stale"));
+        assert!(diagnostics.contains("- total_bytes="));
+        assert!(diagnostics.contains("- pressure=closed"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert!(!app.diagnostics);
     }
 
     #[test]
@@ -1136,21 +2979,40 @@ mod tests {
             let text = render_text(&mut app, width, height);
             assert_eq!(text.lines().count(), usize::from(height));
             if width >= 40 {
-                assert!(text.contains(HOST), "host visible at {width}x{height}");
-                assert!(text.contains("Drain:"), "drain visible at {width}x{height}");
+                assert!(
+                    text.contains(&short_host(HOST)),
+                    "short host visible at {width}x{height}"
+                );
+                assert!(
+                    text.contains("draining"),
+                    "drain status visible at {width}x{height}"
+                );
             }
             if width >= 32 {
                 assert!(text.contains("E41"), "job visible at {width}x{height}");
+            }
+            if width >= 80 {
+                assert!(
+                    !text.contains(HOST),
+                    "full host hidden on main at {width}x{height}"
+                );
+                assert!(
+                    !text.contains("swap_unavailable"),
+                    "raw diagnostics hidden on main at {width}x{height}"
+                );
             }
         }
         let mut fixture = rich_fixture();
         let mut app = App::default();
         run_refresh(&mut app, &mut fixture).expect("synthetic refresh");
         let wide = render_text(&mut app, 80, 24);
-        assert!(wide.contains(HOST));
-        assert!(wide.contains("Drain: draining"));
-        assert!(wide.contains("Details"));
-        assert!(wide.contains("Degraded: yes"));
+        assert!(wide.contains(&short_host(HOST)));
+        assert!(!wide.contains(HOST));
+        assert!(wide.contains("▼ draining"));
+        assert!(wide.contains("Selected job"));
+        assert!(wide.contains("Degraded"));
+        assert!(wide.contains("8.20 / 11.40 GiB"));
+        assert!(!wide.contains("swap_unavailable"));
     }
 
     #[test]
@@ -1242,6 +3104,10 @@ mod tests {
             handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
             KeyOutcome::Unchanged
         );
+        let empty = render_text(&mut app, 80, 24);
+        assert!(empty.contains("No job selected."));
+        assert!(empty.contains("Nothing is queued or running"));
+        assert!(empty.contains("Queue is empty"));
     }
 
     #[test]
@@ -1287,8 +3153,13 @@ mod tests {
         assert!(scrolled.contains("J11"));
         assert!(!scrolled.contains("J01"));
 
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert!(app.diagnostics);
         let before = render_text(&mut app, 48, 16);
-        assert_eq!(app.detail_scroll, 0);
+        assert!(!before.contains("synthetic_diag_15"));
         for _ in 0..20 {
             assert_eq!(
                 handle_key(
@@ -1299,13 +3170,19 @@ mod tests {
             );
             let _ = render_text(&mut app, 48, 16);
         }
-        assert!(app.detail_scroll > 0);
+        assert!(app.diagnostics_scroll > 0);
         let bottom = render_text(&mut app, 48, 16);
         assert_ne!(before, bottom);
         assert!(bottom.contains("synthetic_diag_15"));
-        let scrolled_to = app.detail_scroll;
+        let scrolled_to = app.diagnostics_scroll;
         handle_key(&mut app, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
-        assert!(app.detail_scroll < scrolled_to);
+        assert!(app.diagnostics_scroll < scrolled_to);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert!(!app.diagnostics);
+        assert_eq!(app.detail_scroll, 0);
 
         for _ in 0..20 {
             handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
@@ -1355,9 +3232,16 @@ mod tests {
         assert_eq!(app.why_error.as_deref(), Some("synthetic why failure"));
         let text = render_text(&mut app, 90, 24);
         assert!(text.contains("Why unavailable: synthetic why failure"));
-        assert!(text.contains("Degraded: no"));
-        assert!(text.contains("Memory available: unknown"));
-        assert!(text.contains("Diagnostics: none"));
+        assert!(!text.contains("Degraded: no"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        let diagnostics = render_text(&mut app, 90, 24);
+        assert!(diagnostics.contains("Degraded: no"));
+        assert!(diagnostics.contains("Memory available: unknown"));
+        assert!(diagnostics.contains("Diagnostics: none"));
+        assert!(diagnostics.contains(&format!("Host: {HOST}")));
         assert_eq!(fixture.mutations, 0);
     }
 
@@ -1383,5 +3267,395 @@ mod tests {
             "insufficient memory"
         );
         assert_eq!(reason_label(Reason::Draining), "draining");
+        assert_eq!(short_host(HOST), "01234567…");
+        assert_eq!(short_host("connecting"), "connecting");
+        assert_eq!(outcome_label(Outcome::Wait), "waiting for admission");
+        assert!(!reason_explanation(Reason::StaleSample).is_empty());
+        assert_eq!(format_gib(0), "0.00");
+        assert_eq!(format_gib(GIB), "1.00");
+        assert_eq!(format_gib(512 * MIB), "0.50");
+        assert_eq!(format_gib(7980 * MIB), "7.79");
+        assert_eq!(format_gib(11671 * MIB), "11.40");
+        assert_eq!(phase_display(&Phase::Running), "● running");
+        assert_eq!(phase_display(&Phase::Queued), "○ queued");
+        assert_eq!(phase_display(&Phase::Uncertain), "◐ uncertain");
+        assert_eq!(phase_display(&Phase::Finished(0)), "✓ done 0");
+        assert_eq!(phase_display(&Phase::Cancelled), "× cancelled");
+        assert_eq!(phase_display(&Phase::Rejected), "! rejected");
+        let half = Metrics {
+            available: Some(8 * MIB),
+            total_bytes: Some(16 * MIB),
+            ..Metrics::default()
+        };
+        assert_eq!(memory_bar_fill(half, 20), 10);
+        assert_eq!(memory_bar_fill(half, 7), 3);
+        assert_eq!(memory_bar_fill(Metrics::default(), 20), 0);
+        let zero_total = Metrics {
+            available: Some(8 * MIB),
+            total_bytes: Some(0),
+            ..Metrics::default()
+        };
+        assert_eq!(memory_bar_fill(zero_total, 20), 0);
+    }
+
+    #[test]
+    fn demo_snapshot_is_branded_deterministic_and_shows_history() {
+        let wide = snapshot(120, 36).expect("synthetic snapshot");
+        assert_eq!(wide.lines().count(), 36);
+        assert_eq!(wide, snapshot(120, 36).expect("repeat snapshot"));
+        assert!(wide.contains("▂▄▆█"));
+        assert!(wide.contains("Esclusa"));
+        assert!(wide.contains("control room"));
+        assert!(wide.contains("DEMO · synthetic"));
+        assert!(wide.contains("a17c9e42"));
+        assert!(!wide.contains(DEMO_HOST));
+        assert!(wide.contains("▲ accepting"));
+        assert!(wide.contains("● 1 running"));
+        assert!(wide.contains("○ 2 queued"));
+        assert!(wide.contains("◐ 1 uncertain"));
+        assert!(wide.contains("Active"));
+        assert!(wide.contains("Queue"));
+        assert!(wide.contains("Recent"));
+        assert!(wide.contains("Vitals"));
+        assert!(wide.contains("Degraded"));
+        assert!(wide.contains("Memory"));
+        assert!(wide.contains("7.79 / 11.40 GiB"));
+        assert!(wide.contains("2.00 GiB margin"));
+        assert!(wide.contains("History"));
+        assert!(wide.contains("6.46–8.20 GiB · 14 samples"));
+        assert!(wide.contains('█'));
+        assert!(wide.contains('░'));
+        assert!(wide.contains("Pressure"));
+        assert!(wide.contains("Pressure   ████▂▂▂▂▂▂▂▂▂█"));
+        assert!(wide.contains("closed · 5 closed / 14 samples"));
+        assert!(wide.contains("age 12 ms"));
+        assert!(wide.contains("build-web"));
+        assert!(wide.contains("typecheck"));
+        assert!(wide.contains("vitest"));
+        assert!(wide.contains("docker-compose"));
+        assert!(wide.contains("package"));
+        assert!(wide.contains("● running"));
+        assert!(wide.contains("○ queued"));
+        assert!(wide.contains("◐ uncertain"));
+        assert!(wide.contains("✓ done 0"));
+        assert!(wide.contains("Job: typecheck"));
+        assert!(wide.contains("Ticket: 2   Status: ○ queued"));
+        assert!(wide.contains("Reservation: 5120 MiB"));
+        assert!(wide.contains("Blockers: memory pressure, insufficient memory"));
+        assert!(!wide.contains("behind queue head"));
+        assert!(wide.contains("pressure closed to new work"));
+        assert!(wide.contains("free memory below reservation"));
+        assert!(wide.contains("Budget: 2048 MiB"));
+        assert!(wide.contains("Pending growth: 512 MiB"));
+        assert!(wide.contains("d diagnostics"));
+        assert!(wide.contains("? help"));
+        assert!(wide.contains("q quit"));
+        assert!(wide.contains("read-only"));
+        assert!(!wide.contains("bytes)"));
+        assert!(!wide.contains("sample_stale"));
+        assert!(!wide.contains("total_bytes="));
+        assert!(!wide.contains("pressure=closed"));
+        assert!(!wide.contains("Degraded: yes"));
+        assert!(!wide.contains("Host: a17c9e42d1b84f06a17c9e42d1b84f06"));
+
+        let compact = snapshot(80, 24).expect("compact snapshot");
+        assert_eq!(compact.lines().count(), 24);
+        assert!(compact.contains("▂▄▆█"));
+        assert!(compact.contains("Esclusa"));
+        assert!(compact.contains("DEMO"));
+        assert!(compact.contains("a17c9e42"));
+        assert!(!compact.contains(DEMO_HOST));
+        assert!(compact.contains("▲ accepting"));
+        assert!(compact.contains("Vitals"));
+        assert!(compact.contains("7.79 / 11.40 GiB"));
+        assert!(compact.contains("Pressure"));
+        assert!(compact.contains("age 12 ms"));
+        assert!(compact.contains("build-web"));
+        assert!(compact.contains("typecheck"));
+        assert!(compact.contains("vitest"));
+        assert!(compact.contains("docker-compose"));
+        assert!(compact.contains("package"));
+        assert!(compact.contains("Job: typecheck"));
+        assert!(compact.contains("Blockers:"));
+        assert!(compact.contains("memory pressure"));
+        assert!(compact.contains("insufficient memory"));
+        assert!(compact.contains("Selected job"));
+        assert!(compact.contains("d diagnostics"));
+        assert!(compact.contains("? help"));
+        assert!(!compact.contains("sample_stale"));
+        assert!(!compact.contains("total_bytes="));
+        assert_eq!(snapshot(0, 0).expect("empty snapshot"), "");
+    }
+
+    #[test]
+    fn demo_sequence_is_deterministic_and_preserves_selection() {
+        let frames: Vec<DemoFrame> = (0..4).map(demo_frame).collect();
+        assert_eq!(frames[0].history.len(), 12);
+        assert_eq!(frames[1].history.len(), 13);
+        assert_eq!(frames[2].history.len(), 14);
+        assert!(!frames[0].pressure_closed);
+        assert!(frames[2].pressure_closed);
+        assert!(frames[2].degraded);
+        assert!(!frames[3].pressure_closed);
+        assert_eq!(frames[2].history.len(), 14);
+        for (scene, frame) in frames.iter().enumerate() {
+            let mut queued: Vec<&Job> = frame
+                .jobs
+                .iter()
+                .filter(|job| matches!(job.phase, Phase::Queued))
+                .collect();
+            queued.sort_by_key(|job| job.ticket);
+            for (index, job) in queued.iter().enumerate() {
+                let decision = frame
+                    .decisions
+                    .iter()
+                    .find(|pair| pair.0.as_str() == job.id.as_str())
+                    .and_then(|pair| pair.1.as_ref());
+                if let Some(decision) = decision {
+                    assert_eq!(
+                        decision.reasons.contains(&Reason::InsufficientMemory),
+                        decision.budget < job.bytes
+                    );
+                    if index == 0 {
+                        assert!(
+                            !decision.reasons.contains(&Reason::BehindHead),
+                            "queue head {} in scene {scene} cannot be behind itself",
+                            job.id
+                        );
+                    } else {
+                        assert!(
+                            decision.reasons.contains(&Reason::BehindHead),
+                            "non-head {} in scene {scene} should show BehindHead",
+                            job.id
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut app = App::new(Theme::plain());
+        app.demo = true;
+        let mut source = DemoSource::new();
+        source.refresh(&mut app).expect("demo frame 0");
+        assert_eq!(app.selected, Some(1));
+        assert_eq!(
+            app.why.as_ref().map(|w| w.job.id.as_str()),
+            Some("typecheck")
+        );
+        assert_eq!(app.history.len(), 12);
+        source.refresh(&mut app).expect("demo frame 1");
+        assert_eq!(app.history.len(), 13);
+        assert_eq!(app.selected, Some(1));
+        let _ = handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.selected, Some(2));
+        source.refresh_why(&mut app).expect("demo why");
+        assert_eq!(app.why.as_ref().map(|w| w.job.id.as_str()), Some("vitest"));
+        source.refresh(&mut app).expect("demo frame 2");
+        assert_eq!(app.selected, Some(2));
+        assert_eq!(app.metrics.pressure_closed, Some(true));
+        assert_eq!(app.metrics.sample_age, Some(12));
+        assert_eq!(app.status.as_ref().map(|s| s.jobs.len()), Some(5));
+    }
+
+    #[test]
+    fn header_uses_terminal_cells_and_age_requires_explicit_evidence() {
+        let mut app = App::new(Theme::plain());
+        for width in [80, 104, 120] {
+            for demo in [false, true] {
+                app.demo = demo;
+                let line = header_brand_line(&app, width);
+                assert_eq!(line.width(), usize::from(width));
+                assert!(line.to_string().ends_with(if demo {
+                    "DEMO · synthetic"
+                } else {
+                    "READ-ONLY"
+                }));
+            }
+        }
+        assert_eq!(
+            Metrics::from_diagnostics(None, &["sample_ms=0".into()]).sample_age,
+            None
+        );
+        assert_eq!(sample_count(1), "1 sample");
+        assert!(!snapshot(80, 24).unwrap().contains("SELECTED JOB"));
+    }
+
+    #[test]
+    fn diagnostics_view_exposes_doctor_details_hidden_from_main() {
+        let mut app = App::new(Theme::plain());
+        app.demo = true;
+        let mut source = DemoSource::new();
+        source
+            .load(DEMO_SNAPSHOT_SCENE, &mut app)
+            .expect("demo state");
+        let main = render_text(&mut app, 120, 36);
+        assert!(!main.contains(DEMO_HOST));
+        assert!(!main.contains("sample_stale"));
+        assert!(!main.contains("total_bytes="));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        let diagnostics = render_text(&mut app, 120, 36);
+        assert!(diagnostics.contains("Diagnostics"));
+        assert!(diagnostics.contains(&format!("Host: {DEMO_HOST}")));
+        assert!(diagnostics.contains("Degraded: yes"));
+        assert!(diagnostics.contains("Memory available: 7980 MiB"));
+        assert!(diagnostics.contains("Total memory: 11671 MiB"));
+        assert!(diagnostics.contains("Protected margin: 2048 MiB"));
+        assert!(diagnostics.contains("Pressure: closed"));
+        assert!(diagnostics.contains("Sample age: 12 ms"));
+        assert!(diagnostics.contains("RAW DIAGNOSTICS"));
+        assert!(diagnostics.contains("- sample_stale"));
+        assert!(diagnostics.contains("- protected=2048 MiB"));
+        assert!(diagnostics.contains("- pressure=closed"));
+        assert!(diagnostics.contains("- sample_ms=160"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert!(!app.diagnostics);
+    }
+
+    #[test]
+    fn doctor_diagnostics_parse_metrics_and_history_is_bounded() {
+        let metrics = Metrics::from_diagnostics(
+            Some(7980 * MIB),
+            &[
+                "sample_stale".to_owned(),
+                format!("total_bytes={}", 11671 * MIB),
+                "protected=2048 MiB".to_owned(),
+                "pressure=closed".to_owned(),
+                "sample_ms=184".to_owned(),
+                "sample_age=9 ms".to_owned(),
+            ],
+        );
+        assert_eq!(metrics.available, Some(7980 * MIB));
+        assert_eq!(metrics.total_bytes, Some(11671 * MIB));
+        assert_eq!(metrics.protected_mib, Some(2048));
+        assert_eq!(metrics.pressure_closed, Some(true));
+        assert_eq!(metrics.sample_age, Some(9));
+        let open = Metrics::from_diagnostics(
+            None,
+            &["pressure=open".to_owned(), "protected=512 MiB".to_owned()],
+        );
+        assert_eq!(open.pressure_closed, Some(false));
+        assert_eq!(open.protected_mib, Some(512));
+        assert_eq!(open.total_bytes, None);
+
+        let mut fixture = rich_fixture();
+        fixture.diagnostics.push("pressure=open".to_owned());
+        let mut app = App::default();
+        for _ in 0..(HISTORY_LIMIT + 5) {
+            run_refresh(&mut app, &mut fixture).expect("bounded refresh");
+        }
+        assert_eq!(app.history.len(), HISTORY_LIMIT);
+        assert!(app.history.iter().all(
+            |point| point.available == Some(8394 * MIB) && point.pressure_closed == Some(false)
+        ));
+
+        fixture.available = None;
+        fixture.diagnostics.clear();
+        run_refresh(&mut app, &mut fixture).expect("missing sample refresh");
+        assert_eq!(app.history.len(), HISTORY_LIMIT);
+        assert_eq!(app.metrics.available, None);
+        assert_eq!(app.metrics.pressure_closed, None);
+    }
+
+    #[test]
+    fn help_shortcuts_no_color_and_navigation_work() {
+        assert!(color_enabled(None));
+        assert!(color_enabled(Some(OsStr::new(""))));
+        assert!(!color_enabled(Some(OsStr::new("1"))));
+        let plain = Theme::plain();
+        assert_eq!(plain.cyan(), Style::default());
+        assert_eq!(plain.mint(), Style::default());
+        assert_eq!(plain.amber(), Style::default());
+        assert_eq!(
+            plain.selected(),
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        );
+        assert_eq!(plain.border(), Style::default());
+        assert_eq!(plain.selected().bg, None);
+        assert_eq!(CYAN, Color::Rgb(100, 206, 231));
+        assert_eq!(MINT, Color::Rgb(105, 223, 179));
+        assert_eq!(AMBER, Color::Rgb(244, 188, 107));
+        assert_eq!(SLATE, Color::Rgb(92, 118, 148));
+        assert_eq!(PETROL, Color::Rgb(16, 54, 72));
+        let color = Theme::default();
+        assert_eq!(color.cyan().fg, Some(CYAN));
+        assert_eq!(color.mint().fg, Some(MINT));
+        assert_eq!(color.amber().fg, Some(AMBER));
+        assert_eq!(color.border().fg, Some(SLATE));
+        assert_eq!(color.selected().bg, Some(PETROL));
+        assert_eq!(color.selected().fg, Some(INK));
+
+        let mut fixture = rich_fixture();
+        let mut app = App::default();
+        run_refresh(&mut app, &mut fixture).expect("refresh");
+        let outcome = handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        );
+        assert_eq!(outcome, KeyOutcome::Unchanged);
+        assert!(app.help);
+        let help = render_text(&mut app, 80, 24);
+        assert!(help.contains("NAVIGATION"));
+        assert!(help.contains("STATUS LEGEND"));
+        assert!(help.contains("full host, raw doctor"));
+        assert!(help.contains("? or h  toggle help"));
+        assert!(!help.contains("READ-ONLY & PRIVACY"));
+        for _ in 0..20 {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            );
+            let _ = render_text(&mut app, 80, 24);
+        }
+        assert!(app.help_scroll > 0);
+        let bottom = render_text(&mut app, 80, 24);
+        assert!(bottom.contains("READ-ONLY & PRIVACY"));
+        assert!(bottom.contains("NO_COLOR"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE),
+        );
+        assert!(!app.help);
+
+        assert_eq!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+            KeyOutcome::SelectionChanged
+        );
+        assert_eq!(app.selected, Some(3));
+        run_refresh_why(&mut app, &mut fixture).expect("why end");
+        assert_eq!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+            KeyOutcome::SelectionChanged
+        );
+        assert_eq!(app.selected, Some(0));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.selected, Some(1));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.selected, Some(0));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.selected, Some(0));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.selected, Some(3));
+
+        let plain_app_text = render_text(&mut app, 120, 36);
+        assert!(plain_app_text.contains("Esclusa"));
+        assert!(plain_app_text.contains('▁') || plain_app_text.contains('█'));
     }
 }

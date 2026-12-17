@@ -112,6 +112,36 @@ impl Host {
     }
 }
 #[test]
+fn online_doctor_and_service_guard_use_the_isolated_host() {
+    let host = Host::new();
+    let result = host.cli(&["doctor", "--json"]);
+    let doctor: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let fields = doctor["result"]["Doctor"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    assert!(
+        fields
+            .iter()
+            .any(|v| v.as_str().unwrap().starts_with("sample_ms="))
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|v| v.as_str().unwrap().starts_with("total_bytes="))
+    );
+    let out = host.cli(&["service", "stop"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("drain and resolve"));
+    let mut active = host.submit(1);
+    grant(&mut active, 1);
+    assert!(matches!(host.call(Request::Drain).result, Reply::Ok));
+    let out = host.cli(&["service", "restart"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("drain and resolve"));
+    finish(&mut active, 1);
+}
+
+#[test]
 fn adapter_generation_reports_a_closed_pipe_without_panicking() {
     use std::{os::fd::OwnedFd, process::Stdio};
     let (writer, reader) = UnixStream::pair().unwrap();

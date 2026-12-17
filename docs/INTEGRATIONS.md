@@ -2,6 +2,10 @@
 
 Run one daemon per execution user on each host. Keep each state directory private and local. The random host ID identifies that scheduler's persisted state, so never copy its state to another host. Use `esclusa status --json` on each machine to obtain the corresponding host value. Record request IDs only in the calling session.
 
+## Optional installation
+
+Run `esclusa init` on a terminal to select integrations. For a reproducible preview use `esclusa init --non-interactive --shell bash --skill --mcp --host "$host"` with the host ID from the selected daemon. Add `--yes` only after review. The [operations guide](OPERATIONS.md#choose-integrations) lists destinations and how to import the standalone MCP fragment.
+
 ## Attribution
 
 The client checks Herdr Core's HC_TERMINAL_ID and attempts a matching local `hc get --json` lookup. The optional Herdr TUI adapter reads the current pane only with HERDR_ENV=1 and a safe pane ID. Managed Orca clients use `worktree current --json` and check host and directory membership. Git common directory and worktree or generic shell metadata provide fallbacks. A stale handle can leave degraded attribution. These hints never grant launch rights. The local snapshot contains truncated digests for context, including available parent information. Treat these as linkable metadata.

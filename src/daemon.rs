@@ -263,6 +263,8 @@ impl Queue {
                             .saturating_sub(sample.measured_ms);
                         [
                             format!("sample_age={age} ms"),
+                            format!("sample_ms={}", sample.measured_ms),
+                            format!("total_bytes={}", sample.total),
                             format!(
                                 "pressure={}",
                                 if sample.pressure_closed {

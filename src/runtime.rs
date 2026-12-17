@@ -13,11 +13,11 @@ pub fn existing_directory() -> io::Result<PathBuf> {
     resolve(false)
 }
 fn resolve(create: bool) -> io::Result<PathBuf> {
-    let dir = match std::env::var_os("ESCLUSA_HOME") {
+    let dir = match std::env::var_os(crate::brand::STATE_ENV) {
         Some(value) => PathBuf::from(value),
         None => {
             PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("missing HOME"))?)
-                .join(".esclusa")
+                .join(format!(".{}", crate::brand::SLUG))
         }
     };
     if !dir.is_absolute() {

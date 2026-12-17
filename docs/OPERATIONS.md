@@ -2,16 +2,15 @@
 
 This guide covers a private, user-local native install on macOS or Linux. It does not publish, deploy or change system-wide configuration. The installation step modifies only files under your home directory and requires no root access.
 
-## Packaged archive
+## Private packages
 
-The local packaging script `python3 scripts/package.py` writes these files to `target/dist`.
+Version 0.3.0 installs a native executable without Rust, Python or root access. Packages remain private. Homebrew and crates.io are deferred. Each archive contains one versioned directory with the binary, README, documentation and shared skill. The installer extracts the binary only. The skill and adapter generators are embedded.
 
-- `esclusa-0.2.0-<rust-host-triple>.tar.gz`
-- `esclusa-0.2.0-<rust-host-triple>.tar.gz.sha256`
-
-The checksum file uses `sha256sum` format. The archive contains one root directory named `esclusa-0.2.0-<rust-host-triple>` with `bin/esclusa`, `README.md`, `docs/*.md` and `skills/esclusa/SKILL.md`. The archive is native to the host triple and architecture. Do not install an archive built for another host.
-
-Rust 1.94.0 is required only to build from source. A packaged binary needs no Rust toolchain.
+| Machine | Artifact | Archive suffix |
+| --- | --- | --- |
+| Apple Silicon | esclusa-aarch64-apple-darwin | aarch64-apple-darwin.tar.gz |
+| Linux amd64 | esclusa-x86_64-unknown-linux-musl | x86_64-unknown-linux-musl.tar.gz |
+| Linux arm64 | esclusa-aarch64-unknown-linux-musl | aarch64-unknown-linux-musl.tar.gz |
 
 ## Compatibility matrix
 
@@ -25,63 +24,69 @@ Rust 1.94.0 is required only to build from source. A packaged binary needs no Ru
 | Shell adapters | Bash and Zsh, synthetic fixture passed | Bash and Zsh from shared source | Opt-in per session and existing functions take precedence |
 | Read-only MCP stdio | Supported | Supported | Requires the local daemon socket |
 | Docker external reservation | Supported | Supported | Builder runs outside the scope and failed builds can remain uncertain |
-| Install, uninstall and rollback | User-local files and symlink | User-local files and symlink | No service manager or package manager changes |
+| Install, uninstall and rollback | User-local files and symlink | User-local files and symlink | Optional user services only |
 
 The ledger records local macOS arm64 verification and hosted Ubuntu and macOS CI. R7 operator QA includes an interactive dashboard and an external Docker Compose build. Automated fixtures simulate external tools and memory readings. Real systemd scopes and OOM behavior remain unverified.
 
-## Verify and install
+## Get a package without a release
 
-Run these commands from the repository root. Replace the sample triple with the matching archive triple printed by `rustc -vV` or present in `target/dist`. Do not download external tools for verification.
-
-Linux checksum check.
+In GitHub Actions, choose **Private packages**, select main and leave **publish** unchecked. Three independent runners build the matrix. Linux ARM64 uses a QEMU smoke check. Download the matching artifact from the completed run and unzip it, or use an authenticated GitHub CLI with read access to the private repository. Use a fresh directory, a trusted run ID and the artifact name above.
 
 ```sh
-set -eu
-triple=x86_64-unknown-linux-gnu
-release="esclusa-0.2.0-$triple"
-(cd target/dist && sha256sum -c "$release.tar.gz.sha256")
+repo=OWNER/REPO
+run=123456
+artifact=esclusa-aarch64-apple-darwin
+gh run download "$run" -R "$repo" -n "$artifact" -D package
+cd package
 ```
 
-macOS checksum check.
+Artifacts expire after seven days. The manual workflow creates a GitHub Release only with explicit publication enabled on the exact matching version tag in a private repository. That separate job checks visibility and checksums and generates release notes. Pushing main or creating a tag alone never publishes anything.
+
+## Verify and install offline
+
+On macOS use `shasum -a 256 -c ./*.sha256`. On Linux use `sha256sum -c ./*.sha256`. Check the installer as well as the archive. Stop on any failure. A checksum detects corruption. Authenticate the source independently because the files are unsigned.
 
 ```sh
-set -eu
-triple=aarch64-apple-darwin
-release="esclusa-0.2.0-$triple"
-(cd target/dist && shasum -a 256 -c "$release.tar.gz.sha256")
+sh install.sh --from ./*.tar.gz
+export PATH="$HOME/.local/bin:$PATH"
+esclusa --version
+esclusa doctor
+esclusa top --demo
 ```
 
-Extract into a private version directory and place a symlink in `$HOME/.local/bin`. This keeps the previous version directory available for rollback.
+Exactly one native archive and its adjacent `.tar.gz.sha256` file are needed. Paths may contain spaces. A source checkout can build the local pair with `python3 scripts/package.py` and use the files in `target/dist`. A regular Linux GNU native package also works offline on a compatible system. The Mac installer expects a native arm64 shell.
+
+With a trusted copy of `install.sh`, these alternatives use the credentials already managed by `gh`. Choose one. Never pass a token on the command line or enable shell tracing. The first example works before any release exists.
 
 ```sh
-set -eu
-: "${triple:?Select the verified native triple first}"
-release="esclusa-0.2.0-$triple"
-archive="target/dist/$release.tar.gz"
-prefix="$HOME/.local/opt/esclusa"
-version_dir="$prefix/$release"
-mkdir -p "$prefix" "$HOME/.local/bin"
-chmod 700 "$prefix"
-test ! -e "$version_dir" && test ! -L "$version_dir" || exit 1
-link="$HOME/.local/bin/esclusa"
-if test -L "$link"; then
-    case "$(readlink "$link")" in
-        "$prefix"/esclusa-*/bin/esclusa) ;;
-        *) exit 1 ;;
-    esac
-elif test -e "$link"; then
-    exit 1
-fi
-staging="$(mktemp -d "$prefix/.install.XXXXXX")"
-tar -xzf "$archive" -C "$staging"
-test -x "$staging/$release/bin/esclusa"
-mv "$staging/$release" "$version_dir"
-rmdir "$staging"
-ln -sfn "$version_dir/bin/esclusa" "$HOME/.local/bin/esclusa"
-"$HOME/.local/bin/esclusa" --version
+sh install.sh --repo "$repo" --run "$run"
+sh install.sh --repo "$repo" --version 0.3.0
+sh install.sh --repo "$repo"
 ```
 
-Add `$HOME/.local/bin` to `PATH` in your own shell configuration if needed. Install does not edit startup files.
+The last two commands require a published private release, either a specific version or the latest. The installer checks the platform, checksum and executable version. It places content-addressed binaries under `~/.local/opt/esclusa` and switches `~/.local/bin/esclusa` atomically. Foreign links and edited binaries are refused. For an older manual installation, first stop the old daemon, inspect the existing link and move it aside yourself. Keep the old binary and state.
+
+## Choose integrations
+
+`esclusa init` detects tools, asks for integrations on a terminal and previews changes. In automation select features explicitly. Without `--yes` the noninteractive command previews only. Substitute bash for zsh when appropriate.
+
+```sh
+esclusa init --non-interactive --shell zsh --skill --dry-run
+esclusa init --non-interactive --shell zsh --skill --yes
+esclusa service start --dry-run
+esclusa service start
+esclusa service status --json
+esclusa status --json
+esclusa init --non-interactive --mcp --yes
+```
+
+Shell setup adds a marked block in `~/.bashrc` or `~/.zshrc` sourcing a private regular file in `~/.config/esclusa`. Ensure the executable is on PATH in that shell. Bash login shells must read the chosen startup file. The skill goes to `~/.agents/skills/esclusa/SKILL.md`. The standalone `~/.config/esclusa/mcp.json` fragment can be imported into a compatible client. It pins the daemon host ID. For offline setup supply `--mcp --host HEX` with the saved 32-digit host ID. Ensure the MCP process inherits the matching state location and PATH. Existing client configurations are never merged automatically.
+
+## User services
+
+Service controls use the current user's launchd GUI domain on macOS and `systemctl --user` on Linux. Start installs and enables the definition. Stop leaves the definition installed. Remove unregisters it. Linux requires a functioning systemd user bus. Use `esclusa daemon` in the foreground when no manager is available. The managed files are `~/Library/LaunchAgents/io.esclusa.daemon.plist` and `~/.config/systemd/user/io.esclusa.daemon.service`. Use the same HOME and ESCLUSA_HOME for management and for clients. Check `doctor` after startup because service registration can precede socket availability.
+
+For maintenance, drain and resolve work as described below, then use `esclusa service stop`, `esclusa service restart` or `esclusa service remove`. Only resume after checking host identity. Use `--dry-run` on any action to avoid contacting the manager.
 
 ## Private state directory
 
@@ -197,48 +202,16 @@ Never resubmit work under a fresh ID to bypass a queue or an uncertain reservati
 
 ## Upgrade and rollback
 
-Preserve the previous extracted release directory. Before upgrading, drain and finish or resolve all active, queued and uncertain jobs. Stop the daemon, keep the state directory in place, extract the new archive into a separate version directory, repoint the symlink and start the new daemon with the same `ESCLUSA_HOME`.
-
-Keep a private state backup only when a rollback may need to discard newer state. Create it while the daemon is stopped.
+After draining and resolving every job, stop the daemon. Keep the same private state directory. Choose one update source.
 
 ```sh
-: "${ESCLUSA_HOME:?Set the actual host state directory}"
-umask 077
-cp -p "$ESCLUSA_HOME/state.json" "$ESCLUSA_HOME/state.json.before-upgrade"
+esclusa update --from "/path/to/verified/esclusa-0.3.0-aarch64-apple-darwin.tar.gz"
+esclusa update --repo "$repo" --run "$run"
+esclusa update --repo "$repo" --version 0.3.0
 ```
 
-Rollback steps.
-
-1. Drain, resolve queued and uncertain jobs and wait for running jobs to finish with the new binary.
-2. Stop the new daemon.
-3. Point `$HOME/.local/bin/esclusa` back to the preserved release directory with `ln -sfn`. Replace the example path with the actual private previous directory.
-4. Start the previous daemon with the same `ESCLUSA_HOME` and confirm that `status --json` shows the same host ID.
-5. Resume admissions only after `doctor` and `status` look correct.
-
-```sh
-export ESCLUSA_HOME="$HOME/.esclusa"
-previous_dir="/path/to/preserved/esclusa-release"
-ln -sfn "$previous_dir/bin/esclusa" "$HOME/.local/bin/esclusa"
-esclusa daemon
-```
-
-A rollback binary must support IPC protocol 2 and state format version 1. Restoring `state.json.before-upgrade` is optional and only valid while the daemon is stopped. Restoring it discards all jobs, events and calibration recorded after the backup. It can reuse tickets and event sequences. Reconcile all work first, invalidate old cursors and never replay missing requests automatically. Never restore state produced on another host.
+Use `esclusa rollback` while stopped to switch to the previous verified local binary. A second rollback switches back. This never rewinds state. The old binary must understand the existing state format. Keep backups private and avoid replaying a request after any uncertain result. Restart the service, compare the host ID with your saved value, review `doctor`, then run `esclusa resume`. Rerun init for any selected integrations you want to refresh.
 
 ## Uninstall
 
-Stop the daemon cleanly after the drain and queue steps. Remove the user-local symlink and version directory. Keep the state directory to preserve the host ID and history for a later reinstall.
-
-```sh
-set -eu
-: "${triple:?Select the verified native triple first}"
-release="esclusa-0.2.0-$triple"
-prefix="$HOME/.local/opt/esclusa"
-link="$HOME/.local/bin/esclusa"
-test -L "$link"
-test "$(readlink "$link")" = "$prefix/$release/bin/esclusa"
-rm "$link"
-rm -r -- "$prefix/$release"
-rmdir "$prefix" 2>/dev/null || true
-```
-
-No startup files were modified, so no startup cleanup is needed. Existing shell wrappers disappear with their shell or after `esclusa_adapters_cleanup`.
+Drain and resolve jobs first. Run `esclusa service remove` if managed, or stop the foreground daemon. Run `esclusa uninstall` to preview and `esclusa uninstall --yes` to apply. Managed binaries, the stable link and unchanged setup integrations are removed. Edited and unrelated files remain. The state directory and its host identity, tickets, events and calibration history are preserved. In open shells use `esclusa_adapters_cleanup`. Remove any copies of the MCP fragment imported manually into another client.

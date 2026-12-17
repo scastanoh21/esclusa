@@ -1,5 +1,6 @@
 """Build, check and stage a native Esclusa archive. No installation or upload."""
 
+import argparse
 import gzip
 import hashlib
 import io
@@ -25,7 +26,7 @@ FILES = (
 )
 
 
-def build():
+def build(target):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
     ))
@@ -37,18 +38,24 @@ def build():
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
     env.pop("CARGO_BUILD_TARGET", None)
     env.setdefault("CARGO_BUILD_JOBS", "2")
+    extra = []
+    if target:
+        toolchain = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+        linker = toolchain / "lib/rustlib" / host / "bin/rust-lld"
+        env["CARGO_TARGET_" + target.upper().replace("-", "_") + "_LINKER"] = str(linker)
+        extra = ["--target", target]
     messages = subprocess.check_output(
         ["cargo", "build", "--release", "--locked", "--bin", "esclusa",
-         "--target-dir", "target", "--message-format=json-render-diagnostics"], env=env
+         "--target-dir", "target", "--message-format=json-render-diagnostics", *extra], env=env
     )
     targets = [Path(m["executable"]) for m in map(json.loads, messages.splitlines())
                if m.get("executable") and m["target"]["name"] == "esclusa"]
-    if targets != [ROOT / "target/release/esclusa"]:
+    if targets != [ROOT / "target" / (target or "") / "release/esclusa"]:
         raise ValueError("expected one native release build without a target override")
     binary = targets[0].read_bytes()
     if any(os.fsencode(path) in binary for path in (ROOT, home)):
         raise ValueError("binary includes local build paths")
-    return version, host, binary
+    return version, target or host, binary
 
 
 def pack(name, files):
@@ -63,7 +70,7 @@ def pack(name, files):
     return output.getvalue()
 
 
-def verify(data, name, files, version, directory):
+def verify(data, name, files, version, directory, emulator=None):
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         if tar.getnames() != [f"{name}/{p}" for p in sorted(files)]:
             raise ValueError("unexpected archive manifest")
@@ -78,7 +85,7 @@ def verify(data, name, files, version, directory):
 
     def cli(*args):
         return subprocess.run(
-            [directory / "bin/esclusa", *args], cwd=directory,
+            ([emulator] if emulator else []) + [directory / "bin/esclusa", *args], cwd=directory,
             env={"HOME": str(directory), "ESCLUSA_HOME": str(directory), "PATH": str(directory / "bin")},
             capture_output=True, timeout=10, text=True, stdin=subprocess.DEVNULL,
         )
@@ -86,8 +93,14 @@ def verify(data, name, files, version, directory):
     result = cli("--version")
     if result.returncode or result.stdout.strip() != f"esclusa {version}":
         raise ValueError("packaged version mismatch")
-    for command in ("daemon", "run", "mcp", "dashboard", "adapters", "recover"):
+    for command in ("daemon", "run", "mcp", "dashboard", "adapters", "recover", "init", "service", "update", "uninstall", "rollback"):
         cli(command, "--help").check_returncode()
+    frame = cli("top", "--demo", "--snapshot", "80x24")
+    if frame.returncode or "DEMO" not in frame.stdout:
+        raise ValueError("packaged demo failed")
+    if emulator:
+        # QEMU user-mode cannot faithfully exercise native process identity and IPC.
+        return
     result = cli("run", "--mib", "0", "--", "/bin/sh", "-c",
                  'printf "%s" "$1"; exit 23', "fixture", "two words")
     if result.returncode != 23 or result.stdout != "two words":
@@ -100,16 +113,26 @@ def verify(data, name, files, version, directory):
 def main():
     os.chdir(ROOT)
     files = {path: Path(path).read_bytes() for path in FILES}
-    version, host, files["bin/esclusa"] = build()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--target", choices=["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"])
+    parser.add_argument("--emulator", help="absolute path to the user-mode emulator for smoke tests")
+    args = parser.parse_args()
+    version, host, files["bin/esclusa"] = build(args.target)
     name = f"esclusa-{version}-{host}"
     data = pack(name, files)
     if data != pack(name, files):
         raise ValueError("non-deterministic archive")
     DIST.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        verify(data, name, files, version, Path(tmp))
+        verify(data, name, files, version, Path(tmp), args.emulator)
     with tempfile.TemporaryDirectory(dir=DIST) as tmp:
         stage = Path(tmp)
+        installer = stage / "install.sh"
+        installer.write_bytes((ROOT / "install.sh").read_bytes())
+        digest = stage / "install.sh.sha256"
+        digest.write_text(hashlib.sha256(installer.read_bytes()).hexdigest() + "  install.sh\n", encoding="ascii")
+        digest.replace(DIST / digest.name)
+        installer.replace(DIST / installer.name)
         archive = stage / f"{name}.tar.gz"
         archive.write_bytes(data)
         checksum = stage / f"{archive.name}.sha256"

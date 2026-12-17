@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand};
 use esclusa::{
     client::{self, ClientCommand},
-    daemon,
+    daemon, distribution,
     platform::{Monitor, Sampler},
-    runtime,
+    runtime, service, setup,
 };
 use std::{io, sync::atomic::AtomicBool};
 
@@ -17,8 +17,48 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Detect available integrations and preview opt-in setup.
+    Init(setup::Options),
+    /// Manage a per-user launchd agent or systemd unit.
+    Service {
+        #[arg(value_enum)]
+        action: service::Action,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Install a verified archive offline or fetch a private GitHub release.
+    Update {
+        #[arg(long,alias="archive",conflicts_with_all=["repo","run"])]
+        from: Option<std::path::PathBuf>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+        /// Download a private Actions artifact by run ID instead of a release.
+        #[arg(long, conflicts_with = "version")]
+        run: Option<u64>,
+    },
+    /// Restore the previous locally installed binary.
+    Rollback,
+    /// Preview removal of managed files. Scheduler state is preserved.
+    Uninstall {
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(name = "__install", hide = true)]
+    Install { digest: String },
     /// Explore this host's queue and blockers in a read-only terminal.
-    Dashboard,
+    #[command(visible_alias = "top")]
+    Dashboard {
+        /// Run a clearly labeled synthetic session with no daemon.
+        #[arg(long)]
+        demo: bool,
+        /// Render a single demo frame as text, for example 80x24.
+        #[arg(long, value_name = "WIDTHxHEIGHT")]
+        snapshot: Option<String>,
+    },
     /// Print opt-in shell functions for bash or zsh.
     Adapters { shell: String },
     /// Dispatch an invocation from an opt-in shell function.
@@ -74,17 +114,47 @@ fn run() -> io::Result<i32> {
     }
     let cli = Cli::parse();
     match cli.command {
-        Action::Dashboard => {
-            let path = runtime::existing_directory()?.join("socket");
-            esclusa::dashboard::run(|request| {
-                let mut stream = std::os::unix::net::UnixStream::connect(&path)?;
-                esclusa::ipc::authenticate(&stream)?;
-                let timeout = Some(std::time::Duration::from_secs(3));
-                stream.set_read_timeout(timeout)?;
-                stream.set_write_timeout(timeout)?;
-                esclusa::ipc::send(&mut stream, &request)?;
-                esclusa::ipc::receive(&mut stream)
-            })?;
+        Action::Install { digest } => distribution::install(&digest),
+        Action::Update {
+            from,
+            repo,
+            version,
+            run,
+        } => distribution::update(from, repo, version, run),
+        Action::Rollback => distribution::rollback(),
+        Action::Uninstall { yes, .. } => distribution::uninstall(yes),
+        Action::Init(options) => setup::execute(options, cli.json),
+        Action::Service { action, dry_run } => {
+            if !dry_run
+                && matches!(
+                    action,
+                    service::Action::Stop | service::Action::Restart | service::Action::Remove
+                )
+            {
+                guard_service_change()?;
+            }
+            service::execute(action, dry_run, cli.json)
+        }
+        Action::Client(ClientCommand::Doctor) => doctor(cli.json),
+        Action::Dashboard { demo, snapshot } => {
+            if let Some(size) = snapshot {
+                let (w, h) = size
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse::<u16>().ok()?, h.parse::<u16>().ok()?)))
+                    .filter(|(w, h)| (1..=400).contains(w) && (1..=160).contains(h))
+                    .ok_or_else(|| io::Error::other("expected WIDTHxHEIGHT up to 400x160"))?;
+                use std::io::Write;
+                write!(
+                    io::stdout().lock(),
+                    "{}",
+                    esclusa::dashboard::snapshot(w, h)?
+                )?;
+            } else if demo {
+                esclusa::dashboard::demo()?;
+            } else {
+                // Check the TTY before opening a socket or reading any host state.
+                esclusa::dashboard::run(status_query)?;
+            }
             Ok(0)
         }
         Action::Adapters { shell } => {
@@ -147,9 +217,81 @@ fn run() -> io::Result<i32> {
         Action::Client(command) => client::execute(command, cli.json),
     }
 }
+fn status_query(request: esclusa::protocol::Request) -> io::Result<esclusa::protocol::Response> {
+    let path = runtime::existing_directory()?.join("socket");
+    path.symlink_metadata()?;
+    let mut socket = std::os::unix::net::UnixStream::connect(path)?;
+    esclusa::ipc::authenticate(&socket)?;
+    let limit = Some(std::time::Duration::from_secs(3));
+    socket.set_read_timeout(limit)?;
+    socket.set_write_timeout(limit)?;
+    esclusa::ipc::send(&mut socket, &request)?;
+    esclusa::ipc::receive(&mut socket)
+}
+
+fn offline(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+fn guard_service_change() -> io::Result<()> {
+    use esclusa::protocol::{Phase, Reply, Request};
+    match status_query(Request::Status) {
+        Err(e) if offline(&e) => Ok(()),
+        Err(e) => Err(e),
+        Ok(response) => match response.result {
+            Reply::Status {
+                draining: true,
+                jobs,
+                ..
+            } if !jobs
+                .iter()
+                .any(|j| matches!(j.phase, Phase::Running | Phase::Queued | Phase::Uncertain)) =>
+            {
+                Ok(())
+            }
+            _ => Err(io::Error::other(
+                "drain and resolve all jobs before changing the service",
+            )),
+        },
+    }
+}
+
+fn doctor(json: bool) -> io::Result<i32> {
+    use esclusa::protocol::Request;
+    match status_query(Request::Doctor) {
+        Ok(response) => client::print_response(&response, json)?,
+        Err(e) if offline(&e) => {
+            let home = distribution::home()?;
+            let in_path = std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|p| p.join(esclusa::brand::SLUG).is_file())
+            });
+            let platform = std::env::consts::OS;
+            let version = esclusa::brand::VERSION;
+            let installed = home.join(".local/bin").join(esclusa::brand::SLUG).is_file();
+            let hint = format!("Run {0} service start or {0} daemon", esclusa::brand::SLUG);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"daemon":"offline","host":null,"degraded":true,"platform":platform,"version":version,"installed":installed,"on_path":in_path,"hint":hint})
+                );
+            } else {
+                println!(
+                    "{} {version} · {platform}\nDaemon offline · host metrics unavailable\nInstalled: {installed} · On PATH: {in_path}\n{hint}",
+                    esclusa::brand::NAME
+                );
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(0)
+}
+
 fn main() {
     std::process::exit(run().unwrap_or_else(|e| {
-        eprintln!("esclusa: {e}");
+        eprintln!("{}: {e}", esclusa::brand::SLUG);
         1
     }))
 }

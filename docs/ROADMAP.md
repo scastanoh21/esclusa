@@ -12,6 +12,8 @@ Start each round from the previous accepted milestone. Record tests, platform, e
 
 - [x] **R7 · Web builds and launch reliability.** Classify one-shot JavaScript and Compose work, extend shell adapters and calibration, exercise bounded queue stress, harden macOS launch and pressure handling and validate Herdr Core address identity.
 
+- [x] **R8 · Private distribution and operator setup.** User-local packages, offline lifecycle, explicit integrations, user services and a read-only dashboard with a synthetic demo.
+
 For each Rust milestone run formatting, Clippy with warnings denied and the workspace tests. Use platform CI for native coverage. Distinguish skipped tests and pending CI from passing results.
 
 ## R0 evidence
@@ -55,3 +57,13 @@ The helper now acknowledges authentication before the parent can release it. Thi
 - Interactive dashboard in a PTY, Orca and Herdr Core 0.1.21 passed. Both parent and child reported non-degraded Core attribution with a parent digest only on the child. Two isolated daemons admitted the same ID concurrently. InsufficientMemory, BehindHead, cancellation and replay without duplication passed.
 
 Linux x86_64 and arm64 musl binaries were cross-compiled locally. Execution of those specific binaries on a VPS is outside this validation. Hosted native CI checks both operating systems. Reservations remain conservative by default. Local CPU and memory saturation, live OOM and deployment are outside the test scope.
+
+## R8 evidence
+
+Version 0.3.0 on macOS arm64 passed formatting, strict Clippy and 259 regular tests. The additional bounded test completed 100 CLI jobs in 12.47 seconds with at most eight clients. The native archive passed repeat packing, extraction and executable checks. The [operations guide](OPERATIONS.md) covers private Actions downloads, offline install and recovery.
+
+- Real pseudo-terminals at 120×36, 104×28 and 80×24 showed the complete header. Checks covered RGB and monochrome, diagnostics, help and restoration. Rust snapshots include narrow layouts. Live sample age uses the daemon’s explicit age field. Demo data is synthetic.
+- Temporary homes covered offline installation, corrupt checksums, lock contention, updates, modified binaries, rollback, preserved state and edited files. Fake GitHub CLI and service managers exercised private downloads, token redaction and the service lifecycle. An isolated daemon verified the drain guard.
+- Operator QA independently confirmed offline installation in a path containing spaces and an ampersand, checksum refusal, idempotent shell, skill and MCP setup, service mocks, a local daemon and uninstall preserving state and shell configuration. PTY feedback drove the second visual pass and final corrections.
+
+No release, tag, deployment, global setup or live service manager changes. Private artifact generation is a separate manual workflow with three independent runners. Linux arm64 smoke testing there uses emulation. Checksums do not authenticate the publisher.
