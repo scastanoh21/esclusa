@@ -67,7 +67,8 @@ def simulate(home):
     tools = home / "tools"
     tools.mkdir()
     # Only the fixture downloader is reachable, including on failure paths.
-    for tool in ("cat chmod cp grep mkdir mktemp mv rm tar uname wc tr awk sed cut "
+    # GNU tar delegates -z to gzip in both the download and offline paths.
+    for tool in ("cat chmod cp grep gzip mkdir mktemp mv rm tar uname wc tr awk sed cut "
                  "basename dirname shasum sha256sum cmp head tail od printf").split():
         path = shutil.which(tool, path="/usr/bin:/bin")
         if path:
@@ -137,7 +138,7 @@ esac
     assert len(requests.read_text().splitlines()) == 6
     # Match the original bootstrap PATH. No curl, gh, wc, tr or cmp.
     for tool in tools.iterdir():
-        if tool.name not in {"uname", "mktemp", "rm", "cp", "grep", "tar", "chmod",
+        if tool.name not in {"uname", "mktemp", "rm", "cp", "grep", "tar", "gzip", "chmod",
                              "shasum", "sha256sum", "cat"}:
             tool.unlink()
     local = home / name
