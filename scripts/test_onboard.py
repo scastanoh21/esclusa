@@ -56,14 +56,27 @@ def test(home):
     defs = (["Library/LaunchAgents/io.puffkip.daemon.plist", "Library/LaunchAgents/io.puffkip.schedule.plist"]
             if sys.platform == "darwin" else [".config/systemd/user/io.puffkip.daemon.service",
                                              ".config/systemd/user/io.puffkip.schedule.timer"])
+    # mkdir(parents=True, mode=...) leaves intermediate directories at
+    # the caller's umask. Build this private tree one component at a time.
+    directory = home
+    for part in Path(defs[0]).parent.parts:
+        directory /= part
+        directory.mkdir(mode=0o700, exist_ok=True)
     for filename in defs:
         file = home / filename
-        file.parent.mkdir(parents=True, exist_ok=True)
+        assert file.parent == directory
         file.write_text("foreign definition")
         report = preview(entry, conflict=True)
         assert "unverified" in (report["service"], report["updates"]), report
         assert file.read_text() == "foreign definition"
         file.unlink()
+    # Even absent definitions must not make an unsafe parent trustworthy.
+    directory.chmod(0o775)
+    try:
+        assert preview(entry, conflict=True)["updates"] == "unverified"
+    finally:
+        directory.chmod(0o700)
+    assert preview(entry)["updates"] == "off"
     invoke(*install)
     assert preview(entry, "--to", "homebrew")["owner"] == "release"
     assert not (home / ".agents").exists()
