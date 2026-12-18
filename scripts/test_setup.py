@@ -20,26 +20,28 @@ def exercise(home):
     tools = home / "original tools"
     tools.mkdir()
     entry = home / ".local/bin/puffkip"
-    entry.parent.mkdir(parents=True)
     # Use the verified managed layout, not a foreign executable at the stable path.
     target = home / ".local/opt/puffkip" / ("puffkip-0.11.0-" + hashlib.sha256(BINARY.read_bytes()).hexdigest())
-    target.parent.mkdir(parents=True)
+    for directory in (home / ".local", entry.parent, target.parent.parent, target.parent):
+        directory.mkdir(mode=0o700)
     shutil.copy2(BINARY, target)
     entry.symlink_to(target)
     env = dict(HOME=str(home), TERM="xterm-256color", PATH=str(tools), SHELL="/bin/bash",
                PUFFKIP_NO_PROCESS_SCAN="1", PUFFKIP_ADAPTER_MIB="32", NO_COLOR="1")
     for tool, body in {
-        "systemctl": 'echo invoked > "$HOME/started"',
-        "launchctl": 'echo invoked > "$HOME/started"\necho "state = running"',
+        "systemctl": 'if [ "$1" = --user ] && [ "$2" = start ]; then echo started > "$HOME/started"; fi',
+        "launchctl": 'case "$1" in bootstrap|kickstart) echo started > "$HOME/started" ;; esac\necho "state = running"',
         "pnpm": 'echo "pnpm $*" >> calls\ntsc -b',
         "tsc": 'echo "tsc $*" >> calls',
     }.items():
         path = tools / tool
+        if tool in ("systemctl", "launchctl"):
+            body = 'echo "$*" >> "$HOME/manager"\n' + body
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o700)
 
     def cli(*args):
-        return subprocess.check_output([entry, *args], env=env, cwd=home, timeout=10, text=True)
+        return subprocess.check_output([entry, *args], env=env, cwd=home, timeout=30, text=True)
 
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
@@ -47,11 +49,18 @@ def exercise(home):
     proc = subprocess.Popen([entry, "init"], env=env, cwd=home, stdin=slave, stdout=slave, stderr=slave)
     daemon = None
 
-    def until(marker):
+    def until(marker, *, signal=None):
+        # A debug build can spend seconds verifying its installed digest.
+        # Drain the PTY while waiting and surface errors on early exit.
         data = bytearray()
-        end = time.monotonic() + 8
-        while marker not in data:
-            assert time.monotonic() < end, (marker, data[-350:])
+        end = time.monotonic() + 30
+        while not (signal.exists() if signal is not None else marker in data):
+            if proc.poll() is not None or time.monotonic() >= end:
+                if select.select([master], [], [], 0)[0]:
+                    data.extend(os.read(master, 65536))
+                trace = home / "manager"
+                raise AssertionError((marker, proc.poll(), data[-1200:],
+                                      trace.read_bytes() if trace.exists() else b"no manager call"))
             if select.select([master], [], [], 0.1)[0]:
                 data.extend(os.read(master, 65536))
         return data
@@ -60,13 +69,11 @@ def exercise(home):
         until(b"shared skill")
         os.write(master, b" \r\r")
         until(b"Install and start this user service now?")
+        assert not (home / "manager").exists()
         assert not (home / "started").exists()
         os.write(master, b"y\n")
-        for _ in range(100):
-            if (home / "started").exists():
-                break
-            time.sleep(.025)
-        assert (home / "started").exists()
+        until(b"manager start", signal=home / "started")
+        assert (home / "manager").is_file()
         daemon = subprocess.Popen([entry, "daemon"], env=env, cwd=home)
         until(b"Apply all selected changes?")
         assert not (home / ".claude.json").exists()
