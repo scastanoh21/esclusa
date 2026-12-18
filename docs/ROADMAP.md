@@ -1,3 +1,83 @@
+# Puffkip roadmap
+
+**0.10.0 baseline · R22 and R23 tentatively target 0.11.** The rounds below are proposals in dependency order. R24–R27 have no release assignment. Command examples in this plan describe proposed interfaces. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
+
+| Round | Operator question | Intended outcome |
+| --- | --- | --- |
+| [R22](#r22--capture-provenance-at-enqueue) | Who submitted this job, and how do we know? | Private evidence captured at submission |
+| [R23](#r23--aggregate-and-filter) | What belongs to my session? | Consistent filters and totals across CLI, TUI and MCP |
+| [R24](#r24--warn-about-possible-duplicates) | Is someone already doing similar work? | Advisory matches between distinct tickets |
+| [R25](#r25--optional-fairness-and-bounded-waiting) | Can one busy session monopolize the queue? | Optional fairness with a bound on overtaking |
+| [R26](#r26--attribute-io-by-session) | Which session is generating I/O? | Read and write deltas with explicit coverage |
+| [R27](#r27--homebrew-and-onboarding) | How do I install and upgrade once? | One installation owner and a guided Homebrew path |
+
+## R22 · Capture provenance at enqueue
+
+Today a submission can carry a source, digests for the terminal, parent and workspace, and a degraded flag. Live process observations provide separate clues. Preserve the evidence available **when the ticket is created** so later changes to the shell, branch or process tree cannot rewrite its origin.
+
+* Record agent and launcher independently. A coding agent can run inside Herdr, Orca or a shell. A terminal can host multiple sessions, and a session can change terminals. A parent terminal is not proof of an agent session.
+* Keep project, worktree and branch distinct. Capture the branch at submission when available. Detached HEAD, unavailable Git and conflicting sources must remain distinguishable. Attach a source and confidence to **each field**. Distinguish direct local evidence, client declarations, inference and unknown. Never turn attribution into authorization.
+* Use separate, host-salted digests for identifiers and allowlisted labels for tools. Never persist raw paths, branch names, session handles, command arguments, environment values, prompts, transcripts or output. Keep lookups local and time-bounded. Preserve the original degraded flag and legacy digest semantics.
+* Give each entity a short, typed display alias such as `S-7K` for a session, `T-2F` for a terminal and `W-9M` for a worktree. Derive these locally from separate digests. Extend colliding prefixes and never use a display alias as an identity key. Let the operator optionally assign local nicknames to digests without recording the underlying names, paths or IDs.
+* Allow ephemeral lookups for the local interactive view only. Check ownership, host and the matching worktree digest before displaying a current label. Reject control characters and stale or ambiguous matches. Drop lookup results when the view closes. Never fill in missing enqueue evidence from a later lookup.
+* Version optional IPC fields and migrate the database transactionally. An old client or record supplies only what it actually knew. Leave new fields unknown. Preserve host identity, tickets, phases, events and cursors. Test rollback using a stopped private backup.
+
+**Acceptance.** Use synthetic fixtures with two agents behind one launcher, two sessions in one terminal, one session across terminals, two linked worktrees and a branch switch after enqueue. Repeat with conflicting and missing evidence. Require zero false session merges, unchanged captured fields after restart and zero raw canary strings in storage, CLI, TUI, MCP or logs. Migrate a 0.10 fixture twice and interrupt migration before commit. Compare all original tickets and cursors after recovery.
+
+## R23 · Aggregate and filter
+
+Build one read model over R22. Group by agent, session, project or worktree. Show queued and running counts, reserved bytes and observed tree usage separately. Let users drill down from a group to its tickets and the reason each is waiting. Proposed CLI filters include `status --mine` and `history --mine`. Resolve the calling session locally. If ambiguous, explain why and return no matches rather than widening the query.
+
+Keep **managed** reservations and **observed** external trees in separate sections. Exclude known wrappers and managed descendants from external totals. Show uncertain ownership separately and never add RSS to reserved bytes. Carry sample age, partial coverage and unknown values through CLI JSON, the TUI and host-pinned read-only MCP. An MCP server must not assume its own terminal identifies the caller. Filters narrow views and grant no additional access.
+
+### Proposed job detail at 80 columns
+
+Synthetic example for the local TUI. The arrow reads **agent → launcher**. All aliases are invented. The job was enqueued on one branch and the same worktree has since switched to another.
+
+```text
+#42  typecheck     QUEUED    Managed     Request 5 GiB
+Claude Code → Herdr Core     Session S-7K     Terminal T-2F
+Project P-3Q    Worktree W-9M    Branch at enqueue B-4A
+Waiting for memory     3 GiB available after the protected margin
+Current branch B-8N    Local lookup only
+Agent declared · medium confidence    Launcher verified · high confidence
+```
+
+At 80×24, keep the first four lines visible together. Move optional live context and per-field evidence into scrollable detail before truncating a blocker or merging labels. Preserve text labels without color. If the enqueue branch is unknown, show `Branch at enqueue unknown` even when the current branch resolves. Keep user nicknames and live labels out of machine-readable output, logs, exports and MCP. MCP returns only allowlisted categories, opaque host-scoped references, confidence and aggregate measurements.
+
+**Acceptance.** Replay two sessions, three managed tickets, one external tree, one wrapper and a reused PID. Require exactly three managed tickets and one external tree on every surface, zero duplicates across pages and matching filtered totals. Test ambiguous identity, stale samples, wrong-host queries and mutation attempts. Exercise drill-down and filter reset in 80×24 and 120×36 PTYs with and without color. Check cell widths with long Unicode nicknames and colliding aliases. Require all four essential lines to fit without wrapping at 80 columns, distinct enqueue and current branch labels after a switch, and zero local nicknames or resolved names in MCP responses.
+
+## R24 · Warn about possible duplicates
+
+Request-ID replay protection and verified nested reuse already exist. Compare **different tickets** using a short-lived, host-keyed fingerprint of a recognized workload, project, worktree and relevant inputs. Scope comparisons to active or queued candidates. Explain uncertainty when inputs or the working tree may differ. Never expose the input text. A warning must leave both tickets, reservations, outputs and exit codes independent.
+
+**Acceptance.** In a labeled trace, warn on identical eligible pairs and count false positives and misses for changed flags, branches, dirty inputs, different worktrees and missing evidence. Require zero cross-project matches, zero suppressed launches and identical grant order with warnings enabled or disabled. Defer coalescing and result reuse until input equivalence, side effects, cancellation and output ownership have separate guarantees.
+
+## R25 · Optional fairness and bounded waiting
+
+Keep FIFO and existing bounded backfill as the default. Evaluate opt-in rotation among attributable sessions, FIFO within each session and a shared fallback for unknown origins. Publish a maximum number of eligible passes and an aging threshold. At either bound, protect the oldest eligible waiter from further overtaking. Explain passes, elapsed wait and current blockers in `why`. A wall-clock start cannot be guaranteed while capacity is unavailable.
+
+**Acceptance.** Replay continuous arrivals from three sessions with one large waiter and a configured two-pass cap. Require at most two eligible passes, admission at the next safe opportunity once protected, and no bypass of drain, pressure, uncertain work or memory margins. Compare median, P95 and maximum wait per session against FIFO. Verify unchanged default ordering and behavior across restart and cancellation.
+
+## R26 · Attribute I/O by session
+
+Start with read-only accounting. Report interval, unit, source and coverage alongside per-session read and write deltas. Keep logical process I/O distinct from physical storage traffic.
+
+| Platform | Proposed evidence | Boundary |
+| --- | --- | --- |
+| Linux | Per-process counters or delegated cgroup v2 I/O counters for a verified scope | Select one source per tree. Missing delegation, access denial or a shared scope limits attribution. |
+| macOS | Evaluate native per-process resource counters on Apple Silicon | Publish only validated fields. Mark unsupported metrics unavailable and document differing semantics. |
+
+**Acceptance.** Feed deterministic counter traces on both platforms. Cover overlapping trees, short-lived children, PID reuse, resets and permission failures. Require exact sums for complete traces, no negative or duplicate deltas, and explicit partial or unknown coverage for every incomplete trace. Measure sampling cost and missed intervals. Do not infer disk pressure from bytes alone or enable I/O throttling in this round.
+
+## R27 · Homebrew and onboarding
+
+Evaluate a Homebrew formula alongside the existing release installer. Before offering changes, identify the active executable, installation owner, competing PATH entries, shims, service target and automatic updater. Send upgrades and removal to the owning installer. If ownership conflicts, show a migration preview and stop until the user chooses. Preserve private state and make agent setup a separate opt-in step.
+
+**Acceptance.** In temporary homes with simulated package managers, exercise clean install, repeated setup, both migration directions, interrupted upgrade, rollback and uninstall. Include paths with spaces, symlinks and two existing binaries. Require one effective executable, at most one service and one updater, unchanged queue identity and history, and zero writes to foreign files. Verify preview makes no changes. Publishing a formula requires a separate release decision.
+
+---
+
 # Implementation ledger
 
 Start each round from the previous accepted milestone. Record tests, platform, evidence and unresolved limitations for each. Check off only verified behavior.

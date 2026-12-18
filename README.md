@@ -4,6 +4,8 @@
 
 A Rust scheduler for memory-intensive commands launched by coding agents.
 
+[Compare Puffkip with eight related projects](docs/COMPARISON.md) · [Roadmap and acceptance criteria](docs/ROADMAP.md)
+
 See [agent integrations](docs/INTEGRATIONS.md) for Herdr, Orca, MCP and SSH, and the [shared skill](skills/puffkip/SKILL.md) for command scheduling.
 
 Each execution host owns its queue. A Mac running Herdr schedules its own builds. A Linux VPS schedules its own builds. An SSH client can inspect the remote queue without reserving local RAM. Editing and ordinary shell work stay independent.
@@ -157,4 +159,4 @@ On Linux, `puffkip run --scope --mib 5120 -- cargo build` requires a systemd use
 
 Treat Docker builds as external. A scope around the CLI cannot constrain the separate builder. Failed builds or a lost client can leave an uncertain reservation. Check `puffkip status` and independently confirm that the command, descendants and any external builder work have stopped. Then use `puffkip recover E43 --ticket 7 --verified-stopped` with the actual ID and ticket. This records the recovery and cancels the reservation. It cannot stop processes. Never reuse that request ID for new work.
 
-See the [implementation ledger](docs/ROADMAP.md) for verified functionality and the [design](docs/DESIGN.md) for planned guarantees.
+See the [implementation ledger](docs/ROADMAP.md#implementation-ledger) for verified functionality and the [design](docs/DESIGN.md) for planned guarantees.
