@@ -39,7 +39,7 @@ fn resolve(create: bool) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn bind(dir: &Path) -> io::Result<(File, UnixListener)> {
+pub(crate) fn lock(dir: &Path) -> io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -48,6 +48,10 @@ pub fn bind(dir: &Path) -> io::Result<(File, UnixListener)> {
         .write(true)
         .open(dir.join("lock"))?;
     lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+pub fn bind(dir: &Path) -> io::Result<(File, UnixListener)> {
+    let lock = lock(dir)?;
     let socket = dir.join("socket");
     match socket.symlink_metadata() {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,

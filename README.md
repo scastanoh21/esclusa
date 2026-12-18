@@ -10,7 +10,7 @@ Each execution host owns its queue. A Mac running Herdr schedules its own builds
 
 ## Start a Herdr agent with build coverage
 
-With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. These commands target the 0.9.0 development branch.
+With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr run -- opencode` on the execution host. See the [Herdr app template](docs/INTEGRATIONS.md#herdr-app-agent-template) for automatic coverage on new launches, even when Core inherited an older PATH. The Settings editor requires 0.10.0 on both ends.
 
 For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agent -- agy` after enabling Standard shims. The shared skill and optional host-pinned MCP connection are independent of process interception.
 
@@ -22,7 +22,7 @@ Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live read
 
 ## Install the latest stable release without Rust
 
-The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.9.0 in development. Check the installed version before using features described here.
+The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.10.0 in development. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -76,7 +76,9 @@ Use `puffkip learning show typecheck` to compare observed tree peaks with the au
 
 ## Adaptive admission since 0.7.0
 
-A new queue runs one heavy job at a time. To try two slots in a foreground daemon on an isolated host, use `puffkip daemon --adaptive --max-active 2`. For a managed service, preview `puffkip policy set --adaptive --dry-run` and review the [limits and restart procedure](docs/OPERATIONS.md#adaptive-admission). Use `puffkip doctor` for the running policy and `puffkip policy show` for the saved one.
+A new queue runs one heavy job at a time. To try two slots in a foreground daemon on an isolated host, use `puffkip daemon --adaptive --max-active 2`. For a managed service, preview `puffkip policy set --adaptive --dry-run` and review the [limits and live policy controls](docs/OPERATIONS.md#adaptive-admission). Use `puffkip policy show --live` for the running policy and `puffkip policy show` for the saved one.
+
+Press **s** in `puffkip top` for Settings. Move with ↑/↓, adjust with ←/→ or Enter, then press **S** to review changes and Enter to confirm. Esc backs out. Try it without writes in `puffkip top --demo`. For scripts, `puffkip policy set --adaptive --max-active 2 --yes` and `puffkip policy set --serial --yes` apply live and persist. Running jobs keep their slots.
 
 ## Updates since 0.6.0
 
@@ -95,6 +97,7 @@ cargo test --locked --workspace
 cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
 cargo build --locked --bin puffkip
 python3 scripts/test_dashboard.py
+python3 scripts/test_settings.py
 python3 scripts/package.py
 python3 scripts/test_install.py
 python3 scripts/test_release.py
@@ -120,7 +123,7 @@ Use `run --mib N -- command ...` for explicit reservations. Ordinary commands by
 
 ## Terminal dashboard and shell adapters
 
-Open `puffkip top` or `puffkip dashboard` in an interactive terminal. Use `?` for help, `d` for diagnostics or `NO_COLOR=1 puffkip top` for monochrome. Try `puffkip top --demo --snapshot 80x24` without a daemon. Use ↑ and ↓ to select a job, Page Up and Page Down to scroll diagnostics, and q or Esc to leave. The view pins the host on first refresh and only reads status, doctor and why. For scripts use `puffkip status --json`.
+Open `puffkip top` or `puffkip dashboard` in an interactive terminal. Use `?` for help, `d` for diagnostics or `NO_COLOR=1 puffkip top` for monochrome. Try `puffkip top --demo --snapshot 80x24` without a daemon. Use ↑ and ↓ to select a job, Page Up and Page Down to scroll diagnostics, and q or Esc to leave. Monitoring pins the host on first refresh and remains read-only. Settings opens a separate local control screen. For scripts use `puffkip status --json`.
 
 To opt in for the current session, activate mise first, ensure Puffkip is on PATH and review the generated functions with `puffkip adapters bash` or `puffkip adapters zsh`. In Bash, including macOS Bash 3.2, use a private regular file. Process substitution can return success without installing the functions.
 

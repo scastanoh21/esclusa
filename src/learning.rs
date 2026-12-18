@@ -162,6 +162,9 @@ impl Book {
         self.failed = false;
         Ok(())
     }
+    pub(crate) fn mode(&self) -> Setting {
+        self.data.mode
+    }
     pub fn enabled(&self) -> bool {
         self.data.mode != Setting::Off
     }

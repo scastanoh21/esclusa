@@ -87,6 +87,14 @@ impl Gate {
         }
     }
 
+    // Never clear a pressure latch just because an operator changed thresholds.
+    pub(crate) fn reconfigure(&mut self) {
+        if self.initialized {
+            self.open = false;
+            self.low_since = None;
+        }
+    }
+
     pub(crate) fn open(&self) -> bool {
         self.open
     }
@@ -106,6 +114,20 @@ mod tests {
 
     const HIGH: u64 = 85;
     const LOW: u64 = 65;
+
+    #[test]
+    fn reconfigure_preserves_closure_and_restarts_calm() {
+        let mut g = Gate::default();
+        g.update(0, Some(9000), 85, 65);
+        g.update(1000, Some(5000), 85, 65);
+        g.reconfigure();
+        for t in [2000, 3000, 4000] {
+            g.update(t, Some(5000), 90, 70);
+            assert!(!g.open());
+        }
+        g.update(5000, Some(5000), 90, 70);
+        assert!(g.open());
+    }
 
     #[test]
     fn default_is_closed_during_warmup() {

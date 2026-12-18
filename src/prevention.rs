@@ -57,8 +57,8 @@ struct Pending {
 }
 #[derive(Default)]
 pub(crate) struct Protection {
-    mode: Mode,
-    path: PathBuf,
+    pub(crate) mode: Mode,
+    pub(crate) path: PathBuf,
     guard: Guard,
     loops: Loops,
     pending: Option<Pending>,
@@ -80,6 +80,15 @@ impl Protection {
             path,
             ..Default::default()
         })
+    }
+    pub(crate) fn activate(&mut self, mode: Mode) {
+        if mode != self.mode {
+            *self = Self {
+                mode,
+                path: self.path.clone(),
+                ..Default::default()
+            };
+        }
     }
     pub fn enabled(&self) -> bool {
         self.mode == Mode::Guard

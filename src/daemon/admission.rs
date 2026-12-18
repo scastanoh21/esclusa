@@ -211,6 +211,8 @@ mod tests {
     use super::*;
     fn queue(dir: &Path) -> Queue {
         let mut q = Queue {
+            epoch: String::new(),
+            generation: 0,
             protection: Default::default(),
             keys: Default::default(),
             book: Default::default(),

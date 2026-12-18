@@ -18,7 +18,10 @@ use std::{
 };
 
 mod admission;
+mod settings;
 struct Queue {
+    epoch: String,
+    generation: u64,
     protection: crate::prevention::Protection,
     keys: BTreeMap<u64, crate::prevention::Key>,
     book: crate::learning::Book,
@@ -130,24 +133,39 @@ impl Queue {
     fn handle(&mut self, mut socket: UnixStream, peer: u32, request: Request) -> io::Result<()> {
         let jobs = &self.state.jobs;
         let reply = match request {
-            Request::Prevention(command)=>{
-                match self.protection.control(command,self.now()){
-                    Ok(v)=>Reply::Read(v),Err(e)=>Reply::Error(e.to_string()),
+            Request::Settings(command) => match self.settings(command) {
+                Ok(s) => Reply::Read(serde_json::to_value(s)?),
+                Err(e) => Reply::Error(e.to_string()),
+            },
+            Request::Prevention(command) => {
+                let changed = matches!(command, crate::prevention::Command::Set { yes: true, .. });
+                match self.protection.control(command, self.now()) {
+                    Ok(v) => {
+                        if changed { self.generation += 1; }
+                        Reply::Read(v)
+                    }
+                    Err(e) => Reply::Error(e.to_string()),
                 }
             }
-            Request::Learning(command)=>{
-                use crate::learning::{Command,Setting};
-                let clear=matches!(command,Command::Clear{yes:true});
-                let invalidate=clear || !self.book.enabled() || matches!(command,Command::Set{mode:Setting::Off,yes:true});
+            Request::Learning(command) => {
+                use crate::learning::{Command, Setting};
+                let clear = matches!(command, Command::Clear { yes: true });
+                let changed = clear || matches!(command, Command::Set { yes: true, .. });
+                let invalidate = clear || !self.book.enabled()
+                    || matches!(command, Command::Set { mode: Setting::Off, yes: true });
                 match self.book.control(command) {
-                    Err(e)=>Reply::Error(e.to_string()),
-                    Ok(v)=>{
-                        if invalidate{
+                    Err(e) => Reply::Error(e.to_string()),
+                    Ok(v) => {
+                        if changed { self.generation += 1; }
+                        if invalidate {
                             self.measurements.clear();
-                            self.ignore_before=self.state.jobs.len();
+                            self.ignore_before = self.state.jobs.len();
                             self.observations.clear();
                         }
-                        if clear{self.state.history=Default::default();self.state.save()?;}
+                        if clear {
+                            self.state.history = Default::default();
+                            self.state.save()?;
+                        }
                         Reply::Read(v)
                     }
                 }
@@ -688,13 +706,34 @@ pub fn serve(dir: &Path, monitor: impl Sampler, margin: u64, stop: &AtomicBool) 
 }
 pub fn serve_config(
     dir: &Path,
-    mut monitor: impl Sampler,
+    monitor: impl Sampler,
     margin: u64,
     stop: &AtomicBool,
     config: crate::adaptive::Config,
 ) -> io::Result<()> {
-    config.validate()?;
+    serve_inner(dir, monitor, margin, stop, || Ok(config))
+}
+pub fn serve_options(
+    dir: &Path,
+    monitor: impl Sampler,
+    margin: u64,
+    stop: &AtomicBool,
+    options: crate::adaptive::Options,
+) -> io::Result<()> {
+    serve_inner(dir, monitor, margin, stop, || {
+        crate::adaptive::resolve(options, dir)
+    })
+}
+fn serve_inner(
+    dir: &Path,
+    mut monitor: impl Sampler,
+    margin: u64,
+    stop: &AtomicBool,
+    load: impl FnOnce() -> io::Result<crate::adaptive::Config>,
+) -> io::Result<()> {
     let (_lock, listener) = runtime::bind(dir)?;
+    let config = load()?;
+    config.validate()?;
     listener.set_nonblocking(true)?;
     let start = Instant::now();
     let mut metrics = crate::metrics::Meter::default();
@@ -704,6 +743,8 @@ pub fn serve_config(
     }
     let state = State::open(dir)?;
     let mut queue = Queue {
+        epoch: crate::client::random_job_id()?,
+        generation: 0,
         protection: crate::prevention::Protection::open(dir)?,
         keys: Default::default(),
         book: crate::learning::Book::open(dir)?,
@@ -793,6 +834,8 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            epoch: String::new(),
+            generation: 0,
             protection: Default::default(),
             keys: Default::default(),
             book: Default::default(),

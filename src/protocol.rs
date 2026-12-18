@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
+    Settings(crate::settings::Command),
     Prevention(crate::prevention::Command),
     Learning(crate::learning::Command),
     Estimate {

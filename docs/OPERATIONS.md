@@ -358,7 +358,25 @@ puffkip policy set --adaptive --max-active 2 --yes
 puffkip policy show --json
 ```
 
-The service reads `policy.json` in its private runtime directory at startup. Verify an empty queue, drain, recheck for queued, running or uncertain jobs and restart only when all are resolved. Use `puffkip service restart` for the managed service and verify the host and the admission line in `puffkip doctor`. Resume only if the queue was previously open. Use `puffkip policy reset --yes` and the same restart steps to restore serial admission. A foreground `puffkip daemon --serial` overrides the file for one invocation. Invalid configuration stops startup. A 0.6 daemon ignores the new file and uses serial admission. Reset the file before downgrade if you want subsequent upgrades to start serially.
+### Live settings in 0.10
+
+Press **s** in `puffkip top` on the execution host. Settings displays the active policy, a shortened host and revision, the protected memory margin and the current active count including uncertain reservations. The margin comes from daemon startup and cannot be reduced here. Use ↑/↓ to select, ←/→ or Enter to adjust. A dot marks a changed field. Press **S** to review old and new values and Enter to commit. Esc cancels review or discards the draft. **r** discards edits and reloads the daemon snapshot. In the demo, confirmation only changes the editor in memory. MCP has no settings method.
+
+Integrations opens a coverage list. Enter again to launch the local setup wizard with its own preview. Automatic updates reads the local schedule definition. Choose off, notify or apply with the arrows and use **S**, then Enter to confirm a separate user scheduler operation. Check actual manager status with `puffkip updates status`. Both operations require a clean live draft. Opening Settings alone never requests an update or starts a service.
+
+```sh
+puffkip policy show --live --json
+puffkip policy set --adaptive --max-active 3 --cpu-high 85 --cpu-low 65 --backfill-mib 256 --max-bypasses 2 --yes
+puffkip policy set --serial --yes
+puffkip policy reload --yes
+puffkip policy reset --yes
+```
+
+`set` builds a complete policy from the chosen mode and its defaults. `reset` removes the file and applies serial defaults. Both preview unless confirmed. With the daemon stopped they take the local lock and save for next startup. With a compatible daemon they persist and apply to the existing queue. `reload` requires a running daemon and validates the saved `policy.json` before activation. It leaves learning and prevention alone. A foreground `daemon --serial` overrides the file on startup. A subsequent live policy edit or reload can supersede that override. Invalid policy files block normal startup. Older clients may only change disk state. Compare `policy show` with `policy show --live` before reloading. A new client refuses live edits against an older daemon. A 0.6 daemon ignores the policy file.
+
+For conditional writes, pass `--if-revision TOKEN` with set, reset or reload using the full revision from `policy show --live --json`. A daemon restart, settings change or modified policy file can invalidate a draft. Reload and review again. If a reply is lost, check live and saved values before retrying. The daemon validates the batch, commits file changes, then saves any learning change in SQLite. An ordinary learning failure triggers file rollback. These stores do not share a crash transaction. After an interrupted save or rollback error compare both policies, `learning status` and `prevention status` before restarting. No setting cancels or relaunches existing work.
+
+Lowering the limit holds new grants until active reservations drop below the new limit. Switching modes or CPU thresholds restarts the calm window on initialized CPU meters. Pressure, uncertain work, margin and drain checks continue to apply. Prevention Observe adds no admission holds. Guard enables the [local prevention rules](#local-prevention).
 
 * Adaptive mode has 2–8 slots. A missing CPU reading blocks admission. The first valid reading below the high watermark can admit work. At 85% busy the gate closes. After closure it needs three seconds of readings at or below 65%. Missing readings and gaps over 1.5 seconds interrupt recovery. Thresholds are whole percentages with low strictly below high. Memory and swap protections apply independently.
 * Each active job reserves its remaining growth. Only recent Linux private dirty memory from an identified local tree can offset that job's reservation, capped by its RSS and request. Shared pages give no credit. macOS, constrained ancestor budgets, external builds, unknown counters and stale measurements retain the full request. The RSS display is observational and can include shared pages.

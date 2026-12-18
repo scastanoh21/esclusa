@@ -1,4 +1,4 @@
-//! Read-only terminal dashboard for one pinned Puffkip host.
+//! Terminal dashboard for one pinned Puffkip host.
 
 use std::{
     collections::VecDeque,
@@ -83,7 +83,7 @@ const DEMO_CPU_BP: [u64; 17] = [
     6920,
 ];
 
-/// Run the interactive read-only dashboard against the caller's query function.
+/// Run the interactive dashboard against the caller's query function.
 pub fn run(mut query: impl FnMut(Request) -> io::Result<Response>) -> io::Result<()> {
     if !terminal_attached(io::stdin().is_terminal(), io::stdout().is_terminal()) {
         return Err(io::Error::other(
@@ -155,7 +155,15 @@ impl Drop for TerminalGuard {
     }
 }
 
+mod controls;
 trait Source {
+    fn settings(
+        &mut self,
+        _cmd: crate::settings::Command,
+        _host: &str,
+    ) -> io::Result<crate::settings::Snapshot> {
+        Err(io::Error::other("Settings unavailable"))
+    }
     fn refresh(&mut self, app: &mut App) -> io::Result<()>;
     fn refresh_why(&mut self, app: &mut App) -> io::Result<()>;
     fn interval(&self) -> Duration {
@@ -168,6 +176,13 @@ struct QuerySource<'a, F> {
 }
 
 impl<F: FnMut(Request) -> io::Result<Response>> Source for QuerySource<'_, F> {
+    fn settings(
+        &mut self,
+        cmd: crate::settings::Command,
+        host: &str,
+    ) -> io::Result<crate::settings::Snapshot> {
+        crate::settings::Snapshot::decode((self.query)(Request::Settings(cmd))?, Some(host))
+    }
     fn refresh(&mut self, app: &mut App) -> io::Result<()> {
         refresh(app, &mut *self.query)
     }
@@ -197,6 +212,15 @@ fn interactive_loop(app: &mut App, source: &mut impl Source) -> io::Result<()> {
         let timeout = next_refresh.saturating_duration_since(Instant::now());
         if event::poll(timeout.min(Duration::from_millis(500)))? {
             match event::read()? {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::Char('s')
+                        && !app.help =>
+                {
+                    controls::edit(&mut terminal, app, source)?;
+                    terminal.clear()?;
+                    next_refresh = Instant::now();
+                }
                 Event::Key(key) if is_action_key(&key) => match handle_key(app, key) {
                     KeyOutcome::Quit => break,
                     KeyOutcome::SelectionChanged => source.refresh_why(app)?,
@@ -1580,7 +1604,10 @@ fn right_badges(theme: Theme, demo: bool, kind: RightKind) -> Vec<Span<'static>>
     let mut spans = Vec::new();
     match kind {
         RightKind::Full => {
-            spans.push(Span::styled("READ-ONLY".to_owned(), theme.cyan_bold()));
+            spans.push(Span::styled(
+                (if demo { "READ-ONLY" } else { "s Settings" }).to_owned(),
+                theme.cyan_bold(),
+            ));
             if demo {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled(
@@ -1590,7 +1617,10 @@ fn right_badges(theme: Theme, demo: bool, kind: RightKind) -> Vec<Span<'static>>
             }
         }
         RightKind::Both => {
-            spans.push(Span::styled("READ-ONLY".to_owned(), theme.cyan_bold()));
+            spans.push(Span::styled(
+                (if demo { "READ-ONLY" } else { "s Settings" }).to_owned(),
+                theme.cyan_bold(),
+            ));
             if demo {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled("DEMO".to_owned(), theme.amber_bold()));
@@ -1600,7 +1630,10 @@ fn right_badges(theme: Theme, demo: bool, kind: RightKind) -> Vec<Span<'static>>
             if demo {
                 spans.push(Span::styled("DEMO".to_owned(), theme.amber_bold()));
             } else {
-                spans.push(Span::styled("READ-ONLY".to_owned(), theme.cyan_bold()));
+                spans.push(Span::styled(
+                    (if demo { "READ-ONLY" } else { "s Settings" }).to_owned(),
+                    theme.cyan_bold(),
+                ));
             }
         }
     }
@@ -1671,20 +1704,12 @@ fn try_brand_line(
 
 fn header_brand_line(app: &App, width: u16) -> Line<'static> {
     let width = usize::from(width);
-    if let Some(line) = try_brand_line(app, width, true, RightKind::Full) {
-        return line;
-    }
-    if let Some(line) = try_brand_line(app, width, true, RightKind::Both) {
-        return line;
-    }
-    if let Some(line) = try_brand_line(app, width, true, RightKind::Minimal) {
-        return line;
-    }
-    if let Some(line) = try_brand_line(app, width, false, RightKind::Minimal) {
-        return line;
-    }
-    if let Some(line) = try_brand_line(app, width, false, RightKind::Full) {
-        return line;
+    for kind in [RightKind::Full, RightKind::Both, RightKind::Minimal] {
+        for tagline in [true, false] {
+            if let Some(line) = try_brand_line(app, width, tagline, kind) {
+                return line;
+            }
+        }
     }
     let daemon = daemon_version_text(app);
     let (spans, _) = brand_spans(app.theme, false, &daemon);
@@ -2316,17 +2341,17 @@ fn pressure_history_line(
 fn footer_text(width: u16, demo: bool) -> String {
     let candidates: &[&str] = if demo {
         &[
-            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
-            "DEMO · synthetic · ↑↓/PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
-            "DEMO · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
-            "DEMO · e agents · i integrations · d diagnostics · ? help · q quit",
+            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO · synthetic · ↑↓/PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO · s Settings · e agents · i integrations · d diagnostics · ? help · q quit",
         ]
     } else {
         &[
-            "↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
-            "↑↓ select · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · read-only",
-            "↑↓ · PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · q quit",
-            "↑↓ · PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · read-only",
+            "↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "↑↓ select · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "s Settings · i integrations · e agents · d diagnostics · ? help · q quit",
+            "↑↓ · PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · s Settings",
             "e agents · d diagnostics · ? help · q quit",
         ]
     };
@@ -2391,6 +2416,13 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         Span::styled("  toggle help   ".to_owned(), theme.text()),
         Span::styled("q / Esc / Ctrl-C".to_owned(), theme.cyan_bold()),
         Span::styled("  quit".to_owned(), theme.text()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("s".to_owned(), theme.cyan_bold()),
+        Span::styled(
+            "  Settings   S review   Enter confirm   Esc cancel".to_owned(),
+            theme.text(),
+        ),
     ]));
     lines.push(Line::from(vec![
         Span::styled("i".to_owned(), theme.cyan_bold()),
@@ -2472,7 +2504,7 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         "Main view keeps the host short and hides full host, raw bytes and doctor diagnostics; press d for them.",
     ));
     lines.push(Line::from(
-        "Only Status, Doctor and Why queries are sent. Host identity stays pinned; a different host closes the view.",
+        "Monitoring is read-only. Settings pins the host and requires confirmation for changes.",
     ));
     lines.push(Line::from(
         "The agents detail shows the latest doctor diagnostics only and sends no extra query.",
@@ -4274,7 +4306,7 @@ mod tests {
         let text = render_text(&mut app, 110, 30);
         assert!(text.contains("▂▄▆█"));
         assert!(text.contains("Puffkip"));
-        assert!(text.contains("READ-ONLY"));
+        assert!(text.contains("s Settings"));
         assert!(text.contains(&short_host(HOST)));
         assert!(!text.contains(HOST));
         assert!(!text.contains("swap_unavailable"));
@@ -4742,7 +4774,7 @@ mod tests {
         assert!(wide.contains("d diagnostics"));
         assert!(wide.contains("? help"));
         assert!(wide.contains("q quit"));
-        assert!(wide.contains("read-only"));
+        assert!(wide.contains("s Settings"));
         assert!(!wide.contains("bytes)"));
         assert!(!wide.contains("sample_stale"));
         assert!(!wide.contains("total_bytes="));
@@ -4897,7 +4929,7 @@ mod tests {
                 assert!(line.to_string().ends_with(if demo {
                     "DEMO · synthetic"
                 } else {
-                    "READ-ONLY"
+                    "s Settings"
                 }));
             }
         }
@@ -5258,7 +5290,7 @@ mod tests {
         assert!(main.contains("i integrations"));
         assert!(main.contains("d diagnostics"));
         assert!(main.contains("? help"));
-        assert!(main.contains("read-only"));
+        assert!(main.contains("s Settings"));
 
         handle_key(
             &mut app,

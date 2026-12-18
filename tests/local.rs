@@ -1501,3 +1501,110 @@ fn project_stats_explain_and_reduced_launch_match_the_current_root() {
             .contains("private-fixture-a")
     );
 }
+
+fn settings_snapshot(h: &Host) -> puffkip::settings::Snapshot {
+    let Reply::Read(v) = h
+        .call(Request::Settings(puffkip::settings::Command::Get))
+        .result
+    else {
+        panic!("no settings")
+    };
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn live_serial_preserves_two_running_and_waits_for_both_and_drain() {
+    let h = Host::configured(puffkip::adaptive::Config {
+        adaptive: true,
+        max_active: 2,
+        ..Default::default()
+    });
+    let mut a = h.submit(1);
+    grant(&mut a, 1);
+    let mut b = h.submit(2);
+    grant(&mut b, 2);
+    let mut c = h.submit(3);
+    let s = settings_snapshot(&h);
+    assert_eq!(s.active, 2);
+    let set = h.cli(&[
+        "policy",
+        "set",
+        "--serial",
+        "--yes",
+        "--if-revision",
+        &s.revision,
+    ]);
+    assert!(set.status.success(), "{set:?}");
+    let stale = h.cli(&["policy", "reset", "--yes", "--if-revision", &s.revision]);
+    assert!(!stale.status.success());
+    let check = |count, reason| {
+        let Reply::Job {
+            decision: Some(d),
+            job,
+        } = h.call(Request::Why { id: "3".into() }).result
+        else {
+            panic!()
+        };
+        assert_eq!(job.phase, Phase::Queued);
+        assert!(d.reasons.contains(&reason), "{d:?}");
+        let e = d.evidence.unwrap();
+        assert_eq!(e.active, count);
+        assert_eq!(e.limit, 1);
+    };
+    use puffkip::policy::Reason;
+    check(2, Reason::AtCapacity);
+    finish(&mut a, 1);
+    check(1, Reason::AtCapacity);
+    assert!(matches!(h.call(Request::Drain).result, Reply::Ok));
+    finish(&mut b, 2);
+    assert!(h.cli(&["policy", "reload", "--yes"]).status.success());
+    check(0, Reason::Draining);
+    assert!(matches!(h.call(Request::Resume).result, Reply::Ok));
+    grant(&mut c, 3);
+    finish(&mut c, 3);
+}
+
+#[test]
+fn settings_compare_disk_rollback_learning_and_validate_reload() {
+    use puffkip::settings::{Command as Rpc, PolicyWrite};
+    let h = Host::new();
+    let s = settings_snapshot(&h);
+    let dir = h.dir.path();
+    let path = dir.join("policy.json");
+    let mut v = s.values.clone();
+    v.policy.adaptive = true;
+    v.policy.max_active = 3;
+    v.learning = puffkip::learning::Setting::Off;
+    v.prevention = puffkip::prevention::Mode::Guard;
+    let save = |host: String| {
+        h.call(Request::Settings(Rpc::Apply {
+            host,
+            revision: s.revision.clone(),
+            values: v.clone(),
+            policy: PolicyWrite::IfChanged,
+        }))
+        .result
+    };
+    assert!(matches!(save("wrong".into()), Reply::Error(_)));
+    std::fs::write(&path, "invalid").unwrap();
+    assert!(matches!(save(s.host.clone()), Reply::Error(_)));
+    assert!(!h.cli(&["policy", "reload", "--yes"]).status.success());
+    assert_eq!(settings_snapshot(&h).values, s.values);
+    std::fs::remove_file(&path).unwrap();
+    let db = rusqlite::Connection::open(dir.join("puffkip.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON meta WHEN NEW.key='learning.mode' BEGIN SELECT RAISE(ABORT,'test'); END; CREATE TRIGGER fail_update BEFORE UPDATE ON meta WHEN NEW.key='learning.mode' BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    assert!(matches!(save(s.host.clone()),Reply::Error(e) if e.contains("Learning write failed")));
+    assert_eq!(settings_snapshot(&h), s);
+    assert!(!path.exists() && !dir.join("prevention.json").exists());
+    db.execute_batch("DROP TRIGGER fail_write;DROP TRIGGER fail_update;")
+        .unwrap();
+    assert!(matches!(save(s.host.clone()), Reply::Read(_)));
+    assert_eq!(settings_snapshot(&h).values, v);
+    assert!(matches!(save(s.host.clone()), Reply::Error(_)));
+    std::fs::write(path, serde_json::to_vec(&s.values.policy).unwrap()).unwrap();
+    assert!(h.cli(&["policy", "reload", "--yes"]).status.success());
+    let after = settings_snapshot(&h);
+    assert_eq!(after.values.policy, s.values.policy);
+    assert_eq!(after.values.learning, v.learning);
+    assert_eq!(after.values.prevention, v.prevention);
+}

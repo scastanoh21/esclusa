@@ -299,7 +299,7 @@ fn ensure_job_id(id: &str) -> io::Result<()> {
     }
 }
 
-fn random_job_id() -> io::Result<String> {
+pub(crate) fn random_job_id() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     let mut random = std::fs::File::open("/dev/urandom")?;
     random.read_exact(&mut bytes)?;

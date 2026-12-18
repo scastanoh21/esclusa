@@ -1257,6 +1257,46 @@ pub(crate) fn matches_mode(mode: &str) -> io::Result<bool> {
     matches_mode_for(&spec, mode)
 }
 
+pub(crate) fn configured_mode() -> io::Result<&'static str> {
+    if !installed()? {
+        return Ok("off");
+    }
+    for name in ["notify", "apply"] {
+        if matches_mode(name)? {
+            return Ok(name);
+        }
+    }
+    Err(io::Error::other(
+        "Unrecognized schedule. Inspect with puffkip updates status.",
+    ))
+}
+pub(crate) fn change_mode(expected: &str, next: &str) -> io::Result<()> {
+    let _guard = crate::distribution::schedule_guard()?;
+    if configured_mode()? != expected {
+        return Err(io::Error::other("Schedule changed. Reopen to review."));
+    }
+    let kind = Kind::current()?;
+    let spec = Spec::from_environment(kind)?;
+    let cmd = if next == "off" {
+        Command::Disable {
+            yes: true,
+            dry_run: false,
+        }
+    } else {
+        Command::Enable {
+            mode: parse_mode(next)?,
+            yes: true,
+            dry_run: false,
+        }
+    };
+    let mut runner = SystemRunner;
+    let mut manager = SystemManager::new(kind, &mut runner);
+    match execute_with(&spec, cmd, true, &mut manager, &mut io::sink())? {
+        0 => Ok(()),
+        _ => Err(io::Error::other("Schedule change failed")),
+    }
+}
+
 /// Execute one schedule action and return the process exit code.
 pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
     let kind = Kind::current()?;

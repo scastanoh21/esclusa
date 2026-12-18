@@ -69,7 +69,7 @@ enum Action {
     },
     #[command(name = "__install", hide = true)]
     Install { digest: String },
-    /// Explore this host's queue and blockers in a read-only terminal.
+    /// Monitor the local queue and press s for live settings.
     #[command(visible_alias = "top")]
     Dashboard {
         /// Run a clearly labeled synthetic session with no daemon.
@@ -92,9 +92,13 @@ enum Action {
         #[arg(long)]
         host: String,
     },
-    /// Inspect or change the next daemon's admission policy.
-    #[command(subcommand)]
-    Policy(puffkip::adaptive::Command),
+    /// Inspect, save or reload admission policy.
+    Policy {
+        #[arg(long, global = true)]
+        if_revision: Option<String>,
+        #[command(subcommand)]
+        command: puffkip::adaptive::Command,
+    },
     /// Serve this user's queue in the foreground.
     Daemon {
         #[command(flatten)]
@@ -272,7 +276,10 @@ fn run() -> io::Result<i32> {
         }
         Action::Reports(command) => puffkip::reports::execute(command, cli.json),
         Action::Db(command) => puffkip::database::execute(command, cli.json),
-        Action::Policy(command) => puffkip::adaptive::execute(command, cli.json),
+        Action::Policy {
+            command,
+            if_revision,
+        } => puffkip::adaptive::execute(command, cli.json, if_revision),
         Action::Daemon {
             options,
             margin_mib,
@@ -289,12 +296,12 @@ fn run() -> io::Result<i32> {
                     .ok_or_else(|| io::Error::other("invalid MiB"))
             };
             let dir = runtime::directory()?;
-            daemon::serve_config(
+            daemon::serve_options(
                 &dir,
                 <Monitor as Sampler>::new(bytes(swap_floor_mib)?),
                 bytes(margin_mib)?,
                 &AtomicBool::new(false),
-                puffkip::adaptive::resolve(options, &dir)?,
+                options,
             )?;
             Ok(0)
         }

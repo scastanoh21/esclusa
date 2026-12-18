@@ -39,6 +39,8 @@ pub mod runtime;
 pub mod schedule;
 pub mod scope;
 pub mod service;
+pub mod settings;
+mod settings_ui;
 pub mod setup;
 pub mod shims;
 pub mod simulation;

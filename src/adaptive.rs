@@ -2,8 +2,7 @@
 //!
 //! The policy is stored as `policy.json` in the private runtime directory.
 //! Reads never create the runtime directory, previews never write, and writes
-//! use the transactional `changes` module. Changing the policy requires a
-//! daemon restart; this module does not manage services.
+//! use the transactional `changes` module. Online changes are committed by the daemon.
 
 use crate::brand::{SLUG, STATE_ENV};
 use crate::changes::{self, Change, Node};
@@ -262,8 +261,16 @@ pub fn resolve(opts: Options, dir: &Path) -> io::Result<Config> {
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Show the saved policy from disk, or the serial default when absent.
-    Show,
-    /// Preview or persist an adaptive admission policy.
+    Show {
+        #[arg(long)]
+        live: bool,
+    },
+    /// Apply the saved policy to a running daemon.
+    Reload {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Preview or persist an adaptive or serial policy.
     Set {
         #[command(flatten)]
         options: Options,
@@ -299,7 +306,7 @@ fn runtime_directory() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn encode_config(config: &Config) -> io::Result<Vec<u8>> {
+pub(crate) fn encode_config(config: &Config) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(config).map_err(io::Error::other)?;
     bytes.push(b'\n');
     Ok(bytes)
@@ -341,8 +348,8 @@ fn set_policy(
     dir: &Path,
     out: &mut dyn Write,
 ) -> io::Result<i32> {
-    if !options.adaptive || options.serial {
-        return Err(invalid_input("policy set requires --adaptive"));
+    if !options.adaptive && !options.serial {
+        return Err(invalid_input("policy set requires --adaptive or --serial"));
     }
     let config = resolve(options, dir)?;
     let path = dir.join(POLICY_FILE);
@@ -366,8 +373,8 @@ fn set_policy(
             "changed": changed,
             "path": path.display().to_string(),
             "config": &config,
-            "restart_required": true,
-            "message": "restart the daemon to apply the policy",
+            "restart_required": false,
+            "message": "Confirmed changes apply live when online or at the next startup",
         });
         serde_json::to_writer(&mut *out, &value).map_err(io::Error::other)?;
         writeln!(out)?;
@@ -394,7 +401,7 @@ fn set_policy(
         }
         writeln!(
             out,
-            "restart required: restart the daemon to apply the policy"
+            "A running daemon applies confirmed changes live. Offline changes take effect at startup."
         )?;
     }
     Ok(0)
@@ -428,8 +435,8 @@ fn reset_policy(
             "changed": had_policy,
             "path": path.display().to_string(),
             "config": &config,
-            "restart_required": true,
-            "message": "restart the daemon to apply the serial default policy",
+            "restart_required": false,
+            "message": "Confirmed reset applies live when online or at the next startup",
         });
         serde_json::to_writer(&mut *out, &value).map_err(io::Error::other)?;
         writeln!(out)?;
@@ -456,7 +463,7 @@ fn reset_policy(
         }
         writeln!(
             out,
-            "restart required: restart the daemon to apply the policy"
+            "A running daemon applies confirmed changes live. Offline changes take effect at startup."
         )?;
     }
     Ok(0)
@@ -464,7 +471,8 @@ fn reset_policy(
 
 fn run(cmd: Command, json: bool, dir: &Path, out: &mut dyn Write) -> io::Result<i32> {
     match cmd {
-        Command::Show => {
+        Command::Reload { .. } => Err(invalid_input("reload requires a running daemon and --yes")),
+        Command::Show { .. } => {
             let config = resolve(Options::default(), dir)?;
             if json {
                 serde_json::to_writer(&mut *out, &config).map_err(io::Error::other)?;
@@ -486,10 +494,101 @@ fn run(cmd: Command, json: bool, dir: &Path, out: &mut dyn Write) -> io::Result<
 /// Execute one policy action and return the process exit code.
 ///
 /// This function never creates the runtime directory for reads or previews.
-pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
+pub fn execute(cmd: Command, json: bool, expected: Option<String>) -> io::Result<i32> {
+    use crate::settings::{Command as Rpc, PolicyWrite, request};
     let dir = runtime_directory()?;
     let mut out = io::stdout().lock();
-    run(cmd, json, &dir, &mut out)
+    let live = matches!(cmd, Command::Show { live: true } | Command::Reload { .. });
+    let writing = matches!(
+        cmd,
+        Command::Set {
+            yes: true,
+            dry_run: false,
+            ..
+        } | Command::Reset {
+            yes: true,
+            dry_run: false
+        }
+    );
+    if !writing && !live {
+        if expected.is_some() {
+            return Err(invalid_input("--if-revision requires a live change"));
+        }
+        return run(cmd, json, &dir, &mut out);
+    }
+    let s = match request(Rpc::Get) {
+        Ok(s) => s,
+        Err(e)
+            if writing
+                && expected.is_none()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            let dir = crate::runtime::directory()?;
+            let _lock = crate::runtime::lock(&dir)?;
+            let maintenance = std::fs::File::open(&dir)?;
+            maintenance.try_lock_shared().map_err(io::Error::from)?;
+            return run(cmd, json, &dir, &mut out);
+        }
+        Err(e) => return Err(e),
+    };
+    if expected.is_some_and(|r| r != s.revision) {
+        return Err(invalid_input("Settings changed. Reload before editing."));
+    }
+    if matches!(cmd, Command::Show { .. }) {
+        if json {
+            writeln!(out, "{}", serde_json::to_string(&s)?)?;
+        } else {
+            write_config_human(&mut out, &s.values.policy)?;
+            writeln!(
+                out,
+                "Active {} · draining {} · protected {} MiB · learning {:?} · prevention {:?}\nRevision {}",
+                s.active,
+                s.draining,
+                s.margin_bytes >> 20,
+                s.values.learning,
+                s.values.prevention,
+                s.revision
+            )?;
+        }
+        return Ok(0);
+    }
+    let mut values = s.values.clone();
+    let (action, op) = match cmd {
+        Command::Set { options, .. } => {
+            if !options.adaptive && !options.serial {
+                return Err(invalid_input("policy set requires --adaptive or --serial"));
+            }
+            values.policy = resolve(options, &dir)?;
+            ("set", s.apply(values, PolicyWrite::Persist))
+        }
+        Command::Reset { .. } => {
+            values.policy = Config::default();
+            ("reset", s.apply(values, PolicyWrite::Reset))
+        }
+        Command::Reload { yes: true } => (
+            "reload",
+            Rpc::Reload {
+                host: s.host.clone(),
+                revision: s.revision.clone(),
+            },
+        ),
+        _ => return Err(invalid_input("confirm reload with --yes")),
+    };
+    let next = request(op)?;
+    if json {
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({"action":action,"applied":true,"dry_run":false,"changed":next.values.policy!=s.values.policy,"config":next.values.policy,"restart_required":false,"live":next})
+        )?;
+    } else {
+        writeln!(out, "Applied live · {} active jobs retained", next.active)?;
+        write_config_human(&mut out, &next.values.policy)?;
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -587,7 +686,7 @@ mod tests {
         use clap::Parser as _;
 
         let cli = PolicyCli::try_parse_from(["puffkip", "show"]).unwrap();
-        assert!(matches!(cli.command, Command::Show));
+        assert!(matches!(cli.command, Command::Show { live: false }));
 
         let cli = PolicyCli::try_parse_from([
             "puffkip",
@@ -800,13 +899,13 @@ mod tests {
     fn show_is_read_only_even_when_runtime_is_absent() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("missing-runtime");
-        let (code, out) = run_at(Command::Show, false, &dir).unwrap();
+        let (code, out) = run_at(Command::Show { live: false }, false, &dir).unwrap();
         assert_eq!(code, 0);
         assert!(out.contains("admission: serial"));
         assert!(out.contains("max active: 1"));
         assert!(!dir.exists());
 
-        let (code, out) = run_at(Command::Show, true, &dir).unwrap();
+        let (code, out) = run_at(Command::Show { live: false }, true, &dir).unwrap();
         assert_eq!(code, 0);
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 6);
@@ -839,7 +938,7 @@ mod tests {
         .unwrap();
         assert_eq!(code, 0);
         assert!(out.contains("result: preview"));
-        assert!(out.contains("restart required"));
+        assert!(out.contains("applies confirmed changes live"));
         assert!(!dir.exists());
 
         let (code, out) = run_at(
@@ -856,7 +955,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(value["applied"], false);
         assert_eq!(value["dry_run"], true);
-        assert_eq!(value["restart_required"], true);
+        assert_eq!(value["restart_required"], false);
         assert!(!dir.exists());
 
         let (code, out) = run_at(
@@ -871,7 +970,7 @@ mod tests {
         .unwrap();
         assert_eq!(code, 0);
         assert!(out.contains("applied: yes"));
-        assert!(out.contains("restart required"));
+        assert!(out.contains("applies confirmed changes live"));
         let path = dir.join(POLICY_FILE);
         let meta = fs::symlink_metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
@@ -889,7 +988,7 @@ mod tests {
         );
         assert_eq!(resolve(Options::default(), &dir).unwrap(), expected);
 
-        let (code, out) = run_at(Command::Show, true, &dir).unwrap();
+        let (code, out) = run_at(Command::Show { live: false }, true, &dir).unwrap();
         assert_eq!(code, 0);
         assert_eq!(serde_json::from_str::<Config>(&out).unwrap(), expected);
 
@@ -909,15 +1008,11 @@ mod tests {
     }
 
     #[test]
-    fn set_requires_adaptive_and_rejects_invalid_thresholds() {
+    fn set_requires_mode_and_rejects_invalid_thresholds() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("runtime");
         for options in [
             Options::default(),
-            Options {
-                serial: true,
-                ..Options::default()
-            },
             Options {
                 max_active: Some(4),
                 ..Options::default()
@@ -995,7 +1090,7 @@ mod tests {
         assert_eq!(value["action"], "reset");
         assert_eq!(value["applied"], false);
         assert_eq!(value["changed"], true);
-        assert_eq!(value["restart_required"], true);
+        assert_eq!(value["restart_required"], false);
         assert_eq!(fs::read(&path).unwrap(), before);
 
         let (code, out) = run_at(
@@ -1009,7 +1104,7 @@ mod tests {
         .unwrap();
         assert_eq!(code, 0);
         assert!(out.contains("applied: yes"));
-        assert!(out.contains("restart required"));
+        assert!(out.contains("applies confirmed changes live"));
         assert_eq!(changes::read(&path).unwrap(), Node::Missing);
         assert_eq!(
             resolve(Options::default(), &dir).unwrap(),
@@ -1058,7 +1153,7 @@ mod tests {
             resolve(Options::default(), &dir).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        assert!(run_at(Command::Show, false, &dir).is_err());
+        assert!(run_at(Command::Show { live: false }, false, &dir).is_err());
         assert!(
             run_at(
                 Command::Set {
@@ -1100,13 +1195,13 @@ mod tests {
         fs::remove_file(&link).unwrap();
         fs::create_dir(&link).unwrap();
         assert!(resolve(Options::default(), &dir).is_err());
-        assert!(run_at(Command::Show, false, &dir).is_err());
+        assert!(run_at(Command::Show { live: false }, false, &dir).is_err());
 
         let real = temp.path().join("real");
         fs::create_dir(&real).unwrap();
         let linked_runtime = temp.path().join("linked-runtime");
         symlink(&real, &linked_runtime).unwrap();
         assert!(resolve(Options::default(), &linked_runtime).is_err());
-        assert!(run_at(Command::Show, false, &linked_runtime).is_err());
+        assert!(run_at(Command::Show { live: false }, false, &linked_runtime).is_err());
     }
 }
