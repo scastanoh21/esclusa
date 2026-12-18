@@ -198,3 +198,11 @@ Running and uncertain tickets contribute their requests to reserved bytes. Queue
 For read-only MCP use the `status` tool with the required `host` and any of `group_by`, `agent`, `session`, `project`, `worktree`, `after` or `limit` (1–12). The default grouping is session. Use explicit opaque references. The server rejects `mine`, a mismatched host and mutation fields. Machine responses omit private nicknames, command lines and current branch lookups.
 
 Run `python3 -B scripts/test_groups.py /absolute/path/to/puffkip` from a checkout. It imports the adjacent origin and PTY helpers, uses a disposable home, disables process scans and needs no agent or network.
+
+## Duplicate advisories
+
+The default submitting client asks for a warning when a recognized local build looks like another queued or running ticket. The new client prints a best-effort line on stderr before launch. The live `status`, `why` and selected job details identify the oldest earlier matching ticket. JSON uses the optional `duplicate_of` field. Grouped status includes this field while the match remains live. To exclude a submission, set `PUFFKIP_DUPLICATE_WARNINGS=0` for that client. Older clients without the request flag are excluded.
+
+The daemon keeps at most 160 entries for less than five minutes from enqueue. A fresh private daemon key scopes the digest of the workload, Git project, worktree, branch and command key. The command key covers the working directory, executable spelling, exact arguments and build mode. The comparison works across agent sessions and never reads file contents or runs Git. Changed files, commits on the same branch, environment and tool versions can differ despite a match. Different executable spellings can cause misses. Missing Git evidence, detached HEAD, Docker and unclassified work abstain. Expiry, completion, cancellation, uncertain ownership or restart ends eligibility. The index and warning are absent from stored jobs.
+
+A match never suppresses a launch, merges output, shares a reservation, cancels work or changes order. Existing same-request replay and verified nested reuse remain separate. Use `python3 -B scripts/test_duplicates.py PATH` for an optional native smoke in an isolated home with a fake tool. It requires a safe 32 MiB slot. The Rust integration test uses a fixed synthetic sampler.

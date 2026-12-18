@@ -22,6 +22,8 @@ For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agen
 
 In the 0.11 candidate, run `puffkip status --mine` or `puffkip history --mine --since 7d` from an identified agent session. With no reliable session both return an empty result and an explanation. Press **g** in `puffkip top` to [group tickets](docs/INTEGRATIONS.md#grouped-queue-views) by session, agent, project or worktree. Press Enter for the ticket details and **r** to reset.
 
+If a new recognized command matches an earlier live ticket, Puffkip can print a [possible duplicate warning](docs/INTEGRATIONS.md#duplicate-advisories). Both commands keep their own reservations, output and exit status. Use `PUFFKIP_DUPLICATE_WARNINGS=0` on a submitting client to exclude its tickets.
+
 ## Watch the queue
 
 Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live readings. The pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. The adjacent label and diagnostics remain available without color. Small terminals prioritize queue details. Use `e` for observed external builds and agent PATH coverage, `d` for diagnostics and `?` for help.

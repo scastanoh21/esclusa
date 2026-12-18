@@ -498,6 +498,7 @@ impl State {
     ) -> io::Result<usize> {
         let index = self.jobs.len();
         self.jobs.push(Job {
+            duplicate_of: None,
             id,
             ticket: self.next_ticket(),
             bytes,

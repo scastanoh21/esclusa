@@ -1100,6 +1100,7 @@ fn invalid_reply(message: &'static str) -> io::Error {
 
 fn make_job(id: &str, ticket: u64, mib: u64, phase: Phase) -> Job {
     Job {
+        duplicate_of: None,
         id: id.to_owned(),
         ticket,
         bytes: mib * MIB,
@@ -3385,6 +3386,12 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
         && why.id == listed.id
     {
         let job = &why.job;
+        if let Some(t) = job.duplicate_of {
+            lines.push(Line::styled(
+                format!("Possible duplicate of #{t} · inputs may differ"),
+                theme.amber(),
+            ));
+        }
         lines.push(Line::from(Span::styled(
             format!("Job: {}", job.id),
             theme.mint_bold(),
@@ -4152,6 +4159,7 @@ mod tests {
 
     fn job(id: &str, ticket: u64, mib: u64, phase: Phase) -> Job {
         Job {
+            duplicate_of: None,
             id: id.to_owned(),
             ticket,
             bytes: mib * MIB,

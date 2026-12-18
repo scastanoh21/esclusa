@@ -106,6 +106,7 @@ impl Host {
     }
     fn submit(&self, i: u64) -> UnixStream {
         let mut s = self.send(Request::Submit {
+            warn_duplicates: false,
             key: None,
             hint: None,
             attribution: None,
@@ -502,6 +503,7 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
     let h = Host::new();
     let host = h.call(Request::Status).host;
     let mut socket = h.send(Request::Submit {
+        warn_duplicates: false,
         key: None,
         hint: None,
         attribution: Some(puffkip::integration::Attribution {
@@ -643,6 +645,7 @@ fn restart_never_reissues_grant_and_recovery_requires_matching_ticket() {
     let host = h.call(Request::Status).host;
     h.restart();
     let old = h.call(Request::Submit {
+        warn_duplicates: false,
         key: None,
         hint: None,
         attribution: None,
@@ -1184,6 +1187,7 @@ fn adaptive_two_children_overlap_and_second_root_reuses_without_a_ticket() {
     wait("first.ready");
     // A 6320 MiB request fits only after both small reservations finish.
     let mut large = h.send(Request::Submit {
+        warn_duplicates: false,
         key: None,
         hint: None,
         id: "2".into(),

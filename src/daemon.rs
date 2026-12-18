@@ -21,6 +21,7 @@ mod admission;
 mod settings;
 struct Queue {
     epoch: String,
+    duplicates: crate::duplicates::Index,
     generation: u64,
     protection: crate::prevention::Protection,
     keys: BTreeMap<u64, crate::prevention::Key>,
@@ -127,8 +128,15 @@ impl Queue {
             }
         })
     }
+    fn annotated(&self, original: &crate::protocol::Job) -> crate::protocol::Job {
+        let mut job = original.clone();
+        job.duplicate_of = self
+            .duplicates
+            .earlier(job.ticket, self.now(), &self.state.jobs);
+        job
+    }
     fn view(&self, i: usize) -> Reply {
-        let job = self.state.jobs[i].clone();
+        let job = self.annotated(&self.state.jobs[i]);
         let decision = (job.phase == Phase::Queued).then(|| self.decision(job.bytes, job.ticket));
         Reply::Job { job, decision }
     }
@@ -183,7 +191,7 @@ impl Queue {
             }
             Request::Read { host, query } => self.read_only(&host, query),
             Request::Submit {
-                key,hint,
+                key,hint,warn_duplicates,
                 id,
                 bytes,
                 attribution,
@@ -231,12 +239,17 @@ impl Queue {
                         self.state.attributions.insert(self.state.next_ticket(), a);
                     }
                     let i = self.state.enqueue_work(id, bytes,hint.filter(|_|self.book.enabled()))?;
-                    if let Some(k)=key{self.keys.insert(self.state.jobs[i].ticket,k);}
+                    let ticket=self.state.jobs[i].ticket;
+                    if warn_duplicates {
+                        self.duplicates.insert(ticket,self.now(),&self.epoch,key,hint,
+                            self.state.attributions.get(&ticket).and_then(|a|a.origin.as_deref()));
+                    }
+                    if let Some(k)=key{self.keys.insert(ticket,k);}
                     if let Some(hint)=hint {self.hints.insert(i,hint);}
                     if respond(
                         &mut socket,
                         &self.state.host,
-                        Reply::Queued(self.state.jobs[i].clone()),
+                        Reply::Queued(self.annotated(&self.state.jobs[i])),
                     ) {
                         self.streams.insert(i, socket);
                     } else {
@@ -251,7 +264,7 @@ impl Queue {
                     .filter(|j| {
                         matches!(j.phase, Phase::Queued | Phase::Running | Phase::Uncertain)
                     })
-                    .cloned()
+                    .map(|j|self.annotated(j))
                     .collect();
                 visible.extend(
                     jobs.iter()
@@ -293,6 +306,7 @@ impl Queue {
                     let usage=self.usage.tree(j.ticket);
                     let decision=(j.phase==Phase::Queued).then(||self.decision(j.bytes,j.ticket));
                     crate::views::Metric{
+                        duplicate_of:self.duplicates.earlier(j.ticket,self.now(),jobs),
                         ticket:j.ticket,phase:j.phase.clone(),rss_bytes:usage.and_then(|(_,v)|v),
                         age_ms:usage.map(|(at,_)|at.elapsed().as_millis() as u64),
                         reason:decision.map(|d|crate::views::reason(&d)).unwrap_or_default()
@@ -450,6 +464,7 @@ impl Queue {
             self.ignore_before = 0;
             self.overtakes.clear();
         }
+        self.duplicates.prune(self.now(), &self.state.jobs);
         self.keys.retain(|t, _| {
             self.streams
                 .keys()
@@ -758,6 +773,7 @@ fn serve_inner(
     }
     let state = State::open(dir)?;
     let mut queue = Queue {
+        duplicates: Default::default(),
         epoch: crate::client::random_job_id()?,
         generation: 0,
         protection: crate::prevention::Protection::open(dir)?,
@@ -849,6 +865,7 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            duplicates: Default::default(),
             epoch: String::new(),
             generation: 0,
             protection: Default::default(),

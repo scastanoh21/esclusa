@@ -56,6 +56,8 @@ pub(crate) struct Group {
 pub(crate) struct Item {
     #[serde(skip)]
     pub group_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<u64>,
     pub ticket: u64,
     pub work: String,
     pub phase: String,
@@ -84,6 +86,8 @@ pub(crate) struct Observed {
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Metric {
+    #[serde(default)]
+    pub duplicate_of: Option<u64>,
     pub ticket: u64,
     pub phase: Phase,
     pub rss_bytes: Option<u64>,
@@ -310,6 +314,7 @@ impl Snapshot {
                     ) {
                         continue;
                     }
+                    j.duplicate_of = m.duplicate_of;
                     j.reason = m.reason;
                     j.age_ms = m
                         .age_ms
@@ -407,6 +412,11 @@ impl Snapshot {
                 .into()
             }
             if interactive {
+                if let Some(t) = j.duplicate_of {
+                    j.evidence.push(format!(
+                        "Possible duplicate of #{t} · files or environment may differ"
+                    ))
+                }
                 for (a, x, b, y) in [
                     ("Agent", &o.agent, "Launcher", &o.launcher),
                     ("Session", &o.session, "Terminal", &o.terminal),

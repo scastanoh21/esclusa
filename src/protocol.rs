@@ -37,6 +37,8 @@ pub enum Request {
     },
     Submit {
         #[serde(default)]
+        warn_duplicates: bool,
+        #[serde(default)]
         key: Option<[u8; 32]>,
         #[serde(default)]
         hint: Option<crate::learning::Hint>,
@@ -95,6 +97,9 @@ pub enum Phase {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
+    /// Added to live reply copies only, never persisted with the stored job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<u64>,
     pub id: String,
     pub ticket: u64,
     pub bytes: u64,

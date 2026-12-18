@@ -122,7 +122,7 @@ pub enum ClientCommand {
 ///
 /// Control responses are written to stdout in human or JSON form with the
 /// daemon host always included. `run` keeps stdout and stderr free of client
-/// protocol output so the child owns them, and returns the child status.
+/// protocol frames. An optional duplicate advisory uses stderr before launch.
 pub fn execute(mut command: ClientCommand, json: bool) -> io::Result<i32> {
     if let ClientCommand::Run { argv, .. } | ClientCommand::Plan { argv, .. } = &mut command {
         crate::shims::resolve_explicit(argv)?;
@@ -810,7 +810,16 @@ where
     } else {
         bytes
     };
+    let warn_duplicates = std::env::var_os("PUFFKIP_DUPLICATE_WARNINGS").as_deref()
+        != Some(std::ffi::OsStr::new("0"))
+        && argv
+            .split_first()
+            .and_then(|(tool, args)| {
+                crate::adapters::profile(Path::new(tool).file_name()?.to_str()?, args)
+            })
+            .is_some();
     let submitted = connection.exchange(Request::Submit {
+        warn_duplicates,
         key: crate::prevention::key(argv, env.mode()),
         hint,
         attribution,
@@ -839,6 +848,13 @@ where
     };
     validate_run_job(&queued, id, bytes, &Phase::Queued)?;
     let ticket = queued.ticket;
+    if warn_duplicates && let Some(other) = queued.duplicate_of.filter(|t| *t > 0 && *t < ticket) {
+        // A closed diagnostic pipe must never prevent this independent launch.
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Possible duplicate of ticket #{other}. Files or environment may differ. Ticket #{ticket} will proceed independently."
+        );
+    }
 
     let offered_response = connection.receive()?;
     let offered = match offered_response.result {
@@ -1089,7 +1105,14 @@ fn write_job(out: &mut impl Write, job: &Job) -> io::Result<()> {
         job.ticket,
         job.bytes,
         phase_label(&job.phase)
-    )
+    )?;
+    if let Some(t) = job.duplicate_of {
+        write!(
+            out,
+            " · Possible duplicate of ticket #{t}. Inputs may differ."
+        )?
+    }
+    Ok(())
 }
 
 fn phase_label(phase: &Phase) -> String {
@@ -1185,6 +1208,7 @@ mod tests {
 
     fn synthetic_job(id: &str, ticket: u64, bytes: u64, phase: Phase) -> Job {
         Job {
+            duplicate_of: None,
             id: id.to_owned(),
             ticket,
             bytes,

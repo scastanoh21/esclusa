@@ -724,6 +724,7 @@ mod tests {
             ],
             jobs: vec![
                 Item {
+                    duplicate_of: None,
                     group_key: "opaque-session-key-a".into(),
                     ticket: 42,
                     work: "typecheck".to_owned(),
@@ -747,6 +748,7 @@ mod tests {
                     age_ms: Some(1200),
                 },
                 Item {
+                    duplicate_of: None,
                     group_key: "opaque-session-key-a".into(),
                     ticket: 43,
                     work: "lint".to_owned(),

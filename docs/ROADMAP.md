@@ -1,6 +1,6 @@
 # Puffkip roadmap
 
-**0.11.0 candidate · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24–R27 remain proposals in dependency order with no release assignment. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
+**0.11.0 candidate · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24 adds duplicate advisories. R25–R27 remain proposals in dependency order with no release assignment. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
 
 | Round | Operator question | Intended outcome |
 | --- | --- | --- |
@@ -275,3 +275,13 @@ Independent R23 QA passed 18 checks per platform, including SQLite, branch chang
 A second differential repaint in native Linux QA affected the mode label. The fixture now reconstructs the terminal grid across cursor movements and split UTF-8 writes instead of relying on forced redraws. All three Adaptive transitions require the mode row and an unsaved-change indicator. Settings and group PTYs passed locally with both debug and optimized binaries. Use `python3 scripts/test_settings.py --binary PATH` for native checks.
 
 The final Settings fixture synchronizes navigation on the selected row, panel title and footer, distinguishes Review from preview and resolves the daemon binary at call time. Twelve local preview cycles passed, including ten consecutive optimized repetitions. Three additional optimized passes each covered live save, stale rejection and Esc discard. Independent Linux QA with a separate terminal emulator confirmed the underlying transitions.
+
+R23 CI passed on Ubuntu and macOS at `9da53ac`. Native QA confirmed the final script and five additional preview repetitions per platform.
+
+## R24 evidence · advisory duplicate detection
+
+One OpenCode worker supplied the private matcher and another supplied the two-client integration test. The coordinator wired live reply copies and CLI, dashboard and grouped views. No scheduling or launch decision reads the index. Freshness ends after five minutes, and the index retains at most 160 entries.
+
+In the eight-pair synthetic trace, the identical pair warned. Changing the project, flags, branch, checkout or workload produced five correct negatives and zero cross-project matches. Against actual input equivalence there was one deliberate false positive after a dirty edit and one miss with missing evidence. These are fixture counts, not measured production rates. The warning explicitly allows for unobserved inputs.
+
+Apple Silicon passed formatting, strict Clippy, 544 unit tests, 49 integration tests and the origin, group and duplicate smoke scripts. The bounded stress case runs separately in the batch gate. With advisories on and off, two independent clients retained FIFO order, independent streams and exit codes. The fixed-sampler test observed 0 and 7. The native fake-tool smoke observed 7 and 9 with no suppressed launches or persisted warning field. Heavy checks used serialized Puffkip reservations.

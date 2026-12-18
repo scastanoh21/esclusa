@@ -13,6 +13,7 @@ pub mod daemon;
 pub mod dashboard;
 pub mod database;
 pub mod distribution;
+mod duplicates;
 mod guard;
 pub mod herdr;
 pub mod identity;
