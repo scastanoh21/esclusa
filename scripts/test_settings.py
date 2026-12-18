@@ -124,7 +124,9 @@ def stop_process(proc, grace=3):
 
 
 @contextmanager
-def isolated_daemon(home, env, binary=BINARY):
+def isolated_daemon(home, env, binary=None):
+    if binary is None:
+        binary = BINARY
     proc = subprocess.Popen(
         [str(binary), "daemon"],
         cwd=home,
@@ -325,19 +327,29 @@ def terminal(home, env, args, width=120, height=36):
         os.close(master)
 
 
+def settings_row(app, row, *extra):
+    def ready(text):
+        lines = text.strip().splitlines()
+        return ("Settings" in lines[0] and "Puffkip" in lines[0] and
+                f"▸ {row}" in text and "S Review" in lines[-1] and
+                all(value.casefold() in text.casefold() for value in extra))
+    return app.until_screen(ready, f"Settings with {row} selected")
+
+
 def open_settings(app, extra=()):
     app.until_text("quit")
     app.send(b"s")
-    needles = ("settings", "mode", *extra)
-    return app.until_screen(
-        lambda text: all(needle.casefold() in text.casefold() for needle in needles),
-        "Settings panel",
-    )
+    return settings_row(app, "Mode", *extra)
+
+
+def dashboard(app, timeout=8):
+    return app.until_screen(lambda t: "control room" in t.splitlines()[0] and
+                            "q quit" in t.splitlines()[-1], "dashboard header and quit", timeout)
 
 
 def close_to_dashboard(app):
     app.send(b"\x1b")
-    frame = app.until_text("quit")
+    frame = dashboard(app)
     assert app.proc.poll() is None, "Esc quit the dashboard instead of closing Settings"
     return frame
 
@@ -363,13 +375,13 @@ def test_demo():
             app.send(b"\x1b")
             closed = False
             try:
-                app.until_text("quit", timeout=2)
+                dashboard(app, timeout=2)
                 closed = True
             except AssertionError:
                 pass
             if not closed:
                 app.send(b"\x1b")
-                app.until_text("quit", timeout=2)
+                dashboard(app, timeout=2)
             assert app.proc.poll() is None
             app.send(b"q")
             app.finish()
@@ -466,18 +478,32 @@ def test_operations_preview():
         env["NO_COLOR"] = "1"
         with isolated_daemon(home, env), terminal(home, env, ["top"], 80, 24) as app:
             open_settings(app)
-            app.send(b"\x1b[B" * 8 + b"\r")
-            app.until_text("wizard")
+            app.send(b"\x1b[B" * 8)
+            settings_row(app, "Integrations")
+            app.send(b"\r")
+            app.until_screen(lambda t: "Integrations" in t.splitlines()[0] and
+                             "wizard with a separate preview" in t and "Esc back" in t,
+                             "integrations preview")
             app.send(b"\x1b")
-            app.until_text("Review")
-            app.send(b"\x1b[B\r")
-            app.until_text("configured off")
-            app.send(b"\x1b[CS")
-            app.until_text("Confirm")
+            settings_row(app, "Integrations")
+            app.send(b"\x1b[B")
+            settings_row(app, "Automatic updates")
+            app.send(b"\r")
+
+            def schedule(mode, prompt="Esc back"):
+                app.until_screen(lambda t: "Automatic updates" in t.splitlines()[0] and
+                                 "configured off" in t and f"◀   {mode}   ▶" in t and
+                                 prompt in t, f"schedule {mode} with {prompt}")
+
+            schedule("off")
+            app.send(b"\x1b[C")
+            schedule("notify")
+            app.send(b"S")
+            schedule("notify", "Confirm schedule change")
             app.send(b"\x1b")
-            app.until_text("back")
+            schedule("notify")
             app.send(b"\x1b")
-            app.until_text("Review")
+            settings_row(app, "Automatic updates")
             close_to_dashboard(app)
             app.send(b"q")
             app.finish()
@@ -496,7 +522,8 @@ def test_legacy(binary):
             with terminal(home, env, ["top"], 80, 24) as app:
                 app.until_text("quit")
                 app.send(b"s")
-                app.until_text("Settings unavailable")
+                app.until_screen(lambda t: "Settings unavailable" in t.splitlines()[0] and
+                                 "Press any key to return" in t, "legacy settings panel")
                 close_to_dashboard(app)
                 app.send(b"q")
                 app.finish()
