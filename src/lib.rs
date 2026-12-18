@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod adaptive;
+mod aliases;
 pub mod brand;
 pub mod calibration;
 mod changes;
@@ -27,6 +28,8 @@ pub mod mcp;
 mod menu;
 mod metrics;
 pub mod observation;
+pub mod origin;
+mod origin_git;
 pub mod platform;
 pub mod policy;
 pub mod prevention;

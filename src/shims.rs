@@ -193,6 +193,12 @@ fn prepare_exec(
 /// Execute a noninteractive command with the managed shim directory first on
 /// `PATH`, so nested tool invocations keep flowing through the adapters.
 pub fn exec(argv: Vec<OsString>) -> io::Result<i32> {
+    run(argv, None)
+}
+pub(crate) fn agent(argv: Vec<OsString>, name: &str) -> io::Result<i32> {
+    run(argv, Some(name))
+}
+fn run(argv: Vec<OsString>, agent: Option<&str>) -> io::Result<i32> {
     if argv.is_empty() {
         return Err(missing_command());
     }
@@ -200,6 +206,9 @@ pub fn exec(argv: Vec<OsString>) -> io::Result<i32> {
     let directory = directory_under(&home);
     let path = std::env::var_os("PATH");
     let mut command = prepare_exec(&argv, &directory, path.as_deref())?;
+    if let Some(name) = agent {
+        command.env("PUFFKIP_LAUNCHED_AGENT", name);
+    }
     Err(command.exec())
 }
 

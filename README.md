@@ -16,6 +16,10 @@ With Standard shims enabled, use `puffkip herdr run -- claude` or `puffkip herdr
 
 For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agent -- agy` after enabling Standard shims. The shared skill and optional host-pinned MCP connection are independent of process interception.
 
+## Identify a submission
+
+`puffkip origin` previews this shell's evidence. `puffkip origin 42 --json` reads ticket 42 as submitted, even after a branch change. The agent, launcher, session, terminal and Git checkout have separate evidence. See [private origin labels](docs/INTEGRATIONS.md#submission-origin).
+
 ## Watch the queue
 
 Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live readings. The pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. The adjacent label and diagnostics remain available without color. Small terminals prioritize queue details. Use `e` for observed external builds and agent PATH coverage, `d` for diagnostics and `?` for help.
@@ -24,7 +28,7 @@ Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live read
 
 ## Install the latest stable release without Rust
 
-The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.10.0 in development. Check the installed version before using features described here.
+The public installer selects the latest published release for Apple Silicon, Linux amd64 or Linux arm64. This branch targets 0.11.0 in development. Check the installed version before using features described here.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -100,6 +104,7 @@ cargo test --locked --test local bounded_cli_flow -- --ignored --nocapture
 cargo build --locked --bin puffkip
 python3 scripts/test_dashboard.py
 python3 scripts/test_settings.py
+python3 scripts/test_origin.py
 python3 scripts/package.py
 python3 scripts/test_install.py
 python3 scripts/test_release.py

@@ -215,7 +215,9 @@ fn is_local_terminal_handle(value: &str) -> bool {
     let bytes = value.as_bytes();
     (2..=MAX_HANDLE_BYTES).contains(&bytes.len())
         && bytes[0] == b't'
-        && bytes[1..].iter().all(|byte| byte.is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 fn is_numbered_handle(value: &str, prefix: u8) -> bool {
@@ -594,6 +596,7 @@ fn detect_git_workspace(env: &EnvView, runner: &mut dyn CommandRunner) -> Option
 
 fn detect_with(env: &EnvView, runner: &mut dyn CommandRunner) -> Attribution {
     let mut attribution = Attribution {
+        origin: None,
         source: Source::Shell,
         terminal: None,
         parent: None,
@@ -1041,6 +1044,26 @@ mod tests {
     }
 
     #[test]
+    fn hex_terminal_parent_requires_matching_host() {
+        assert!(is_local_terminal_handle("t12a"));
+        assert_eq!(
+            parse_hc_enrichment(
+                br#"{"address":"t12a","parent":"tcf","host":"test"}"#,
+                "t12a",
+                "test"
+            ),
+            Some(Some("tcf".into()))
+        );
+        for bad in [
+            r#"{"address":"t12a","parent":"tcf","host":"foreign"}"#,
+            r#"{"address":"t12a","parent":"t1x"}"#,
+            r#"{"address":"t12a","parent":"t12a"}"#,
+        ] {
+            assert!(parse_hc_enrichment(bad.as_bytes(), "t12a", "test").is_none());
+        }
+    }
+
+    #[test]
     fn unsafe_terminal_handles_are_ignored() {
         for handle in [
             "",
@@ -1050,6 +1073,8 @@ mod tests {
             "host:t12",
             "T12",
             "t1x",
+            "t1A",
+            "tffffffffffffffff",
             "t12345678901234567",
         ] {
             let env = base_env(&[("HC_TERMINAL_ID", handle)]);

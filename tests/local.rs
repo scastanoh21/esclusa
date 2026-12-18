@@ -505,6 +505,7 @@ fn mcp_stdio_pins_host_and_paginates_without_disclosing_request_ids() {
         key: None,
         hint: None,
         attribution: Some(puffkip::integration::Attribution {
+            origin: None,
             source: puffkip::integration::Source::HerdrCore,
             terminal: Some("a".repeat(32)),
             workspace: None,

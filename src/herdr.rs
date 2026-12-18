@@ -88,8 +88,8 @@ fn exec_command(argv: Vec<OsString>) -> io::Result<i32> {
     let current = current_executable()?;
     let managed = managed_directory()?;
     let path_env = env::var_os("PATH");
-    validate_execution(&argv, &managed, path_env.as_deref(), &current)?;
-    shims::exec(argv)
+    let valid = validate_execution(&argv, &managed, path_env.as_deref(), &current)?;
+    shims::agent(argv, valid.agent)
 }
 
 fn check_command(argv: &[OsString], json: bool) -> io::Result<i32> {

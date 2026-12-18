@@ -17,6 +17,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Inspect private origin evidence by ticket or preview the current context.
+    Origin { ticket: Option<u64> },
     #[command(flatten)]
     Reports(puffkip::reports::Command),
     #[command(subcommand)]
@@ -165,6 +167,7 @@ fn run() -> io::Result<i32> {
         puffkip::legacy::check()?;
     }
     match cli.command {
+        Action::Origin { ticket } => puffkip::origin::execute(ticket, cli.json),
         Action::Agent { argv } => {
             puffkip::herdr::execute(puffkip::herdr::Command::Exec { argv }, cli.json)
         }

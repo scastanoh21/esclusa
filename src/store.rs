@@ -122,6 +122,7 @@ impl State {
         let db = db::open(dir, true)?;
         let mut state = Self::snapshot(dir)?;
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('project_salt',lower(hex(randomblob(16))))",[]).map_err(err)?;
+        crate::origin::migrate(&db)?;
         state.db = Some(db);
         for name in ["learning.json", "export.next"] {
             match fs::remove_file(dir.join(name)) {
@@ -171,7 +172,8 @@ impl State {
 
     fn validate(&self, legacy: bool) -> io::Result<()> {
         let mut ids = std::collections::BTreeSet::new();
-        if self.version != 1
+        if self.attributions.values().any(|a| !a.valid())
+            || self.version != 1
             || self.host.len() != 32
             || !self.host.bytes().all(|b| b.is_ascii_hexdigit())
             || self.jobs.iter().enumerate().any(|(i, j)| {

@@ -29,6 +29,7 @@ jobs:
           python3 scripts/test_database.py
           python3 scripts/test_dashboard.py
           python3 scripts/test_settings.py
+          python3 scripts/test_origin.py
           python3 scripts/test_integrations.py
           python3 scripts/test_setup.py
           python3 scripts/test_updates.py

@@ -111,7 +111,7 @@ pub(crate) fn hex(id: [u8; 32]) -> String {
     }
     result
 }
-pub(crate) fn key(path: &Path) -> io::Result<[u8; 32]> {
+pub(crate) fn salt() -> io::Result<[u8; 32]> {
     let file = runtime::existing_directory()?.join("puffkip.db");
     private(&file)?;
     let c = connect(&file, false)?;
@@ -125,7 +125,10 @@ pub(crate) fn key(path: &Path) -> io::Result<[u8; 32]> {
     let salt = salt
         .try_into()
         .map_err(|_| io::Error::other("invalid project salt"))?;
-    crate::project::digest(path, &salt)
+    Ok(salt)
+}
+pub(crate) fn key(path: &Path) -> io::Result<[u8; 32]> {
+    crate::project::digest(path, &salt()?)
 }
 pub(crate) fn project(path: &Path) -> io::Result<String> {
     key(path).map(hex)

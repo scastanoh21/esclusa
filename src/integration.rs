@@ -12,6 +12,8 @@ pub enum Source {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Attribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Box<crate::origin::Origin>>,
     pub source: Source,
     /// Lowercase 32-digit hex digests, absent for unavailable metadata.
     pub terminal: Option<String>,
@@ -30,13 +32,14 @@ pub enum Query {
 
 impl Attribution {
     pub fn valid(&self) -> bool {
-        [&self.terminal, &self.parent, &self.workspace]
-            .into_iter()
-            .flatten()
-            .all(|s| {
-                s.len() == 32
-                    && s.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
+        self.origin.as_ref().is_none_or(|o| o.valid())
+            && [&self.terminal, &self.parent, &self.workspace]
+                .into_iter()
+                .flatten()
+                .all(|s| {
+                    s.len() == 32
+                        && s.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
     }
 }
