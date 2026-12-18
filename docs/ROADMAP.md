@@ -1,6 +1,6 @@
 # Puffkip roadmap
 
-**0.11.0 candidate · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24 adds duplicate advisories and R25 adds [opt-in session rotation](OPERATIONS.md#session-fairness). R26 adds read-only [session I/O](INTEGRATIONS.md#live-session-io). R27 adds [installation inventory and handoff](OPERATIONS.md#installation-ownership-and-handoff) with local formula evaluation only. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
+**0.11.0 · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24 adds duplicate advisories and R25 adds [opt-in session rotation](OPERATIONS.md#session-fairness). R26 adds read-only [session I/O](INTEGRATIONS.md#live-session-io). R27 adds [installation inventory and handoff](OPERATIONS.md#installation-ownership-and-handoff) with local formula evaluation only. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
 
 | Round | Operator question | Intended outcome |
 | --- | --- | --- |
@@ -10,6 +10,7 @@
 | [R25](#r25--optional-fairness-and-bounded-waiting) | Can one busy session monopolize the queue? | Optional fairness with a bound on overtaking |
 | [R26](#r26--attribute-io-by-session) | Which session is generating I/O? | Read and write deltas with explicit coverage |
 | [R27](#r27--homebrew-and-onboarding) | How do I install and upgrade once? | One installation owner and a guided Homebrew path |
+| [R28](#r28--detached-build-reservations) | Can a detached build wait on its own parent? | Reuse a verified grant or explain why the child cannot run |
 
 ## R22 · Capture provenance at enqueue
 
@@ -77,6 +78,14 @@ Evaluate a Homebrew formula alongside the existing release installer. Before off
 **Acceptance.** In temporary homes with simulated package managers, exercise clean install, repeated setup, both migration directions, interrupted upgrade, rollback and uninstall. Include paths with spaces, symlinks and two existing binaries. Require one effective executable, at most one service and one updater, unchanged queue identity and history, and zero writes to foreign files. Verify preview makes no changes. Publishing a formula requires a separate release decision.
 
 ---
+
+## R28 · Detached build reservations
+
+Follow [the Playwright and Vite runbook](OPERATIONS.md#playwright-and-a-detached-vite-build)
+when the web server starts in a new session. Check live ancestry before
+queueing, persist verified extra groups before reuse and reject oversized
+children with both sizes. Keep independent submissions eligible for normal
+scheduling. An uncertain group blocks release and recovery.
 
 # Implementation ledger
 
@@ -335,3 +344,17 @@ Independent Linux QA found that the onboarding fixture inherited umask 0002 and 
 Independent Linux QA passed 41 checks under 0077, including two jobs in one I/O session and real downgrade. Under 0002 the separate offline rollback fixture created writable installation parents and correctly hit the ownership guard first. It now creates and verifies all four directories at 0700. A single queued Apple Silicon run passed the I/O, formula, onboarding and rollback scripts under both masks, including both simulated and real 0.10 targets. CI repeats the four scripts with both masks in subshells using the simulated prior target.
 
 Independent QA passed 41 controls on each platform with the corrected fixtures. Ubuntu CI then exceeded the setup PTY's 2.5-second manager polling window. The log did not establish the underlying delay. The fixture now checks for zero manager calls before consent, drains the PTY while waiting up to 30 seconds for an actual simulated start command and reports child exit, manager trace and PTY tail on failure. The separate integration confirmation and nested reservation checks remain. Setup passed in debug with both masks locally, followed by the update suite. The update harness has a separate 25-second command timeout and no equivalent manager polling loop.
+
+## R28 evidence · detached groups
+
+The serial fixture in `scripts/test_detached.py` reproduced a second ticket
+and a timeout with 0.11.0 on macOS arm64 and Linux x86_64. With the candidate,
+the same real shim and synthetic pnpm rejected a 50 MiB build under 30 MiB
+before queueing. Under 50 MiB it ran exactly once with one outer ticket.
+These scaled tests exercise scheduling, not browser resource sizing.
+
+One initial independent-submission test timed out. Ancestry walks now stop
+at processes older than the leader. The duplicate scenario and complete
+Rust suite then passed on macOS (591 unit and 52 integration tests), including
+a simulated restart with a live detached group. Clippy passed with warnings
+denied. No installed policy or binary was changed.

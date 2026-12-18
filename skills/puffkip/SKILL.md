@@ -21,6 +21,8 @@ For Antigravity CLI with Standard shims, launch a new agent using `puffkip agent
 
 ## Build adapters
 
+When Playwright builds Vite in its web server command, budget the outer run for the whole tree. Check the Vite plan first. If a nested request exceeds its parent, prebuild separately and serve that output, or size the next outer run from measured combined usage. Extra slots cannot resolve a parent waiting for its own child.
+
 Use `puffkip plan -- pnpm exec tsc -b` before a TypeScript build. Recognized work includes pnpm typecheck, build and run build, known Node compiler entries, tsc, vite build, vitest run and Docker Compose build or up --build. Leave watchers and servers outside the queue. Treat Compose builds as external. Do not start them inside another grant.
 
 For explicitly requested session adapters on macOS Bash 3.2, source a private file and verify the function.

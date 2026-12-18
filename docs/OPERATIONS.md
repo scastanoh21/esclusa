@@ -411,6 +411,32 @@ Lowering the limit holds new grants until active reservations drop below the new
 * If only memory blocks the oldest job, the daemon considers the next eight queued requests in order. A fitting request up to 256 MiB may pass. Each skipped job can be passed at most twice, even if a different job later becomes the head. Set either backfill limit to zero to disable memory backfill. Keep session rotation off for strict FIFO among eligible requests. The permitted ranges are 0–1024 MiB and 0–8 passes. A protected job still needs enough free memory to run.
 * `plan` previews a new tail request. `why ID` evaluates an existing ticket. JSON evidence includes capacity, credit, CPU closure, unresolved work and passes. The dashboard shows blockers in the selected job details. Older clients see the existing pressure and capacity reasons. Profile calibration remains advisory. Drain, stale measurements, memory pressure and uncertain jobs block new grants in both modes.
 
+## Playwright and a detached Vite build
+
+Playwright can start its web server in a separate process group. If the
+server runs `pnpm exec vite build --mode e2e` through a Puffkip shim, the
+daemon checks its live ancestry before issuing a ticket. A verified child
+that fits reuses the outer reservation. The outer job must cover the peak
+of the **whole tree**, including browsers and workers that overlap the build.
+
+Check `puffkip plan -- pnpm exec vite build --mode e2e` first. For example,
+a 3 GiB Playwright reservation cannot cover a 5 GiB Vite request. The
+child now fails immediately with both sizes and the outer ticket. Either
+size the outer run from measured combined usage or build in a separate
+step and configure Playwright to serve the prebuilt files without rebuilding.
+Increasing the number of slots cannot fix this dependency.
+
+The daemon verifies up to 64 parent links and records up to 64 extra groups
+per launch. A live or unverifiable recorded group prevents normal release
+and recovery. Inspect uncertain tickets before attempting recovery.
+Signals still target the original group. Processes that detach and lose
+all verifiable ancestry before submission may not be recognized.
+
+Run `python3 scripts/test_detached.py target/debug/puffkip` with a candidate
+binary. The disposable fixture uses a real shim, a fake pnpm and a new
+session with scaled reservations. Pass an old binary and `--baseline` to
+reproduce the previous timeout.
+
 ## Session fairness
 
 The default order remains FIFO with the usual adaptive memory backfill when enabled. Session rotation is optional and works even with one slot. Use the same state directory as the daemon.

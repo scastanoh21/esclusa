@@ -6,6 +6,7 @@
 //! libproc `proc_pidinfo(PROC_PIDTBSDINFO)` and the `kern.bootsessionuuid` sysctl. No
 //! shell commands are executed.
 
+use std::collections::BTreeSet;
 use std::io;
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,15 @@ pub fn inspect(pid: u32) -> io::Result<Option<Identity>> {
 /// chain. A reused leader PID is excluded.
 pub fn member(leader: &Identity, candidate: u32) -> io::Result<bool> {
     member_with(&SystemProbe, leader, candidate)
+}
+
+/// Verify that `candidate` is a live strict descendant of the live leader.
+/// Ancestry is followed through parent links across session and process-group
+/// boundaries within a bounded chain. Every inspected process must share the
+/// leader's boot identity, preserve start-token order, and still describe the
+/// same live identity with the same parent when the chain is reinspected.
+pub fn descendant(leader: &Identity, candidate: u32) -> io::Result<bool> {
+    descendant_with(&SystemProbe, leader, candidate)
 }
 
 /// Report whether any process in the leader's dedicated process group is
@@ -168,6 +178,73 @@ fn member_with<P: Probe>(probe: &P, leader: &Identity, candidate: u32) -> io::Re
         current = next;
         steps += 1;
     }
+}
+
+fn descendant_with<P: Probe>(probe: &P, leader: &Identity, candidate: u32) -> io::Result<bool> {
+    if candidate == 0 {
+        return Ok(false);
+    }
+
+    let Some(live_leader) = inspect_with(probe, leader.pid)? else {
+        return Ok(false);
+    };
+    if !same_process(&live_leader, leader) || candidate == leader.pid {
+        return Ok(false);
+    }
+
+    let Some(start) = inspect_with(probe, candidate)? else {
+        return Ok(false);
+    };
+    if start.boot != leader.boot || start.started < leader.started {
+        return Ok(false);
+    }
+
+    let mut chain = vec![start];
+    let mut visited = BTreeSet::new();
+    visited.insert(candidate);
+    let mut steps = 0usize;
+    loop {
+        let current = chain.last().expect("descendant chain is non-empty");
+        if current.pid == leader.pid {
+            if !same_process(current, leader) {
+                return Ok(false);
+            }
+            break;
+        }
+        if steps >= MAX_ANCESTRY_DEPTH {
+            return Ok(false);
+        }
+        let parent = current.parent;
+        if parent == 0 || parent == current.pid || !visited.insert(parent) {
+            return Ok(false);
+        }
+        let Some(next) = inspect_with(probe, parent)? else {
+            return Ok(false);
+        };
+        // An older ancestor rules out this branch. Avoid walking unrelated
+        // submissions into system processes we may not be allowed to read.
+        if next.boot != leader.boot
+            || next.started > current.started
+            || next.started < leader.started
+        {
+            return Ok(false);
+        }
+        chain.push(next);
+        steps += 1;
+    }
+
+    // Reinspect every link after the walk so a process that exited and was
+    // replaced, reparented, or became unreadable during traversal cannot
+    // produce a stale true result.
+    for recorded in &chain {
+        let Some(again) = inspect_with(probe, recorded.pid)? else {
+            return Ok(false);
+        };
+        if recorded != &again {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn group_alive_with<P: Probe>(probe: &P, leader: &Identity) -> io::Result<bool> {
@@ -895,6 +972,216 @@ mod tests {
 
         probe.insert(identity(2_000, 300, 1, 1));
         assert!(member_with(&probe, &leader, 2_000).unwrap());
+    }
+
+    #[test]
+    fn descendant_accepts_live_ancestry_across_session_and_group_boundaries() {
+        let leader = identity(100, 1_000, 100, 1);
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(leader.clone());
+        probe.insert(identity(101, 1_010, 500, 100));
+        probe.insert(identity(102, 1_020, 600, 101));
+        probe.insert(identity(103, 1_030, 100, 102));
+
+        assert!(descendant_with(&probe, &leader, 101).unwrap());
+        assert!(descendant_with(&probe, &leader, 102).unwrap());
+        assert!(descendant_with(&probe, &leader, 103).unwrap());
+        assert!(!descendant_with(&probe, &leader, 100).unwrap());
+        assert!(!descendant_with(&probe, &leader, 0).unwrap());
+        assert!(!descendant_with(&probe, &leader, 999).unwrap());
+    }
+
+    #[test]
+    fn descendant_rejects_unrelated_processes_and_invalid_leaders() {
+        let leader = identity(100, 1_000, 100, 1);
+        let child = identity(101, 1_010, 500, 100);
+
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(leader.clone());
+        probe.insert(identity(104, 1_010, 100, 1));
+        probe.insert(identity(105, 1_020, 100, 104));
+        probe.insert(identity(106, 1_030, 500, 1));
+        probe.insert(identity(107, 1_040, 500, 0));
+        assert!(!descendant_with(&probe, &leader, 104).unwrap());
+        assert!(!descendant_with(&probe, &leader, 105).unwrap());
+        assert!(!descendant_with(&probe, &leader, 106).unwrap());
+        assert!(!descendant_with(&probe, &leader, 107).unwrap());
+
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(child.clone());
+        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(identity(100, 2_000, 100, 1));
+        probe.insert(child.clone());
+        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+
+        let mut probe = FixtureProbe::new("linux:other-boot");
+        probe.insert(Identity {
+            boot: "linux:other-boot".to_string(),
+            ..leader.clone()
+        });
+        probe.insert(Identity {
+            boot: "linux:other-boot".to_string(),
+            ..child.clone()
+        });
+        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(leader.clone());
+        probe.insert(Identity {
+            boot: "linux:other-boot".to_string(),
+            ..child
+        });
+        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+    }
+
+    #[test]
+    fn descendant_rejects_inconsistent_boot_and_start_tokens() {
+        let leader = identity(100, 1_000, 100, 1);
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(leader.clone());
+        probe.insert(identity(101, 999, 500, 100));
+        probe.insert(identity(102, 1_100, 500, 100));
+        probe.insert(identity(103, 1_050, 600, 102));
+        probe.insert(identity(104, 1_000, 500, 100));
+        let mut other_boot = identity(105, 1_010, 500, 100);
+        other_boot.boot = "linux:other-boot".to_string();
+        probe.insert(other_boot);
+        probe.insert(identity(106, 1_020, 600, 105));
+
+        assert!(!descendant_with(&probe, &leader, 101).unwrap());
+        assert!(!descendant_with(&probe, &leader, 103).unwrap());
+        assert!(descendant_with(&probe, &leader, 104).unwrap());
+        assert!(!descendant_with(&probe, &leader, 106).unwrap());
+    }
+
+    #[test]
+    fn descendant_bounds_ancestry_and_rejects_cycles() {
+        let leader = identity(1, 100, 1, 0);
+        let max = MAX_ANCESTRY_DEPTH as u32;
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(leader.clone());
+        for depth in 1..=max {
+            let pid = 1_000 + depth;
+            let parent = if depth == 1 { 1 } else { pid - 1 };
+            probe.insert(identity(pid, 200 + u64::from(depth), 2_000 + depth, parent));
+        }
+        assert!(descendant_with(&probe, &leader, 1_000 + max).unwrap());
+        let deepest = 1_000 + max;
+        probe.insert(identity(deepest + 1, 900, 9_000, deepest));
+        assert!(!descendant_with(&probe, &leader, deepest + 1).unwrap());
+
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(leader);
+        probe.insert(identity(201, 201, 500, 202));
+        probe.insert(identity(202, 202, 600, 201));
+        probe.insert(identity(203, 203, 700, 203));
+        assert!(!descendant_with(&probe, &identity(1, 100, 1, 0), 201).unwrap());
+        assert!(!descendant_with(&probe, &identity(1, 100, 1, 0), 203).unwrap());
+    }
+
+    #[derive(Default)]
+    struct ScriptedProbe {
+        processes: BTreeMap<u32, Identity>,
+        calls: std::cell::RefCell<BTreeMap<u32, usize>>,
+        overrides: BTreeMap<(u32, usize), Option<Identity>>,
+        failures: BTreeMap<(u32, usize), io::ErrorKind>,
+    }
+
+    impl ScriptedProbe {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn insert(&mut self, identity: Identity) {
+            self.processes.insert(identity.pid, identity);
+        }
+
+        fn replace_on(&mut self, pid: u32, call: usize, replacement: Option<Identity>) {
+            self.overrides.insert((pid, call), replacement);
+        }
+
+        fn fail_on(&mut self, pid: u32, call: usize, kind: io::ErrorKind) {
+            self.failures.insert((pid, call), kind);
+        }
+    }
+
+    impl Probe for ScriptedProbe {
+        fn boot_id(&self) -> io::Result<String> {
+            Ok(BOOT.to_string())
+        }
+
+        fn inspect(&self, pid: u32) -> io::Result<Option<Identity>> {
+            let call = {
+                let mut calls = self.calls.borrow_mut();
+                let count = calls.entry(pid).or_insert(0);
+                *count += 1;
+                *count
+            };
+            if let Some(kind) = self.failures.get(&(pid, call)) {
+                return Err(io::Error::from(*kind));
+            }
+            if let Some(replacement) = self.overrides.get(&(pid, call)) {
+                return Ok(replacement.clone());
+            }
+            Ok(self.processes.get(&pid).cloned())
+        }
+
+        fn pids(&self, _: u32) -> io::Result<Vec<u32>> {
+            Ok(self.processes.keys().copied().collect())
+        }
+    }
+
+    fn descendant_chain_probe() -> ScriptedProbe {
+        let mut probe = ScriptedProbe::new();
+        probe.insert(identity(100, 1_000, 100, 1));
+        probe.insert(identity(101, 1_010, 500, 100));
+        probe.insert(identity(102, 1_020, 600, 101));
+        probe
+    }
+
+    #[test]
+    fn descendant_rejects_unstable_reinspection_for_races_and_errors() {
+        let leader = identity(100, 1_000, 100, 1);
+
+        let mut probe = descendant_chain_probe();
+        probe.replace_on(102, 2, Some(identity(102, 2_000, 600, 101)));
+        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+
+        let mut probe = descendant_chain_probe();
+        probe.replace_on(102, 2, Some(identity(102, 1_020, 600, 1)));
+        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+
+        let mut probe = descendant_chain_probe();
+        probe.replace_on(101, 2, Some(identity(101, 1_010, 500, 1)));
+        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+
+        let mut probe = descendant_chain_probe();
+        probe.replace_on(102, 2, None);
+        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+
+        let mut probe = descendant_chain_probe();
+        probe.replace_on(100, 3, Some(identity(100, 2_000, 100, 1)));
+        assert!(!descendant_with(&probe, &leader, 102).unwrap());
+
+        let mut probe = descendant_chain_probe();
+        probe.fail_on(101, 2, io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            descendant_with(&probe, &leader, 102).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let mut probe = FixtureProbe::new(BOOT);
+        probe.insert(leader.clone());
+        probe.insert(identity(101, 1_010, 500, 100));
+        probe
+            .inspect_errors
+            .insert(101, io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            descendant_with(&probe, &leader, 101).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

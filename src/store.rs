@@ -9,10 +9,20 @@ use std::collections::BTreeMap;
 #[derive(Serialize, Deserialize)]
 pub struct Launch {
     pub leader: crate::identity::Identity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_groups: Vec<crate::identity::Identity>,
     pub external: bool,
     pub scoped: bool,
     pub main_exit: Option<i32>,
     pub oom: Option<bool>,
+}
+
+impl Launch {
+    pub fn stopped(&self) -> bool {
+        std::iter::once(&self.leader)
+            .chain(&self.child_groups)
+            .all(|leader| matches!(crate::identity::group_alive(leader), Ok(false)))
+    }
 }
 use std::{
     fs::{self, File},
@@ -143,13 +153,7 @@ impl State {
                                 main_exit: Some(code),
                                 ..
                             },
-                        ) if !launch.external
-                            && !launch.scoped
-                            && matches!(
-                                crate::identity::group_alive(&launch.leader),
-                                Ok(false)
-                            ) =>
-                        {
+                        ) if !launch.external && !launch.scoped && launch.stopped() => {
                             Phase::Finished(*code)
                         }
                         _ => Phase::Uncertain,

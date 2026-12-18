@@ -222,13 +222,20 @@ impl Queue {
                     .filter(|job| matches!(job.phase, Phase::Running | Phase::Uncertain))
                     .find_map(|parent| {
                         let launch = self.state.launches.get(&parent.ticket)?;
-                        nested_membership(&launch.leader,peer).map(|verified|(parent,verified))
+                        nested_membership(launch,peer).map(|verified|(parent,verified))
                     })
                 {
-                    if parent.phase != Phase::Running || bytes > parent.bytes || !membership {
+                    if parent.phase != Phase::Running || matches!(membership, Nested::Unverified) {
                         Reply::Error("incompatible or unverifiable nested reservation".into())
+                    } else if bytes > parent.bytes {
+                        Reply::Error(format!("nested reservation needs {} MiB but parent ticket {} reserves {} MiB. Reserve enough for the entire tree on the outer run or build separately before starting it.", bytes.div_ceil(1 << 20), parent.ticket, parent.bytes.div_ceil(1 << 20)))
                     } else {
                         let parent=parent.clone();
+                        if let Nested::NewGroup(group) = membership {
+                            let launch = self.state.launches.get_mut(&parent.ticket).expect("matched launch");
+                            launch.child_groups.push(group);
+                            self.state.save()?;
+                        }
                         self.state.consume_nested(id,parent.ticket)?;
                         Reply::Reuse {
                             parent,
@@ -294,7 +301,7 @@ impl Queue {
                         job.id == id && job.ticket == ticket && job.phase == Phase::Uncertain
                     })
                     && self.state.launches.get(&ticket).is_none_or(|launch| {
-                        matches!(identity::group_alive(&launch.leader), Ok(false))
+                        launch.stopped()
                     })
                 {
                     self.state.recovered.push(ticket);
@@ -561,6 +568,7 @@ impl Queue {
                             *ticket,
                             Launch {
                                 leader,
+                                child_groups: Vec::new(),
                                 external: *external,
                                 scoped: *scoped,
                                 main_exit: None,
@@ -603,10 +611,11 @@ impl Queue {
                 if let Some(Request::Finish { id, ticket, code }) = finish
                     && id == job.id
                     && ticket == job.ticket
-                    && self.state.launches.get(&ticket).is_none_or(|launch| {
-                        launch.main_exit == Some(code)
-                            && matches!(identity::group_alive(&launch.leader), Ok(false))
-                    })
+                    && self
+                        .state
+                        .launches
+                        .get(&ticket)
+                        .is_none_or(|launch| launch.main_exit == Some(code) && launch.stopped())
                 {
                     let phase = if self.state.launches.get(&ticket).is_some_and(|l| l.external)
                         && code != 0
@@ -741,14 +750,50 @@ impl Queue {
     }
 }
 
-// An orphaned descendant cannot prove its ancestry after the leader exits.
-// Reject it immediately to avoid waiting on the group it is keeping alive.
-fn nested_membership(leader: &identity::Identity, peer: u32) -> Option<bool> {
-    match identity::inspect(peer) {
-        Ok(Some(p)) if p.group != leader.group || p.boot != leader.boot => None,
-        Ok(Some(_)) => Some(identity::member(leader, peer).unwrap_or(false)),
-        _ => Some(false),
+enum Nested {
+    Unverified,
+    KnownGroup,
+    NewGroup(identity::Identity),
+}
+
+// None means independent work. A group match without a live chain is
+// insufficient for reuse, including when a group leader has exited.
+fn nested_membership(launch: &Launch, peer: u32) -> Option<Nested> {
+    use Nested::*;
+    let leader = &launch.leader;
+    let Ok(Some(p)) = identity::inspect(peer) else {
+        return Some(Unverified);
+    };
+    if p.group == leader.group {
+        return Some(match identity::member(leader, peer) {
+            Ok(true) => KnownGroup,
+            _ => Unverified,
+        });
     }
+    // Playwright may start its web server in a fresh session. Never grant
+    // on a group number alone, or put a child behind its waiting parent.
+    let known = launch.child_groups.iter().find(|g| g.group == p.group);
+    match identity::descendant(leader, peer) {
+        Ok(false) if known.is_none() => return None,
+        Ok(true) => (),
+        _ => return Some(Unverified),
+    }
+    let Ok(Some(group)) = identity::inspect(p.group) else {
+        return Some(Unverified);
+    };
+    if group.group != p.group
+        || !matches!(identity::descendant(leader, group.pid), Ok(true))
+        || !matches!(identity::member(&group, peer), Ok(true))
+        || !matches!(identity::inspect(peer), Ok(Some(now)) if now == p)
+    {
+        return Some(Unverified);
+    }
+    Some(match known {
+        Some(old) if identity::same_process(old, &group) => KnownGroup,
+        Some(_) => Unverified,
+        None if launch.child_groups.len() >= 64 => Unverified,
+        None => NewGroup(group),
+    })
 }
 
 pub fn serve(dir: &Path, monitor: impl Sampler, margin: u64, stop: &AtomicBool) -> io::Result<()> {

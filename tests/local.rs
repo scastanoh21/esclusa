@@ -708,6 +708,105 @@ fn nested_membership_reuses_parent_and_rejects_upgrades() {
 }
 
 #[test]
+fn escaped_session_vite_child_fails_oversized_and_reuses_same_size_once() {
+    // Simulate Playwright's detached web server in a serial queue. A second
+    // grant would deadlock. Bound the wait and reap the child on regressions.
+    let h = Host::new();
+    let script = r#"
+import subprocess, sys
+try:
+    result = subprocess.run(sys.argv[1:], start_new_session=True, timeout=8)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+sys.exit(result.returncode)
+"#;
+    let run = |outer, size, child| {
+        h.cli(&[
+            "run",
+            "--id",
+            outer,
+            "--mib",
+            size,
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            script,
+            env!("CARGO_BIN_EXE_puffkip"),
+            "run",
+            "--id",
+            child,
+            "--mib",
+            "5",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo vite >> payload",
+        ])
+    };
+    let payload = h.dir.path().join("payload");
+    let small = run("small", "3", "oversized");
+    let error = String::from_utf8_lossy(&small.stderr);
+    assert!(
+        error.contains("nested") && error.contains("5 MiB") && error.contains("3 MiB"),
+        "{small:?}"
+    );
+    assert!(!small.status.success() && !payload.exists());
+    let ok = run("sized", "5", "compatible");
+    assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(std::fs::read(payload).unwrap(), b"vite\n");
+    let state: serde_json::Value = serde_json::from_slice(&snapshot(h.dir.path())).unwrap();
+    assert_eq!(state["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(state["nested"], serde_json::json!({"compatible":2}));
+    assert_eq!(
+        state["launches"]["2"]["child_groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn restart_and_recovery_require_detached_groups_to_stop() {
+    use std::{os::unix::process::CommandExt, process::Stdio};
+    let mut h = Host::new();
+    let done = h.cli(&["run", "--id", "outer", "--mib", "5", "--", "/usr/bin/true"]);
+    assert!(done.status.success(), "{done:?}");
+    let mut child = Command::new("/bin/cat")
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let group = puffkip::identity::inspect(child.id()).unwrap().unwrap();
+    // Simulate a crash after the main exit was recorded, before Finish.
+    h.restart_with(|dir| {
+        let db = rusqlite::Connection::open(dir.join("puffkip.db")).unwrap();
+        let groups = serde_json::to_string(&[group]).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE jobs SET phase='running',data=json_set(data,'$.phase','Running'),
+             launch=json_set(launch,'$.child_groups',json(?)) WHERE ticket=1",
+                [groups],
+            )
+            .unwrap(),
+            1
+        );
+    });
+    let recover = || {
+        h.call(Request::Recover {
+            id: "outer".into(),
+            ticket: 1,
+            verified_stopped: true,
+        })
+        .result
+    };
+    assert!(matches!(recover(), Reply::Error(_)));
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert!(matches!(recover(), Reply::Ok));
+}
+
+#[test]
 fn descendants_hold_reservation_and_completed_id_does_not_repeat() {
     let h = Host::new();
     let args = [
