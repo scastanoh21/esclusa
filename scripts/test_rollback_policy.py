@@ -12,9 +12,11 @@ from test_origin import CLI, OLD, daemon
 def test(home):
     env = dict(PATH="/usr/bin:/bin", HOME=str(home), PUFFKIP_NO_PROCESS_SCAN="1")
     entry = home / ".local/bin/puffkip"
-    entry.parent.mkdir(parents=True)
     root = home / ".local/opt/puffkip"
-    root.mkdir(parents=True)
+    # The installer owns every component, including intermediate parents.
+    for directory in (home / ".local", entry.parent, root.parent, root):
+        directory.mkdir(mode=0o700)
+        assert directory.stat().st_mode & 0o777 == 0o700
     previous = root / "previous"
     for src, version, link in [(CLI, "0.11.0", entry), (OLD, "0.10.0", previous)]:
         digest = hashlib.sha256(src.read_bytes()).hexdigest()

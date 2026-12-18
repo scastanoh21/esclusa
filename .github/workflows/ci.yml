@@ -36,10 +36,15 @@ jobs:
           python3 scripts/test_updates.py
           python3 scripts/test_shims.py
           python3 scripts/package.py
-          python3 -B scripts/test_io.py target/release/puffkip
-          python3 -B scripts/test_formula.py
-          python3 -B scripts/test_onboard.py target/release/puffkip
-          python3 -B scripts/test_rollback_policy.py target/release/puffkip
+          for mask in 0002 0077; do
+            (
+              umask "$mask"
+              python3 -B scripts/test_io.py target/release/puffkip
+              python3 -B scripts/test_formula.py
+              python3 -B scripts/test_onboard.py target/release/puffkip
+              python3 -B scripts/test_rollback_policy.py target/release/puffkip
+            )
+          done
           python3 scripts/test_install.py
           python3 scripts/test_release.py
           python3 scripts/test_maintenance.py
