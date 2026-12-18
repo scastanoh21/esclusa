@@ -1609,3 +1609,31 @@ fn settings_compare_disk_rollback_learning_and_validate_reload() {
     assert_eq!(after.values.learning, v.learning);
     assert_eq!(after.values.prevention, v.prevention);
 }
+
+#[test]
+fn grouped_live_queue_separates_reservation_from_requests_and_reports_drain() {
+    let host = Host::new();
+    let mut active = host.submit(1);
+    grant(&mut active, 1);
+    let waiting = [host.submit(2), host.submit(3)];
+    let status = || {
+        let r = host.cli(&["status", "--group-by", "session", "--json"]);
+        assert!(r.status.success(), "{r:?}");
+        serde_json::from_slice::<serde_json::Value>(&r.stdout).unwrap()
+    };
+    let result = status();
+    assert_eq!(result["total"], 3);
+    let group = &result["groups"][0];
+    assert_eq!(group["key"], "unknown");
+    assert_eq!(group["queued"], 2);
+    assert_eq!(group["running"], 1);
+    assert_eq!(group["reserved_bytes"], 1 << 20);
+    assert!(group["rss_bytes"].is_null());
+    assert_eq!(result["jobs"][1]["reason"], "Concurrency limit reached");
+    assert!(matches!(host.call(Request::Drain).result, Reply::Ok));
+    for job in &status()["jobs"].as_array().unwrap()[1..] {
+        assert_eq!(job["reason"], "Queue draining");
+    }
+    drop(waiting);
+    finish(&mut active, 1);
+}

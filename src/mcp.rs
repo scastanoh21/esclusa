@@ -14,6 +14,10 @@ const SERVER_NAME: &str = crate::brand::SLUG;
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_EVENTS_LIMIT: u16 = 20;
+const DEFAULT_STATUS_GROUP_BY: &str = "session";
+const DEFAULT_STATUS_LIMIT: u16 = 12;
+const STATUS_GROUP_BY: [&str; 4] = ["agent", "session", "project", "worktree"];
+const STATUS_AGENTS: [&str; 5] = ["claude", "codex", "opencode", "pi", "agy"];
 
 const PARSE_ERROR: (i64, &str) = (-32700, "Parse error");
 const INVALID_REQUEST: (i64, &str) = (-32600, "Invalid Request");
@@ -251,7 +255,48 @@ fn tool_definitions() -> Vec<Value> {
             "description": "Read redacted host status, jobs, prevention and external build guidance.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "host": host_schema() },
+                "properties": {
+                    "host": host_schema(),
+                    "group_by": {
+                        "type": "string",
+                        "enum": STATUS_GROUP_BY,
+                        "default": DEFAULT_STATUS_GROUP_BY,
+                        "description": "Group jobs by an attribution field."
+                    },
+                    "agent": {
+                        "type": "string",
+                        "enum": STATUS_AGENTS,
+                        "description": "Restrict grouped status to a known agent category."
+                    },
+                    "session": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$",
+                        "description": "Opaque lowercase hexadecimal session reference."
+                    },
+                    "project": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$",
+                        "description": "Opaque lowercase hexadecimal project reference."
+                    },
+                    "worktree": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$",
+                        "description": "Opaque lowercase hexadecimal worktree reference."
+                    },
+                    "after": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Last seen ticket; omit or use 0 to start."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 12,
+                        "default": DEFAULT_STATUS_LIMIT,
+                        "description": "Maximum number of jobs in the page."
+                    }
+                },
                 "required": ["host"],
                 "additionalProperties": false
             },
@@ -347,6 +392,7 @@ where
     };
     let request = parse_tool_arguments(name, &arguments, host)?;
     let is_events = matches!(request, Query::Events { .. });
+    let is_grouped = matches!(request, Query::Grouped { .. });
     let result = match query(request) {
         Ok(result) => result,
         Err(e) if is_events && e.kind() == io::ErrorKind::InvalidInput => {
@@ -354,7 +400,7 @@ where
         }
         Err(_) => return Err(INTERNAL_ERROR),
     };
-    let result = validate_result(result, host, is_events)?;
+    let result = validate_result(result, host, is_events, is_grouped)?;
     let text = serde_json::to_string(&result).map_err(|_| INTERNAL_ERROR)?;
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
@@ -384,8 +430,62 @@ fn parse_tool_arguments(
     }
     match name {
         "status" => {
-            require_known_keys(arguments, &["host"])?;
-            Ok(Query::Status)
+            require_known_keys(
+                arguments,
+                &[
+                    "host", "group_by", "agent", "session", "project", "worktree", "after", "limit",
+                ],
+            )?;
+            if arguments.len() == 1 {
+                return Ok(Query::Status);
+            }
+            let group_by = match arguments.get("group_by") {
+                None => DEFAULT_STATUS_GROUP_BY.to_owned(),
+                Some(Value::String(value)) if STATUS_GROUP_BY.contains(&value.as_str()) => {
+                    value.clone()
+                }
+                Some(_) => return Err(INVALID_PARAMS),
+            };
+            let agent = match arguments.get("agent") {
+                None => None,
+                Some(Value::String(value)) if STATUS_AGENTS.contains(&value.as_str()) => {
+                    Some(value.clone())
+                }
+                Some(_) => return Err(INVALID_PARAMS),
+            };
+            let digest = |key: &str| -> Result<Option<String>, (i64, &'static str)> {
+                match arguments.get(key) {
+                    None => Ok(None),
+                    Some(Value::String(value)) if valid_digest(value) => Ok(Some(value.clone())),
+                    Some(_) => Err(INVALID_PARAMS),
+                }
+            };
+            let session = digest("session")?;
+            let project = digest("project")?;
+            let worktree = digest("worktree")?;
+            let after = match arguments.get("after") {
+                None => 0,
+                Some(value) => value.as_u64().ok_or(INVALID_PARAMS)?,
+            };
+            let limit = match arguments.get("limit") {
+                None => DEFAULT_STATUS_LIMIT,
+                Some(value) => {
+                    let value = value.as_u64().ok_or(INVALID_PARAMS)?;
+                    if !(1..=u64::from(DEFAULT_STATUS_LIMIT)).contains(&value) {
+                        return Err(INVALID_PARAMS);
+                    }
+                    u16::try_from(value).map_err(|_| INVALID_PARAMS)?
+                }
+            };
+            Ok(Query::Grouped {
+                group_by,
+                agent,
+                session,
+                project,
+                worktree,
+                after,
+                limit,
+            })
         }
         "plan" => {
             require_known_keys(arguments, &["host", "profile"])?;
@@ -431,10 +531,18 @@ fn parse_tool_arguments(
     }
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn validate_result(
     result: Value,
     host: &str,
     is_events: bool,
+    is_grouped: bool,
 ) -> Result<Value, (i64, &'static str)> {
     let Some(object) = result.as_object() else {
         return Err(INTERNAL_ERROR);
@@ -442,6 +550,28 @@ fn validate_result(
     match object.get("host") {
         Some(Value::String(value)) if value.as_str() == host => {}
         _ => return Err(INTERNAL_ERROR),
+    }
+    if is_grouped {
+        let total = object
+            .get("total")
+            .and_then(Value::as_u64)
+            .ok_or(INTERNAL_ERROR)?;
+        let (Some(groups), Some(jobs), Some(observed), Some(next)) = (
+            object.get("groups"),
+            object.get("jobs"),
+            object.get("observed"),
+            object.get("next"),
+        ) else {
+            return Err(INTERNAL_ERROR);
+        };
+        return Ok(json!({
+            "host": host,
+            "total":total,
+            "groups": groups.clone(),
+            "jobs": jobs.clone(),
+            "observed": observed.clone(),
+            "next": next.clone()
+        }));
     }
     if !is_events {
         return Ok(result);
@@ -609,6 +739,29 @@ mod tests {
                 "next": after + 1,
                 "limit": limit
             }),
+            Query::Grouped {
+                group_by,
+                agent,
+                session,
+                project,
+                worktree,
+                after,
+                limit,
+            } => json!({
+                "host": HOST,
+                "groups": [{
+                    "key": group_by,
+                    "agent": agent,
+                    "session": session,
+                    "project": project,
+                    "worktree": worktree
+                }],
+                "jobs": [{ "ticket": after + 1, "phase": "Queued" }],
+                "observed": { "trees": [] },
+                "total": 42,
+                "next": after + 1,
+                "limit": limit
+            }),
         }
     }
 
@@ -669,6 +822,25 @@ mod tests {
                 .expect("required array");
             assert!(required.iter().any(|item| item == "host"));
         }
+        let status = &tools[0]["inputSchema"]["properties"];
+        assert_eq!(
+            status["group_by"]["enum"],
+            json!(["agent", "session", "project", "worktree"])
+        );
+        assert_eq!(status["group_by"]["default"], "session");
+        assert_eq!(
+            status["agent"]["enum"],
+            json!(["claude", "codex", "opencode", "pi", "agy"])
+        );
+        for key in ["session", "project", "worktree"] {
+            assert_eq!(status[key]["pattern"], "^[0-9a-f]{64}$");
+        }
+        assert_eq!(status["after"]["minimum"], 0);
+        assert_eq!(status["after"]["default"], 0);
+        assert_eq!(status["limit"]["minimum"], 1);
+        assert_eq!(status["limit"]["maximum"], 12);
+        assert_eq!(status["limit"]["default"], 12);
+        assert!(status.get("mine").is_none());
         assert_eq!(
             tools[1]["inputSchema"]["properties"]["profile"]["enum"],
             json!(["cargo", "rustc", "docker", "tsc", "vite", "vitest", "build"])
@@ -696,6 +868,254 @@ mod tests {
         assert_eq!(text["host"], HOST);
         assert_eq!(text["draining"], false);
         assert_eq!(text["jobs"][0]["id"], "J1");
+    }
+
+    #[test]
+    fn status_optional_filters_create_grouped_queries_with_defaults() {
+        let session = "a".repeat(64);
+        let project = "b".repeat(64);
+        let worktree = "c".repeat(64);
+        let lines = vec![
+            call(1, "status", json!({ "host": HOST, "group_by": "agent" })),
+            call(
+                2,
+                "status",
+                json!({
+                    "host": HOST,
+                    "group_by": "worktree",
+                    "agent": "claude",
+                    "session": session,
+                    "project": project,
+                    "worktree": worktree,
+                    "after": 7,
+                    "limit": 5
+                }),
+            ),
+            call(3, "status", json!({ "host": HOST, "agent": "agy" })),
+        ];
+        let (responses, seen) = exchange(&lines, HOST, |query| Ok(synthetic_result(query)));
+        assert_eq!(
+            seen,
+            vec![
+                Query::Grouped {
+                    group_by: "agent".to_owned(),
+                    agent: None,
+                    session: None,
+                    project: None,
+                    worktree: None,
+                    after: 0,
+                    limit: DEFAULT_STATUS_LIMIT,
+                },
+                Query::Grouped {
+                    group_by: "worktree".to_owned(),
+                    agent: Some("claude".to_owned()),
+                    session: Some(session.clone()),
+                    project: Some(project.clone()),
+                    worktree: Some(worktree),
+                    after: 7,
+                    limit: 5,
+                },
+                Query::Grouped {
+                    group_by: "session".to_owned(),
+                    agent: Some("agy".to_owned()),
+                    session: None,
+                    project: None,
+                    worktree: None,
+                    after: 0,
+                    limit: DEFAULT_STATUS_LIMIT,
+                },
+            ]
+        );
+        assert_eq!(responses.len(), 3);
+        for response in &responses {
+            let text = text_result(response);
+            assert_eq!(text["host"], HOST);
+            assert!(text.get("groups").is_some());
+            assert!(text.get("jobs").is_some());
+            assert!(text.get("observed").is_some());
+            assert!(text.get("next").is_some());
+            assert!(text.get("limit").is_none());
+        }
+        assert_eq!(text_result(&responses[1])["groups"][0]["key"], "worktree");
+    }
+
+    #[test]
+    fn status_filters_reject_invalid_values_and_mutations_before_callbacks() {
+        let digest_short = "a".repeat(63);
+        let digest_long = "a".repeat(65);
+        let digest_upper = "A".repeat(64);
+        let digest_nonhex = "g".repeat(64);
+        let bad = [
+            call(1, "status", json!({ "host": HOST, "group_by": "ticket" })),
+            call(2, "status", json!({ "host": HOST, "group_by": "Session" })),
+            call(3, "status", json!({ "host": HOST, "group_by": null })),
+            call(4, "status", json!({ "host": HOST, "agent": "gemini" })),
+            call(5, "status", json!({ "host": HOST, "agent": "Claude" })),
+            call(6, "status", json!({ "host": HOST, "agent": 1 })),
+            call(
+                7,
+                "status",
+                json!({ "host": HOST, "session": digest_short }),
+            ),
+            call(8, "status", json!({ "host": HOST, "session": digest_long })),
+            call(
+                9,
+                "status",
+                json!({ "host": HOST, "project": digest_upper }),
+            ),
+            call(
+                10,
+                "status",
+                json!({ "host": HOST, "worktree": digest_nonhex }),
+            ),
+            call(11, "status", json!({ "host": HOST, "session": 7 })),
+            call(12, "status", json!({ "host": HOST, "after": -1 })),
+            call(13, "status", json!({ "host": HOST, "after": 1.5 })),
+            call(14, "status", json!({ "host": HOST, "after": "1" })),
+            call(15, "status", json!({ "host": HOST, "limit": 0 })),
+            call(16, "status", json!({ "host": HOST, "limit": 13 })),
+            call(17, "status", json!({ "host": HOST, "limit": 2.5 })),
+            call(18, "status", json!({ "host": HOST, "limit": "3" })),
+            call(19, "status", json!({ "host": HOST, "mine": true })),
+            call(
+                20,
+                "status",
+                json!({ "host": HOST, "group_by": "session", "mine": false }),
+            ),
+            call(21, "status", json!({ "host": HOST, "command": "true" })),
+            call(22, "status", json!({ "host": HOST, "cancel": 1 })),
+            call(23, "status", json!({ "host": HOST, "drain": true })),
+            call(
+                24,
+                "status",
+                json!({ "host": HOST, "group_by": "agent", "extra": 1 }),
+            ),
+            call(
+                25,
+                "status",
+                json!({ "host": "host-other", "group_by": "agent" }),
+            ),
+        ];
+        let (responses, seen) = exchange(&bad, HOST, |query| Ok(synthetic_result(query)));
+        assert!(seen.is_empty());
+        assert_eq!(responses.len(), bad.len());
+        for response in &responses {
+            assert_eq!(error_code(response), -32602);
+            assert!(response.get("result").is_none());
+            let text = response.to_string();
+            assert!(!text.contains("command"));
+            assert!(!text.contains("cancel"));
+            assert!(!text.contains("drain"));
+        }
+
+        let bounds = vec![
+            call(1, "status", json!({ "host": HOST, "limit": 1 })),
+            call(
+                2,
+                "status",
+                json!({
+                    "host": HOST,
+                    "group_by": "project",
+                    "agent": "pi",
+                    "project": "d".repeat(64),
+                    "after": 0,
+                    "limit": 12
+                }),
+            ),
+            call(3, "status", json!({ "host": HOST, "group_by": "session" })),
+        ];
+        let (responses, seen) = exchange(&bounds, HOST, |query| Ok(synthetic_result(query)));
+        assert_eq!(
+            seen,
+            vec![
+                Query::Grouped {
+                    group_by: "session".to_owned(),
+                    agent: None,
+                    session: None,
+                    project: None,
+                    worktree: None,
+                    after: 0,
+                    limit: 1,
+                },
+                Query::Grouped {
+                    group_by: "project".to_owned(),
+                    agent: Some("pi".to_owned()),
+                    session: None,
+                    project: Some("d".repeat(64)),
+                    worktree: None,
+                    after: 0,
+                    limit: 12,
+                },
+                Query::Grouped {
+                    group_by: "session".to_owned(),
+                    agent: None,
+                    session: None,
+                    project: None,
+                    worktree: None,
+                    after: 0,
+                    limit: 12,
+                },
+            ]
+        );
+        assert_eq!(responses.len(), 3);
+    }
+
+    #[test]
+    fn callback_grouped_results_are_host_pinned_and_allowlisted() {
+        let lines = vec![
+            call(1, "status", json!({ "host": HOST, "group_by": "session" })),
+            call(2, "status", json!({ "host": HOST, "group_by": "agent" })),
+            call(3, "status", json!({ "host": HOST, "group_by": "project" })),
+            call(4, "status", json!({ "host": HOST, "group_by": "worktree" })),
+            call(5, "status", json!({ "host": HOST, "group_by": "agent" })),
+            call(6, "status", json!({ "host": HOST, "group_by": "agent" })),
+        ];
+        let mut call_count = 0;
+        let (responses, _) = exchange(&lines, HOST, |_| {
+            call_count += 1;
+            match call_count {
+                1 => Ok(json!({
+                    "host": HOST,
+                    "groups": [{ "key": "opaque", "queued": 1, "running": 2 }],
+                    "jobs": [{ "ticket": 1, "phase": "Queued" }],
+                    "observed": { "trees": [{ "partial": true }] },
+                    "total": 3,
+                    "next": 1,
+                    "argv": [SECRET],
+                    "command": SECRET
+                })),
+                2 => Ok(json!({
+                    "host": "host-other",
+                    "groups": [],
+                    "jobs": [],
+                    "observed": {},
+                    "next": 0
+                })),
+                3 => Ok(json!({ "host": HOST, "jobs": [], "observed": {}, "next": 0 })),
+                4 => Ok(json!({ "host": HOST, "groups": [], "observed": {}, "next": 0 })),
+                5 => Ok(json!({ "host": HOST, "groups": [], "jobs": [], "next": 0 })),
+                _ => Ok(json!({ "host": HOST, "groups": [], "jobs": [], "observed": {} })),
+            }
+        });
+        assert_eq!(responses.len(), 6);
+        let first = text_result(&responses[0]);
+        assert_eq!(first["host"], HOST);
+        assert_eq!(
+            first["groups"],
+            json!([{ "key": "opaque", "queued": 1, "running": 2 }])
+        );
+        assert_eq!(first["jobs"], json!([{ "ticket": 1, "phase": "Queued" }]));
+        assert_eq!(first["observed"], json!({ "trees": [{ "partial": true }] }));
+        assert_eq!(first["next"], 1);
+        assert_eq!(first["total"], 3);
+        assert_eq!(first.as_object().expect("object").len(), 6);
+        assert!(!responses[0].to_string().contains(SECRET));
+        for response in &responses[1..] {
+            assert_eq!(error_code(response), -32603);
+            assert_eq!(response["error"]["message"], "Internal error");
+            assert!(response.get("result").is_none());
+            assert!(!response.to_string().contains("host-other"));
+        }
     }
 
     #[test]

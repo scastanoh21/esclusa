@@ -90,7 +90,7 @@ pub enum ClientCommand {
         id: String,
     },
     /// Report queue, active jobs and drain state.
-    Status,
+    Status(crate::views::Filters),
     /// Poll one job until it reaches a terminal phase.
     Wait {
         #[arg(value_parser = parse_job_id)]
@@ -225,7 +225,10 @@ where
             Ok(response_exit_code(&response.result))
         }
         ClientCommand::Doctor { .. } => control(&socket_path()?, Request::Doctor, json),
-        ClientCommand::Status => control(&socket_path()?, Request::Status, json),
+        ClientCommand::Status(f) if f == Default::default() => {
+            control(&socket_path()?, Request::Status, json)
+        }
+        ClientCommand::Status(f) => crate::views::cli(f, None, json),
         ClientCommand::Drain => control(&socket_path()?, Request::Drain, json),
         ClientCommand::Resume => control(&socket_path()?, Request::Resume, json),
         ClientCommand::Why { id } => {
@@ -1887,7 +1890,7 @@ mod tests {
     fn parser_accepts_control_commands_and_global_json() {
         let cli = TestCli::try_parse_from(["puffkip", "--json", "status"]).unwrap();
         assert!(cli.json);
-        assert!(matches!(cli.command, ClientCommand::Status));
+        assert!(matches!(cli.command, ClientCommand::Status(_)));
         assert!(matches!(
             parse(&["puffkip", "doctor"]),
             ClientCommand::Doctor { .. }

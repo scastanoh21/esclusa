@@ -111,6 +111,7 @@ printf '{"address":"%s","state":"live","parent":"tcf"}\\n' "$3"
             other = preview(**(extra|change))
             assert other["session"]!=saved["session"] and other["terminal"]==saved["terminal"]
         assert preview(**extra,CODEX_THREAD_ID="different")["session"]["source"]=="conflict"
+        assert preview(CODEX_THREAD_ID=CANARY,CLAUDE_CODE_SESSION_ID=CANARY)["session"]["source"]=="conflict"
         assert preview()["session"]["value"] is None
         orca = dict(ORCA_STRUCTURED_SESSION="1",ORCA_AGENT_SESSION_ID=CANARY,ORCA_TERMINAL_HANDLE="example")
         a = preview(**orca)

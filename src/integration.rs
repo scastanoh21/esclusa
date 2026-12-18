@@ -25,9 +25,25 @@ pub struct Attribution {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Query {
     Status,
-    Plan { profile: String },
-    Why { ticket: u64 },
-    Events { after: u64, limit: u16 },
+    Grouped {
+        group_by: String,
+        agent: Option<String>,
+        session: Option<String>,
+        project: Option<String>,
+        worktree: Option<String>,
+        after: u64,
+        limit: u16,
+    },
+    Plan {
+        profile: String,
+    },
+    Why {
+        ticket: u64,
+    },
+    Events {
+        after: u64,
+        limit: u16,
+    },
 }
 
 impl Attribution {

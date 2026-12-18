@@ -191,7 +191,14 @@ pub(crate) fn nickname(dir: &Path, kind: char, id: &str) -> Option<String> {
     }
     let target_key = format!("{kind}-{id}");
 
+    nicknames(dir)?.remove(&target_key)
+}
+
+pub(crate) fn nicknames(dir: &Path) -> Option<std::collections::BTreeMap<String, String>> {
     let path = dir.join("aliases.json");
+    if path.symlink_metadata().ok()?.len() > MAX_ALIASES_BYTES as u64 {
+        return None;
+    }
     let node = crate::changes::read(&path).ok()?;
     let crate::changes::Node::File(bytes) = node else {
         return None;
@@ -201,26 +208,17 @@ pub(crate) fn nickname(dir: &Path, kind: char, id: &str) -> Option<String> {
     }
     let AliasEntries(entries) = serde_json::from_slice::<AliasEntries>(&bytes).ok()?;
 
-    let mut target = None;
-    for (key, value) in &entries {
-        if !valid_alias_key(key) {
+    let mut labels = std::collections::BTreeMap::new();
+    for (key, value) in entries {
+        if !valid_alias_key(&key) {
             return None;
         }
-        sanitized_label(value)?;
-        if *key == target_key {
-            target = Some(value.as_str());
+        let label = sanitized_label(&value)?;
+        if !value.contains(&key[2..]) && !label.contains(&key[2..]) {
+            labels.insert(key, label);
         }
     }
-
-    let raw = target?;
-    if raw == id || raw.contains(id) {
-        return None;
-    }
-    let label = sanitized_label(raw)?;
-    if label == id || label.contains(id) {
-        return None;
-    }
-    Some(label)
+    Some(labels)
 }
 
 #[cfg(test)]

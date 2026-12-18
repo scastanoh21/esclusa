@@ -239,6 +239,9 @@ fn run() -> io::Result<i32> {
             }
             let path = runtime::existing_directory()?.join("socket");
             mcp::serve(io::stdin().lock(), io::stdout().lock(), &host, |query| {
+                if matches!(query, puffkip::integration::Query::Grouped { .. }) {
+                    return puffkip::views::mcp(&host, query);
+                }
                 let status = matches!(query, puffkip::integration::Query::Status);
                 let mut stream = std::os::unix::net::UnixStream::connect(&path)?;
                 ipc::authenticate(&stream)?;

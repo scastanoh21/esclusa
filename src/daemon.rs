@@ -67,6 +67,9 @@ impl Queue {
             })
         };
         Reply::Read(match query {
+            Query::Grouped { .. } => {
+                return Reply::Error("Grouped reads require the local client".into());
+            }
             Query::Status => {
                 let active: Vec<_> = jobs
                     .iter()
@@ -284,6 +287,18 @@ impl Queue {
                 } else {
                     Reply::Error("recovery requires matching uncertain ticket, verified stop and absent group".into())
                 }
+            }
+            Request::GroupMetrics{after} => {
+                let metrics: Vec<_> = jobs.iter().filter(|j|j.ticket>after && matches!(j.phase,Phase::Running|Phase::Uncertain|Phase::Queued)).take(128).map(|j|{
+                    let usage=self.usage.tree(j.ticket);
+                    let decision=(j.phase==Phase::Queued).then(||self.decision(j.bytes,j.ticket));
+                    crate::views::Metric{
+                        ticket:j.ticket,phase:j.phase.clone(),rss_bytes:usage.and_then(|(_,v)|v),
+                        age_ms:usage.map(|(at,_)|at.elapsed().as_millis() as u64),
+                        reason:decision.map(|d|crate::views::reason(&d)).unwrap_or_default()
+                    }
+                }).collect();
+                Reply::Read(serde_json::json!(metrics))
             }
             Request::ProcessRoots => {
                 let roots = jobs

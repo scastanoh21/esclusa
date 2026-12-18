@@ -175,3 +175,26 @@ In 0.11 the submitting client captures an optional versioned record before sendi
 The database extension uses `origin.version` in metadata and a transactional index on attributed tickets. Schema 1 and earlier attribution bytes stay intact. Before upgrading, stop the idle daemon and back up the entire private directory. For rollback, stop the candidate and restore that matched backup only if no subsequent work would be lost or replayed. Never combine snapshots or run two daemons. A backup contains the local salt and must stay private.
 
 Run `python3 scripts/test_origin.py /absolute/path/to/puffkip` with an optional second path to a 0.10 binary. The smoke test uses a temporary home, synthetic Git files, a stub terminal client and isolated foreground daemons. It checks interruption before the migration commit, restoration and evidence after restart.
+
+## Grouped queue views
+
+Use a matching 0.11 client and daemon for grouped status. Plain `status`, unfiltered `history` and host-only MCP status keep their previous formats. The grouped history reader also works with the daemon stopped.
+
+```sh
+puffkip status --mine
+puffkip status --group-by session --agent claude --json
+puffkip history --mine --since 7d --limit 20
+puffkip history --group-by worktree --since 24h --json
+```
+
+Choose `--group-by agent|session|project|worktree`. Filters combine by intersection. Use `--agent` with an agent label or `--session`, `--project` and `--worktree` with the full lowercase 64-digit opaque reference from the corresponding origin field. Short labels only identify rows visually. A missing or conflicting session makes `--mine` return no matches with a notice. A terminal handle, common launcher or working directory cannot stand in for a session. Unknown and conflicting groups collect missing evidence without asserting a common owner.
+
+Grouped status covers queued, running and uncertain tickets plus the latest 32 terminal tickets. Grouped history uses the requested window and excludes timestamps that are unknown. Pages list tickets in ascending order. Start with `--after 0` and use the returned `next` as the exclusive cursor until it is null. Status returns up to 100 tickets per page. History accepts `--limit` from 1 to 200. Each page reports the full filtered ticket count in `total`. Groups present on a page have totals over the entire matching set. Do not sum those totals across pages. Each request reads a new snapshot, so counts can change while paging a live queue.
+
+Press **g** in `top`. Left and Right change the grouping. Up and Down select a group, Enter opens its tickets, and Up and Down then select jobs. Page Up and Page Down scroll evidence. Press **r** to clear the filter or Esc to go back. The job view distinguishes the submission branch from a local current-branch alias. A validated checkout must match the captured worktree on the pinned host. A later branch lookup never fills missing submission evidence. Optional nicknames stay in local detail.
+
+Running and uncertain tickets contribute their requests to reserved bytes. Queued requests do not reserve memory. Tree RSS is a separate measurement. Missing measurements or samples older than 1.5 seconds make the corresponding aggregate unknown. Queue state, measurements and process observations are sampled separately. A job that changes phase during a read may have no matching measurement. Observed external counts are host-wide regardless of the ticket filter. The local scan excludes known wrappers and managed descendants, reports uncertain candidates separately and may have partial coverage. External RSS covers only matched build processes and may include shared pages. Never add it to reservations. Offline history has no live observations.
+
+For read-only MCP use the `status` tool with the required `host` and any of `group_by`, `agent`, `session`, `project`, `worktree`, `after` or `limit` (1–12). The default grouping is session. Use explicit opaque references. The server rejects `mine`, a mismatched host and mutation fields. Machine responses omit private nicknames, command lines and current branch lookups.
+
+Run `python3 -B scripts/test_groups.py /absolute/path/to/puffkip` from a checkout. It imports the adjacent origin and PTY helpers, uses a disposable home, disables process scans and needs no agent or network.

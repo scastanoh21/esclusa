@@ -54,6 +54,9 @@ pub enum Request {
         ticket: u64,
         code: i32,
     },
+    GroupMetrics {
+        after: u64,
+    },
     ProcessRoots,
     Status,
     Doctor,

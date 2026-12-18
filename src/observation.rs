@@ -194,6 +194,7 @@ fn analyze(
     let rows: BTreeMap<_, _> = rows.into_iter().map(|p| (p.id.pid, p)).collect();
     let mut agents = Vec::new();
     let mut builds = BTreeMap::new();
+    let mut uncertain = 0usize;
     let mut lost = std::collections::BTreeSet::new();
     'row: for p in rows.values() {
         if p.agent.is_none() && p.build.is_none() {
@@ -229,6 +230,7 @@ fn analyze(
             let Some(parent) = rows.get(&current.id.parent) else {
                 if !managed.is_empty() {
                     partial = true;
+                    uncertain += usize::from(p.build.is_some());
                     continue 'row;
                 }
                 break;
@@ -238,6 +240,7 @@ fn analyze(
                 || depth == 63
             {
                 partial = true;
+                uncertain += usize::from(p.build.is_some());
                 continue 'row;
             }
             current = parent;
@@ -272,6 +275,7 @@ fn analyze(
             if partial { "partial" } else { "complete" }
         ),
         format!("external_builds={count}"),
+        format!("uncertain_candidates={uncertain}"),
     ];
     out.extend(builds.values().take(64).map(|(profile, agent, rss)| {
         format!(
@@ -358,6 +362,41 @@ mod tests {
         std::os::unix::fs::symlink("/bin/sh", d.join("pnpm")).unwrap();
         assert_eq!(check([&d, t.path()]), "broken");
     }
+    #[test]
+    fn managed_roots_wrapper_and_reused_parent_do_not_inflate_external_count() {
+        let row = |pid, parent, started| Process {
+            id: Identity {
+                pid,
+                parent,
+                started,
+                boot: "example".into(),
+                group: pid,
+            },
+            rss: Some(50),
+            agent: None,
+            build: Some(crate::calibration::Profile::Tsc),
+            path: "unknown",
+            herdr: "unknown",
+        };
+        let mut wrapper = row(2, 1, 1);
+        wrapper.build = None;
+        let mut rows = vec![
+            wrapper,
+            row(3, 2, 2),
+            row(4, 3, 3),
+            row(5, 1, 3),
+            row(6, 1, 3),
+        ];
+        let managed = [rows[1].id.clone(), rows[3].id.clone(), rows[4].id.clone()];
+        let mut reused = row(7, 1, 8);
+        reused.build = None;
+        rows.extend([reused, row(8, 7, 5), row(9, 1, 1), row(10, 9, 2)]);
+        let lines = summarize(rows, &managed, false);
+        assert!(lines.iter().any(|s| s == "uncertain_candidates=1"));
+        assert!(lines.iter().any(|s| s == "external_builds=1"));
+        assert!(lines.iter().any(|s| s.contains("rss_bytes=100 ")));
+    }
+
     #[test]
     fn old_daemon_and_incomplete_scan_are_not_zero() {
         assert_eq!(report(|| None), unknown());

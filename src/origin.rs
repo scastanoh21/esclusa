@@ -85,7 +85,7 @@ impl Field {
             })
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Origin {
     pub version: u8,
@@ -180,6 +180,9 @@ fn identify(salt: &[u8; 32], get: impl Fn(&str) -> Option<String>) -> (Field, Fi
         Some((name, source)) => Field::label(name, *source),
         None => Field::default(),
     };
+    if agent.source == Conflict {
+        return (agent, Field::conflict());
+    }
     let session = match sessions.first() {
         Some(v) if sessions.iter().any(|s| s != v) => Field::conflict(),
         Some(v) => Field::new(

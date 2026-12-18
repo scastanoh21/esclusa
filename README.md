@@ -20,6 +20,8 @@ For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agen
 
 `puffkip origin` previews this shell's evidence. `puffkip origin 42 --json` reads ticket 42 as submitted, even after a branch change. The agent, launcher, session, terminal and Git checkout have separate evidence. See [private origin labels](docs/INTEGRATIONS.md#submission-origin).
 
+In the 0.11 candidate, run `puffkip status --mine` or `puffkip history --mine --since 7d` from an identified agent session. With no reliable session both return an empty result and an explanation. Press **g** in `puffkip top` to [group tickets](docs/INTEGRATIONS.md#grouped-queue-views) by session, agent, project or worktree. Press Enter for the ticket details and **r** to reset.
+
 ## Watch the queue
 
 Run `puffkip top --demo` for six synthetic scenes or `puffkip top` for live readings. The pufferfish sleeps when idle, swims while work runs, inflates under pressure, alerts on blocked work, deflates on recovery and signals drain. The adjacent label and diagnostics remain available without color. Small terminals prioritize queue details. Use `e` for observed external builds and agent PATH coverage, `d` for diagnostics and `?` for help.
@@ -105,6 +107,7 @@ cargo build --locked --bin puffkip
 python3 scripts/test_dashboard.py
 python3 scripts/test_settings.py
 python3 scripts/test_origin.py
+python3 -B scripts/test_groups.py
 python3 scripts/package.py
 python3 scripts/test_install.py
 python3 scripts/test_release.py

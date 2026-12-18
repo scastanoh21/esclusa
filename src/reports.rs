@@ -40,6 +40,8 @@ impl From<Command> for Args {
 pub enum Command {
     /// List recent jobs in the requested time window.
     History {
+        #[command(flatten)]
+        filters: crate::views::Filters,
         /// Relative time window such as 30m, 12h, 7d or 2w.
         #[arg(
             long,
@@ -142,7 +144,18 @@ fn execute_with(
     out: &mut dyn Write,
 ) -> io::Result<i32> {
     match cmd {
-        Command::History { since, limit } => {
+        Command::History {
+            since,
+            limit,
+            filters,
+        } => {
+            if filters != Default::default() {
+                return crate::views::cli(
+                    filters,
+                    Some((cutoff(now, parse_since(&since)?), limit)),
+                    json,
+                );
+            }
             let report = load_history(conn, &since, limit, now)?;
             if json {
                 let value = serde_json::json!({
@@ -389,7 +402,7 @@ fn parse_bytes(raw: Option<&str>) -> u64 {
         .unwrap_or(0)
 }
 
-fn validate_phase(raw: &str) -> io::Result<String> {
+pub(crate) fn validate_phase(raw: &str) -> io::Result<String> {
     let index = phase_index(raw)?;
     Ok(PHASES[index].to_owned())
 }
@@ -715,6 +728,7 @@ mod tests {
         let value = json_output(
             &conn,
             Command::History {
+                filters: Default::default(),
                 since: "1h".to_owned(),
                 limit: 2,
             },
@@ -734,6 +748,7 @@ mod tests {
         let human = String::from_utf8(render(
             &conn,
             Command::History {
+                filters: Default::default(),
                 since: "1h".to_owned(),
                 limit: 50,
             },
@@ -919,6 +934,7 @@ mod tests {
         let history = String::from_utf8(render(
             &conn,
             Command::History {
+                filters: Default::default(),
                 since: "1h".to_owned(),
                 limit: 50,
             },
@@ -946,6 +962,7 @@ mod tests {
         let value = json_output(
             &conn,
             Command::History {
+                filters: Default::default(),
                 since: "1h".to_owned(),
                 limit: 50,
             },
@@ -969,6 +986,7 @@ mod tests {
         let error = execute_with(
             &conn,
             Command::History {
+                filters: Default::default(),
                 since: "1h".to_owned(),
                 limit: 50,
             },

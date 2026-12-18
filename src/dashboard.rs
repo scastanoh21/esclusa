@@ -214,6 +214,34 @@ fn interactive_loop(app: &mut App, source: &mut impl Source) -> io::Result<()> {
             match event::read()? {
                 Event::Key(key)
                     if key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::Char('g')
+                        && !app.help =>
+                {
+                    let mut browser = crate::groups_ui::Browser::new(app.theme.color);
+                    let load = |by: &str| {
+                        crate::views::interactive(app.pinned_host.as_deref(), by, app.demo)
+                    };
+                    let mut view = load(&browser.group_by);
+                    let mut refresh = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        terminal.draw(|f| browser.render(f, &view))?;
+                        let before = browser.group_by.clone();
+                        if event::poll(refresh.saturating_duration_since(Instant::now()))?
+                            && let Event::Key(k) = event::read()?
+                            && browser.key(k, &view)
+                        {
+                            break;
+                        }
+                        if Instant::now() >= refresh || before != browser.group_by {
+                            view = load(&browser.group_by);
+                            refresh = Instant::now() + Duration::from_secs(2);
+                        }
+                    }
+                    terminal.clear()?;
+                    next_refresh = Instant::now();
+                }
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
                         && key.code == KeyCode::Char('s')
                         && !app.help =>
                 {
@@ -2341,17 +2369,17 @@ fn pressure_history_line(
 fn footer_text(width: u16, demo: bool) -> String {
     let candidates: &[&str] = if demo {
         &[
-            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
-            "DEMO · synthetic · ↑↓/PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
-            "DEMO · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
-            "DEMO · s Settings · e agents · i integrations · d diagnostics · ? help · q quit",
+            "DEMO · synthetic data · ↑↓ select · j/k move · PgUp/PgDn scroll · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO · synthetic · ↑↓/PgUp/PgDn · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "DEMO g Groups s Settings e agents i integrations d diagnostics ? help q quit",
         ]
     } else {
         &[
-            "↑↓ select · j/k move · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
-            "↑↓ select · PgUp/PgDn scroll · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
-            "s Settings · i integrations · e agents · d diagnostics · ? help · q quit",
-            "↑↓ · PgUp/PgDn · i integrations · e agents · d diagnostics · ? help · s Settings",
+            "↑↓ select · j/k move · PgUp/PgDn scroll · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "↑↓ select · PgUp/PgDn scroll · g Groups · i integrations · e agents · d diagnostics · ? help · q quit · s Settings",
+            "s Settings  g Groups  i integrations  e agents  d diagnostics  ? help  q quit",
+            "↑↓ · PgUp/PgDn · g Groups · i integrations · e agents · d diagnostics · ? help · s Settings",
             "e agents · d diagnostics · ? help · q quit",
         ]
     };
@@ -2421,6 +2449,13 @@ fn render_help(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         Span::styled("s".to_owned(), theme.cyan_bold()),
         Span::styled(
             "  Settings   S review   Enter confirm   Esc cancel".to_owned(),
+            theme.text(),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("g".to_owned(), theme.cyan_bold()),
+        Span::styled(
+            "  Groups   ←/→ group by   Enter tickets   r reset   Esc back".to_owned(),
             theme.text(),
         ),
     ]));

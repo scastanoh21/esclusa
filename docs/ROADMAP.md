@@ -1,6 +1,6 @@
 # Puffkip roadmap
 
-**0.10.0 baseline · R22 and R23 tentatively target 0.11.** The rounds below are proposals in dependency order. R24–R27 have no release assignment. Command examples in this plan describe proposed interfaces. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
+**0.11.0 candidate · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24–R27 remain proposals in dependency order with no release assignment. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
 
 | Round | Operator question | Intended outcome |
 | --- | --- | --- |
@@ -26,11 +26,11 @@ Today a submission can carry a source, digests for the terminal, parent and work
 
 ## R23 · Aggregate and filter
 
-Build one read model over R22. Group by agent, session, project or worktree. Show queued and running counts, reserved bytes and observed tree usage separately. Let users drill down from a group to its tickets and the reason each is waiting. Proposed CLI filters include `status --mine` and `history --mine`. Resolve the calling session locally. If ambiguous, explain why and return no matches rather than widening the query.
+Build one read model over R22. Group by agent, session, project or worktree. Show queued and running counts, reserved bytes and observed tree usage separately. Let users drill down from a group to its tickets and the reason each is waiting. CLI filters include `status --mine` and `history --mine`. Resolve the calling session locally. If ambiguous, explain why and return no matches rather than widening the query.
 
 Keep **managed** reservations and **observed** external trees in separate sections. Exclude known wrappers and managed descendants from external totals. Show uncertain ownership separately and never add RSS to reserved bytes. Carry sample age, partial coverage and unknown values through CLI JSON, the TUI and host-pinned read-only MCP. An MCP server must not assume its own terminal identifies the caller. Filters narrow views and grant no additional access.
 
-### Proposed job detail at 80 columns
+### Job detail design at 80 columns
 
 Synthetic example for the local TUI. The arrow reads **agent → launcher**. All aliases are invented. The job was enqueued on one branch and the same worktree has since switched to another.
 
@@ -259,3 +259,13 @@ The native Apple Silicon archive passed offline install, update, rollback, relea
 Two OpenCode workers supplied the local Git reader and collision-aware alias utilities. The coordinator integrated the launcher environment, per-field evidence, versioned attribution, additive database migration and `origin` command. New submissions retain salted references and old records remain unchanged. A provider session takes priority over an Orca fallback. Git alone leaves the launcher unknown.
 
 Apple Silicon validation passed formatting, strict Clippy, 523 unit tests, 47 integration tests, the database fixture and the [origin smoke test](../scripts/test_origin.py) with both a 0.10 binary and a generated fixture. Coverage included interrupted migration, two opens, backup restoration, stable tickets and cursors, linked worktrees, a branch switch, missing and conflicting evidence, lowercase hexadecimal Herdr handles and redaction. The Linux x86_64 musl build produced a static PIE with Zig 0.13. Local heavy checks ran through one Puffkip reservation at a time with a single build job. Interactive current-branch evidence and cross-surface checks follow in R23.
+
+Independent R22 QA passed 13 checks per platform on macOS and Linux. Both CI jobs passed for `8fba5d6`.
+
+## R23 evidence · grouped queue views
+
+Two OpenCode workers supplied the Ratatui browser and MCP tool extension. The coordinator integrated the shared ticket reader, host checks, daemon measurements, pagination and local branch lookup. Session conflicts return no matches for `--mine`, including different providers declaring the same token. A full reference selects a group even when names collide. Read-only MCP requires explicit filters and carries the filtered total on every page.
+
+The [group smoke test](../scripts/test_groups.py) submitted three synthetic tickets in two sessions, checked CLI and MCP pages of two and one with totals of three, rejected mutation and wrong-host requests, and exercised offline history. Four isolated PTYs checked drill-down, reset and restoration at 80×24 and 120×36 with and without color. Synthetic process and read-model fixtures separately exercised three managed roots, one external tree, wrapper exclusion, PID reuse, stale usage, collision handling and partial coverage. Process scans were disabled during the PTY run. No external process fixture depended on a live agent.
+
+Apple Silicon validation passed formatting, strict Clippy, 536 unit tests and 48 integration tests, including the separately invoked bounded flow and the live three-ticket drain fixture. The latter held two tickets behind one grant and verified that only the grant counted toward reserved bytes. The smoke passed with debug and optimized binaries. Settings compatibility used a pre-Settings daemon and origin migration used 0.10. Offline install, release validation, maintenance, rollback and checksums passed. Heavy checks ran serially through Puffkip with one Cargo build job. Zig 0.13 produced an x86_64 Linux musl static PIE for independent native QA.
