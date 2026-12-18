@@ -388,7 +388,14 @@ def test_operations_preview():
             app.send(b"\x1b")
             app.until_text("Review")
             app.send(b"\x1b[B\r")
-            app.until_text("configured")
+            # The panel diff can reuse cells from the old host/revision text.
+            # Force a full repaint of this same panel before checking its mode.
+            app.until_text("choose")
+            fcntl.ioctl(app.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 81, 0, 0))
+            app.send(b" ")  # inert key also wakes PTYs without a foreground group
+            app.until(lambda data: "configuredoff" in plain(data).lower().replace(" ", ""),
+                      "current update mode off")
+            fcntl.ioctl(app.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
             app.send(b"\x1b[CS")
             app.until_text("Confirm")
             app.send(b"\x1b")
