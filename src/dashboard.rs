@@ -3462,6 +3462,16 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
                     if e.uncertain {
                         lines.push(Line::from("Uncertain job · verify before recovery"));
                     }
+                    if let Some(f) = &e.fairness {
+                        lines.push(Line::from(format!(
+                            "Fair · passed {}/{} · waited {}/{} s{}",
+                            f.passes,
+                            f.max_passes,
+                            f.wait_ms / 1000,
+                            f.aging_ms / 1000,
+                            if f.protected { " · protected" } else { "" }
+                        )));
+                    }
                     if e.adaptive {
                         lines.push(Line::from(format!(
                             "Adaptive · CPU {} · passes {}/{}",
@@ -4083,6 +4093,7 @@ fn specific_reason(decision: &Decision, reason: Reason) -> Option<&'static str> 
         Reason::Pressure if e.cooldown_ms.is_some() => Some("retry cooldown"),
         Reason::Pressure if e.prevention.is_some() => Some("prevention guard"),
         Reason::Pressure if e.cpu_blocked => Some("CPU gate closed"),
+        Reason::BehindHead if e.fairness.is_some() => Some("waiting for session turn"),
         Reason::AtCapacity if e.uncertain => Some("unresolved reservation"),
         _ => None,
     }

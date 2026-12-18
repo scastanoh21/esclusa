@@ -16,11 +16,32 @@ const DEFAULT_CPU_HIGH: u64 = 85;
 const DEFAULT_CPU_LOW: u64 = 65;
 const DEFAULT_BACKFILL_MIB: u64 = 256;
 const DEFAULT_MAX_BYPASSES: u32 = 2;
+const DEFAULT_MAX_PASSES: u32 = 2;
+const DEFAULT_AGING_SECONDS: u64 = 30;
+
+/// Opt-in bounded fairness rotation among attributable sessions.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Fairness {
+    pub max_passes: u32,
+    pub aging_seconds: u64,
+}
+
+impl Default for Fairness {
+    fn default() -> Self {
+        Self {
+            max_passes: DEFAULT_MAX_PASSES,
+            aging_seconds: DEFAULT_AGING_SECONDS,
+        }
+    }
+}
 
 /// Admission policy persisted between daemon runs.
 ///
 /// Serial admission is the safe default with a single active job. Adaptive
 /// mode permits two to eight active jobs and bounded CPU-based backfill.
+/// Fairness is disabled by default and omitted from serialized JSON unless
+/// explicitly enabled.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -30,6 +51,8 @@ pub struct Config {
     pub cpu_low: u64,
     pub backfill_mib: u64,
     pub max_bypasses: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fairness: Option<Fairness>,
 }
 
 impl Default for Config {
@@ -41,6 +64,7 @@ impl Default for Config {
             cpu_low: DEFAULT_CPU_LOW,
             backfill_mib: DEFAULT_BACKFILL_MIB,
             max_bypasses: DEFAULT_MAX_BYPASSES,
+            fairness: None,
         }
     }
 }
@@ -77,6 +101,20 @@ impl Config {
                 "max_bypasses must be between 0 and 8 (got {})",
                 self.max_bypasses
             )));
+        }
+        if let Some(fairness) = self.fairness {
+            if fairness.max_passes > 8 {
+                return Err(invalid_input(format!(
+                    "max_passes must be between 0 and 8 (got {})",
+                    fairness.max_passes
+                )));
+            }
+            if !(1..=600).contains(&fairness.aging_seconds) {
+                return Err(invalid_input(format!(
+                    "aging_seconds must be between 1 and 600 (got {})",
+                    fairness.aging_seconds
+                )));
+            }
         }
         if self.adaptive {
             if !(2..=8).contains(&self.max_active) {
@@ -139,17 +177,53 @@ fn parse_max_bypasses(value: &str) -> Result<u32, String> {
     }
 }
 
+fn parse_max_passes(value: &str) -> Result<u32, String> {
+    let parsed = value
+        .parse::<u32>()
+        .map_err(|_| format!("max-passes must be an integer from 0 to 8: {value}"))?;
+    if parsed <= 8 {
+        Ok(parsed)
+    } else {
+        Err(format!("max-passes must be between 0 and 8: {value}"))
+    }
+}
+
+fn parse_aging_seconds(value: &str) -> Result<u64, String> {
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| format!("aging-seconds must be an integer from 1 to 600: {value}"))?;
+    if (1..=600).contains(&parsed) {
+        Ok(parsed)
+    } else {
+        Err(format!("aging-seconds must be between 1 and 600: {value}"))
+    }
+}
+
 /// Admission policy overrides from the command line.
 ///
 /// An entirely default value means "no overrides" and resolves to the
 /// persisted policy. Supplying `--adaptive` enables adaptive admission with
 /// the defaults `max_active=2, cpu_high=85, cpu_low=65, backfill_mib=256,
-/// max_bypasses=2`. Supplying `--serial` forces serial admission.
+/// max_bypasses=2`. Supplying `--serial` forces serial admission. Supplying
+/// `--fair` enables bounded fairness with the defaults `max_passes=2,
+/// aging_seconds=30`.
 #[derive(clap::Args, Debug, Default)]
 pub struct Options {
     /// Enable adaptive admission with safe defaults or explicit overrides.
     #[arg(long, conflicts_with = "serial")]
     pub adaptive: bool,
+    /// Enable bounded fairness rotation alongside adaptive or serial admission.
+    #[arg(long)]
+    pub fair: bool,
+    /// Explicitly turn session rotation off.
+    #[arg(long, conflicts_with = "fair")]
+    pub no_fair: bool,
+    /// Maximum eligible passes before the oldest waiter is protected.
+    #[arg(long, requires = "fair", value_parser = parse_max_passes)]
+    pub max_passes: Option<u32>,
+    /// Seconds a waiter ages before the oldest waiter is protected.
+    #[arg(long, requires = "fair", value_parser = parse_aging_seconds)]
+    pub aging_seconds: Option<u64>,
     /// Maximum concurrently granted jobs in adaptive mode.
     #[arg(long, value_parser = parse_max_active)]
     pub max_active: Option<usize>,
@@ -174,6 +248,10 @@ impl Options {
     fn is_empty(&self) -> bool {
         !self.adaptive
             && !self.serial
+            && !self.no_fair
+            && !self.fair
+            && self.max_passes.is_none()
+            && self.aging_seconds.is_none()
             && self.max_active.is_none()
             && self.cpu_high.is_none()
             && self.cpu_low.is_none()
@@ -207,6 +285,7 @@ fn adaptive_defaults() -> Config {
         cpu_low: DEFAULT_CPU_LOW,
         backfill_mib: DEFAULT_BACKFILL_MIB,
         max_bypasses: DEFAULT_MAX_BYPASSES,
+        fairness: None,
     }
 }
 
@@ -226,6 +305,18 @@ fn with_overrides(config: &mut Config, opts: &Options) {
     if let Some(max_bypasses) = opts.max_bypasses {
         config.max_bypasses = max_bypasses;
     }
+    if opts.no_fair {
+        config.fairness = None;
+    }
+    if opts.fair {
+        let fairness = config.fairness.get_or_insert(Fairness::default());
+        if let Some(max_passes) = opts.max_passes {
+            fairness.max_passes = max_passes;
+        }
+        if let Some(aging_seconds) = opts.aging_seconds {
+            fairness.aging_seconds = aging_seconds;
+        }
+    }
 }
 
 /// Resolve command-line overrides or the persisted policy.
@@ -236,6 +327,11 @@ fn with_overrides(config: &mut Config, opts: &Options) {
 pub fn resolve(opts: Options, dir: &Path) -> io::Result<Config> {
     if opts.is_empty() {
         return load_persisted(dir);
+    }
+    if !opts.fair && (opts.max_passes.is_some() || opts.aging_seconds.is_some()) {
+        return Err(invalid_input(
+            "--max-passes and --aging-seconds require --fair",
+        ));
     }
     if opts.adaptive && opts.serial {
         return Err(invalid_input("--adaptive and --serial conflict"));
@@ -327,6 +423,11 @@ fn write_config_human(out: &mut dyn Write, config: &Config) -> io::Result<()> {
     writeln!(out, "cpu low: {}", config.cpu_low)?;
     writeln!(out, "backfill mib: {}", config.backfill_mib)?;
     writeln!(out, "max bypasses: {}", config.max_bypasses)?;
+    if let Some(fairness) = config.fairness {
+        writeln!(out, "fairness: enabled")?;
+        writeln!(out, "max passes: {}", fairness.max_passes)?;
+        writeln!(out, "aging seconds: {}", fairness.aging_seconds)?;
+    }
     Ok(())
 }
 
@@ -340,6 +441,24 @@ fn refuse_link(path: &Path, before: &Node) -> io::Result<()> {
     Ok(())
 }
 
+// Policy edits patch the active snapshot (offline, the saved policy).
+// A mode change adjusts capacity only; rotation is independently reversible.
+fn patch(mut cfg: Config, opts: Options) -> io::Result<Config> {
+    if opts.is_empty() || (opts.adaptive && opts.serial) {
+        return Err(invalid_input("choose a policy setting to change"));
+    }
+    if opts.serial {
+        cfg.adaptive = false;
+        cfg.max_active = 1;
+    } else if opts.adaptive && !cfg.adaptive {
+        cfg.adaptive = true;
+        cfg.max_active = DEFAULT_MAX_ACTIVE;
+    }
+    with_overrides(&mut cfg, &opts);
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 fn set_policy(
     options: Options,
     yes: bool,
@@ -348,13 +467,14 @@ fn set_policy(
     dir: &Path,
     out: &mut dyn Write,
 ) -> io::Result<i32> {
-    if !options.adaptive && !options.serial {
-        return Err(invalid_input("policy set requires --adaptive or --serial"));
-    }
-    let config = resolve(options, dir)?;
     let path = dir.join(POLICY_FILE);
     let before = changes::read(&path)?;
     refuse_link(&path, &before)?;
+    let saved = match &before {
+        Node::File(data) => serde_json::from_slice(data)?,
+        _ => Config::default(),
+    };
+    let config = patch(saved, options)?;
     let after = Node::File(encode_config(&config)?);
     let apply = yes && !dry_run;
     let changed = before != after;
@@ -558,10 +678,7 @@ pub fn execute(cmd: Command, json: bool, expected: Option<String>) -> io::Result
     let mut values = s.values.clone();
     let (action, op) = match cmd {
         Command::Set { options, .. } => {
-            if !options.adaptive && !options.serial {
-                return Err(invalid_input("policy set requires --adaptive or --serial"));
-            }
-            values.policy = resolve(options, &dir)?;
+            values.policy = patch(values.policy, options)?;
             ("set", s.apply(values, PolicyWrite::Persist))
         }
         Command::Reset { .. } => {
@@ -630,6 +747,14 @@ mod tests {
         assert_eq!(default.cpu_low, 65);
         assert_eq!(default.backfill_mib, 256);
         assert_eq!(default.max_bypasses, 2);
+        assert_eq!(default.fairness, None);
+        assert_eq!(
+            Fairness::default(),
+            Fairness {
+                max_passes: 2,
+                aging_seconds: 30
+            }
+        );
         default.validate().unwrap();
 
         let encoded = serde_json::to_vec(&default).unwrap();
@@ -674,6 +799,69 @@ mod tests {
         bounds.max_bypasses = 2;
         bounds.backfill_mib = 1025;
         assert!(bounds.validate().is_err());
+
+        let mut fair = Config {
+            fairness: Some(Fairness {
+                max_passes: 8,
+                aging_seconds: 600,
+            }),
+            ..Config::default()
+        };
+        fair.validate().unwrap();
+        fair.fairness = Some(Fairness {
+            max_passes: 0,
+            aging_seconds: 1,
+        });
+        fair.validate().unwrap();
+        fair.fairness = Some(Fairness {
+            max_passes: 9,
+            aging_seconds: 30,
+        });
+        assert!(fair.validate().is_err());
+        fair.fairness = Some(Fairness {
+            max_passes: 2,
+            aging_seconds: 0,
+        });
+        assert!(fair.validate().is_err());
+        fair.fairness = Some(Fairness {
+            max_passes: 2,
+            aging_seconds: 601,
+        });
+        assert!(fair.validate().is_err());
+    }
+
+    #[test]
+    fn fairness_is_opt_in_and_preserves_legacy_json_when_disabled() {
+        let default_json = serde_json::to_string(&Config::default()).unwrap();
+        assert_eq!(
+            default_json,
+            "{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2}"
+        );
+        assert!(!default_json.contains("fairness"));
+
+        let legacy = b"{\"adaptive\":true,\"max_active\":3,\"cpu_high\":90,\"cpu_low\":55,\"backfill_mib\":128,\"max_bypasses\":4}";
+        let parsed: Config = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(parsed.fairness, None);
+        assert_eq!(serde_json::to_vec(&parsed).unwrap(), legacy.to_vec());
+
+        let enabled = Config {
+            fairness: Some(Fairness::default()),
+            ..Config::default()
+        };
+        let encoded = serde_json::to_string(&enabled).unwrap();
+        assert!(encoded.ends_with(",\"fairness\":{\"max_passes\":2,\"aging_seconds\":30}}"));
+        assert_eq!(serde_json::from_str::<Config>(&encoded).unwrap(), enabled);
+
+        for bad in [
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":9,\"aging_seconds\":30}}".to_vec(),
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":2,\"aging_seconds\":0}}".to_vec(),
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":2,\"aging_seconds\":601}}".to_vec(),
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":2,\"aging_seconds\":30,\"extra\":1}}".to_vec(),
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":2}}".to_vec(),
+        ] {
+            let parsed: Result<Config, _> = serde_json::from_slice(&bad);
+            assert!(parsed.is_err() || parsed.unwrap().validate().is_err());
+        }
     }
 
     #[test]
@@ -715,13 +903,45 @@ mod tests {
         };
         assert!(options.adaptive);
         assert!(!options.serial);
+        assert!(!options.fair);
         assert_eq!(options.max_active, Some(4));
         assert_eq!(options.cpu_high, Some(90));
         assert_eq!(options.cpu_low, Some(70));
         assert_eq!(options.backfill_mib, Some(512));
         assert_eq!(options.max_bypasses, Some(3));
+        assert_eq!(options.max_passes, None);
+        assert_eq!(options.aging_seconds, None);
         assert!(yes);
         assert!(!dry_run);
+
+        let cli = PolicyCli::try_parse_from([
+            "puffkip",
+            "set",
+            "--serial",
+            "--fair",
+            "--max-passes",
+            "5",
+            "--aging-seconds",
+            "45",
+            "--yes",
+        ])
+        .unwrap();
+        let Command::Set { options, .. } = cli.command else {
+            panic!("expected set");
+        };
+        assert!(!options.adaptive);
+        assert!(options.serial);
+        assert!(options.fair);
+        assert_eq!(options.max_passes, Some(5));
+        assert_eq!(options.aging_seconds, Some(45));
+
+        let cli = PolicyCli::try_parse_from(["puffkip", "set", "--adaptive", "--fair"]).unwrap();
+        let Command::Set { options, .. } = cli.command else {
+            panic!("expected set");
+        };
+        assert!(options.fair);
+        assert_eq!(options.max_passes, None);
+        assert_eq!(options.aging_seconds, None);
 
         let cli = PolicyCli::try_parse_from(["puffkip", "reset", "--dry-run"]).unwrap();
         let Command::Reset { yes, dry_run } = cli.command else {
@@ -738,6 +958,49 @@ mod tests {
             vec!["puffkip", "set", "--cpu-high", "101"],
             vec!["puffkip", "set", "--backfill-mib", "1025"],
             vec!["puffkip", "set", "--max-bypasses", "9"],
+            vec!["puffkip", "set", "--adaptive", "--max-passes", "2"],
+            vec!["puffkip", "set", "--adaptive", "--aging-seconds", "30"],
+            vec!["puffkip", "set", "--serial", "--aging-seconds", "30"],
+            vec![
+                "puffkip",
+                "set",
+                "--adaptive",
+                "--fair",
+                "--max-passes",
+                "9",
+            ],
+            vec![
+                "puffkip",
+                "set",
+                "--adaptive",
+                "--fair",
+                "--max-passes",
+                "many",
+            ],
+            vec![
+                "puffkip",
+                "set",
+                "--adaptive",
+                "--fair",
+                "--aging-seconds",
+                "0",
+            ],
+            vec![
+                "puffkip",
+                "set",
+                "--adaptive",
+                "--fair",
+                "--aging-seconds",
+                "601",
+            ],
+            vec![
+                "puffkip",
+                "set",
+                "--adaptive",
+                "--fair",
+                "--aging-seconds",
+                "soon",
+            ],
             vec!["puffkip", "set", "--adaptive", "--yes", "--dry-run"],
         ] {
             assert!(PolicyCli::try_parse_from(args).is_err());
@@ -761,6 +1024,27 @@ mod tests {
         assert_eq!(parsed.options.cpu_high, Some(88));
         assert_eq!(parsed.options.cpu_low, Some(60));
         assert!(Options::default().is_empty());
+
+        let parsed = DaemonCli::try_parse_from([
+            "daemon",
+            "--serial",
+            "--fair",
+            "--max-passes",
+            "0",
+            "--aging-seconds",
+            "600",
+        ])
+        .unwrap();
+        assert!(parsed.options.serial);
+        assert!(parsed.options.fair);
+        assert_eq!(parsed.options.max_passes, Some(0));
+        assert_eq!(parsed.options.aging_seconds, Some(600));
+        assert!(!parsed.options.is_empty());
+
+        assert!(DaemonCli::try_parse_from(["daemon", "--adaptive", "--max-passes", "2"]).is_err());
+        assert!(
+            DaemonCli::try_parse_from(["daemon", "--adaptive", "--aging-seconds", "30"]).is_err()
+        );
     }
 
     #[test]
@@ -783,6 +1067,7 @@ mod tests {
                 cpu_low: 65,
                 backfill_mib: 256,
                 max_bypasses: 2,
+                fairness: None,
             }
         );
         assert_eq!(resolve(adaptive_options(), &dir).unwrap(), adaptive);
@@ -890,9 +1175,261 @@ mod tests {
             cpu_low: 55,
             backfill_mib: 128,
             max_bypasses: 4,
+            fairness: None,
         };
         write_raw(dir, &serde_json::to_vec(&valid).unwrap());
         assert_eq!(resolve(Options::default(), dir).unwrap(), valid);
+    }
+
+    #[test]
+    fn resolve_fairness_opt_in_defaults_overrides_and_rejections() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("runtime");
+
+        let adaptive = resolve(
+            Options {
+                adaptive: true,
+                fair: true,
+                ..Options::default()
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            adaptive,
+            Config {
+                adaptive: true,
+                max_active: 2,
+                cpu_high: 85,
+                cpu_low: 65,
+                backfill_mib: 256,
+                max_bypasses: 2,
+                fairness: Some(Fairness {
+                    max_passes: 2,
+                    aging_seconds: 30
+                }),
+            }
+        );
+
+        let serial = resolve(
+            Options {
+                serial: true,
+                fair: true,
+                max_passes: Some(0),
+                aging_seconds: Some(600),
+                ..Options::default()
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            serial,
+            Config {
+                fairness: Some(Fairness {
+                    max_passes: 0,
+                    aging_seconds: 600
+                }),
+                ..Config::default()
+            }
+        );
+
+        let custom = resolve(
+            Options {
+                adaptive: true,
+                fair: true,
+                max_passes: Some(8),
+                aging_seconds: Some(1),
+                ..Options::default()
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.fairness,
+            Some(Fairness {
+                max_passes: 8,
+                aging_seconds: 1
+            })
+        );
+
+        for invalid in [
+            Options {
+                adaptive: true,
+                max_passes: Some(2),
+                ..Options::default()
+            },
+            Options {
+                adaptive: true,
+                aging_seconds: Some(30),
+                ..Options::default()
+            },
+            Options {
+                adaptive: true,
+                fair: true,
+                max_passes: Some(9),
+                ..Options::default()
+            },
+            Options {
+                adaptive: true,
+                fair: true,
+                aging_seconds: Some(0),
+                ..Options::default()
+            },
+            Options {
+                adaptive: true,
+                fair: true,
+                aging_seconds: Some(601),
+                ..Options::default()
+            },
+            Options {
+                fair: true,
+                ..Options::default()
+            },
+        ] {
+            assert!(resolve(invalid, &dir).is_err());
+        }
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn fairness_persists_across_reloads_and_shows_in_preview_and_show() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("runtime");
+        let fair_options = || Options {
+            adaptive: true,
+            fair: true,
+            max_passes: Some(3),
+            aging_seconds: Some(45),
+            ..Options::default()
+        };
+        let expected = Config {
+            adaptive: true,
+            max_active: 2,
+            cpu_high: 85,
+            cpu_low: 65,
+            backfill_mib: 256,
+            max_bypasses: 2,
+            fairness: Some(Fairness {
+                max_passes: 3,
+                aging_seconds: 45,
+            }),
+        };
+
+        let (code, out) = run_at(
+            Command::Set {
+                options: fair_options(),
+                yes: false,
+                dry_run: true,
+            },
+            false,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(out.contains("result: preview"));
+        assert!(out.contains("fairness: enabled"));
+        assert!(out.contains("max passes: 3"));
+        assert!(out.contains("aging seconds: 45"));
+        assert!(!dir.exists());
+
+        let (code, out) = run_at(
+            Command::Set {
+                options: fair_options(),
+                yes: true,
+                dry_run: false,
+            },
+            false,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(out.contains("fairness: enabled"));
+        assert!(out.contains("max passes: 3"));
+        assert!(out.contains("aging seconds: 45"));
+
+        let path = dir.join(POLICY_FILE);
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        assert!(text.contains("\"fairness\""));
+        assert!(text.contains("\"max_passes\": 3"));
+        assert!(text.contains("\"aging_seconds\": 45"));
+
+        assert_eq!(resolve(Options::default(), &dir).unwrap(), expected);
+        assert_eq!(resolve(Options::default(), &dir).unwrap(), expected);
+
+        let (code, out) = run_at(Command::Show { live: false }, false, &dir).unwrap();
+        assert_eq!(code, 0);
+        assert!(out.contains("fairness: enabled"));
+        assert!(out.contains("max passes: 3"));
+        assert!(out.contains("aging seconds: 45"));
+
+        let (code, out) = run_at(Command::Show { live: false }, true, &dir).unwrap();
+        assert_eq!(code, 0);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 7);
+        assert_eq!(
+            value["fairness"],
+            serde_json::json!({"max_passes": 3, "aging_seconds": 45})
+        );
+        assert_eq!(serde_json::from_str::<Config>(&out).unwrap(), expected);
+
+        let (code, _) = run_at(
+            Command::Set {
+                options: adaptive_options(),
+                yes: true,
+                dry_run: false,
+            },
+            false,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(load_persisted(&dir).unwrap(), expected);
+        run_at(
+            Command::Set {
+                options: Options {
+                    no_fair: true,
+                    ..Default::default()
+                },
+                yes: true,
+                dry_run: false,
+            },
+            false,
+            &dir,
+        )
+        .unwrap();
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        assert!(!text.contains("fairness"));
+        assert_eq!(
+            resolve(Options::default(), &dir).unwrap(),
+            Config {
+                adaptive: true,
+                max_active: 2,
+                cpu_high: 85,
+                cpu_low: 65,
+                backfill_mib: 256,
+                max_bypasses: 2,
+                fairness: None,
+            }
+        );
+
+        let (code, out) = run_at(Command::Show { live: false }, false, &dir).unwrap();
+        assert_eq!(code, 0);
+        assert!(!out.contains("fairness"));
+    }
+
+    #[test]
+    fn resolve_denies_persisted_invalid_fairness() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for bytes in [
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":9,\"aging_seconds\":30}}".to_vec(),
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":2,\"aging_seconds\":0}}".to_vec(),
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":2,\"aging_seconds\":601}}".to_vec(),
+            b"{\"adaptive\":false,\"max_active\":1,\"cpu_high\":85,\"cpu_low\":65,\"backfill_mib\":256,\"max_bypasses\":2,\"fairness\":{\"max_passes\":2,\"aging_seconds\":30,\"extra\":1}}".to_vec(),
+        ] {
+            write_raw(dir, &bytes);
+            assert!(resolve(Options::default(), dir).is_err());
+        }
     }
 
     #[test]
@@ -981,6 +1518,7 @@ mod tests {
             cpu_low: 65,
             backfill_mib: 256,
             max_bypasses: 2,
+            fairness: None,
         };
         assert_eq!(
             serde_json::from_slice::<Config>(&fs::read(&path).unwrap()).unwrap(),

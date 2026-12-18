@@ -64,7 +64,19 @@ pub struct Decision {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FairEvidence {
+    pub passes: u32,
+    pub max_passes: u32,
+    pub wait_ms: u64,
+    pub aging_ms: u64,
+    pub protected: bool,
+    pub selected: Option<u64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Evidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fairness: Option<FairEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prevention: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

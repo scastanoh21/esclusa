@@ -372,7 +372,7 @@ puffkip policy reload --yes
 puffkip policy reset --yes
 ```
 
-`set` builds a complete policy from the chosen mode and its defaults. `reset` removes the file and applies serial defaults. Both preview unless confirmed. With the daemon stopped they take the local lock and save for next startup. With a compatible daemon they persist and apply to the existing queue. `reload` requires a running daemon and validates the saved `policy.json` before activation. It leaves learning and prevention alone. A foreground `daemon --serial` overrides the file on startup. A subsequent live policy edit or reload can supersede that override. Invalid policy files block normal startup. Older clients may only change disk state. Compare `policy show` with `policy show --live` before reloading. A new client refuses live edits against an older daemon. A 0.6 daemon ignores the policy file.
+In this candidate, `set` updates specified fields. Offline writes and previews use the saved policy. Confirmed online edits start from the live snapshot. Switching to serial sets one slot. Switching from serial to adaptive starts with two unless an explicit maximum is provided. Review both policies if the daemon started with overrides. `reset` removes the file and applies serial defaults. Both preview unless confirmed. With the daemon stopped they take the local lock and save for next startup. With a compatible daemon they persist and apply to the existing queue. `reload` requires a running daemon and validates the saved `policy.json` before activation. It leaves learning and prevention alone. A foreground `daemon --serial` overrides the file on startup. A subsequent live policy edit or reload can supersede that override. Invalid policy files block normal startup. Older clients may only change disk state. Compare `policy show` with `policy show --live` before reloading. A new client refuses live edits against an older daemon. A 0.6 daemon ignores the policy file.
 
 For conditional writes, pass `--if-revision TOKEN` with set, reset or reload using the full revision from `policy show --live --json`. A daemon restart, settings change or modified policy file can invalidate a draft. Reload and review again. If a reply is lost, check live and saved values before retrying. The daemon validates the batch, commits file changes, then saves any learning change in SQLite. An ordinary learning failure triggers file rollback. These stores do not share a crash transaction. After an interrupted save or rollback error compare both policies, `learning status` and `prevention status` before restarting. No setting cancels or relaunches existing work.
 
@@ -380,8 +380,31 @@ Lowering the limit holds new grants until active reservations drop below the new
 
 * Adaptive mode has 2–8 slots. A missing CPU reading blocks admission. The first valid reading below the high watermark can admit work. At 85% busy the gate closes. After closure it needs three seconds of readings at or below 65%. Missing readings and gaps over 1.5 seconds interrupt recovery. Thresholds are whole percentages with low strictly below high. Memory and swap protections apply independently.
 * Each active job reserves its remaining growth. Only recent Linux private dirty memory from an identified local tree can offset that job's reservation, capped by its RSS and request. Shared pages give no credit. macOS, constrained ancestor budgets, external builds, unknown counters and stale measurements retain the full request. The RSS display is observational and can include shared pages.
-* If only memory blocks the oldest job, the daemon considers the next eight queued requests in order. A fitting request up to 256 MiB may pass. Each skipped job can be passed at most twice, even if a different job later becomes the head. Set either limit to zero for strict FIFO. The permitted ranges are 0–1024 MiB and 0–8 passes. A protected job still needs enough free memory to run.
+* If only memory blocks the oldest job, the daemon considers the next eight queued requests in order. A fitting request up to 256 MiB may pass. Each skipped job can be passed at most twice, even if a different job later becomes the head. Set either backfill limit to zero to disable memory backfill. Keep session rotation off for strict FIFO among eligible requests. The permitted ranges are 0–1024 MiB and 0–8 passes. A protected job still needs enough free memory to run.
 * `plan` previews a new tail request. `why ID` evaluates an existing ticket. JSON evidence includes capacity, credit, CPU closure, unresolved work and passes. The dashboard shows blockers in the selected job details. Older clients see the existing pressure and capacity reasons. Profile calibration remains advisory. Drain, stale measurements, memory pressure and uncertain jobs block new grants in both modes.
+
+## Session fairness
+
+The default order remains FIFO with the usual adaptive memory backfill when enabled. Session rotation is optional and works even with one slot. Use the same state directory as the daemon.
+
+```sh
+puffkip policy set --fair --max-passes 2 --aging-seconds 30 --dry-run
+puffkip policy set --fair --max-passes 2 --aging-seconds 30 --yes
+puffkip policy show --live --json
+puffkip why JOB_ID --json
+puffkip policy set --no-fair --yes
+```
+
+A foreground trial can use `puffkip daemon --serial --fair` in a fresh isolated home. Explicit daemon mode flags select invocation defaults. Starting without flags reads the saved policy. Settings edits and `policy set --adaptive --max-active 3 --yes` preserve the chosen rotation and its limits. In adaptive mode `policy set --max-active 3 --yes` also works. Use `--fair` when changing either rotation limit. Before downgrading to a daemon that rejects unknown policy fields, disable rotation and verify the saved file with `policy show --json`. A full `policy reset --yes` restores all defaults.
+
+* Each eligible session contributes its oldest ticket. Missing, conflicting and legacy session evidence share one FIFO lane. The daemon prefers a session absent from the last 160 distinct sessions served, then the least recently served, breaking ties by ticket. The only session key is the private enqueue digest. Attribution is a scheduling hint. A caller can declare a new session, but cannot override the safety checks or pass bounds.
+* Every grant counts once against each earlier eligible waiter it passes. Cancelled tickets and cooldown holds are ineligible. Passing stops at **2 passes** or **30 seconds** by default, whichever comes first. The ranges are 0–8 and 1–600 seconds. Zero passes disables all overtaking, including backfill. A protected ticket can still wait behind older work. When first eligible in line, it gets the next safe opportunity. No elapsed time guarantees a start.
+* A memory blocker can be crossed only under the adaptive backfill size, scan and pass limits as well. Serial rotation only reorders work that fits. Drain, pressure, CPU, freshness, uncertain ownership, cooldown, slot and memory rules remain in force. The order is fixed at offer time and safety is checked again on confirmation.
+* For example, with A1 running, then A2, B1, C1 and A3 queued in that order, two passes allow B1 and C1 to start before A2. A3 cannot pass A2. If A2 has aged before the first slot opens, A2 keeps its place.
+* In `why`, inspect `result.Job.decision.evidence.fairness` for `passes`, `max_passes`, `wait_ms`, `aging_ms`, `protected` and the selected ticket if one can run. Check the decision reasons for remaining blockers. The dashboard shows passes and age in the selected job details. A `plan` request has no queued session and previews a tail request.
+* Live policy changes keep queue ages, passes and recent turns. Cancelling a waiter never clears another waiter's passes. A restart reloads the saved policy. Stream-bound pending requests become cancelled and unresolved grants remain fenced. The daemon discards the old turn order and monotonic timers, never recreates those requests and never retries a command.
+
+For an isolated native smoke test, run `python3 -B scripts/test_fairness.py PATH_TO_BINARY` from the checkout. It imports the adjacent test helpers and needs one 32 MiB slot. It runs short shell fixtures with temporary homes. The deterministic Rust tests use synthetic capacity and clock inputs.
 
 ## Local prevention
 

@@ -1533,6 +1533,23 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_save_preserves_fairness_and_limits() {
+        let mut s = snapshot();
+        let fair = Some(crate::adaptive::Fairness {
+            max_passes: 0,
+            aging_seconds: 9,
+        });
+        s.values.policy.fairness = fair;
+        let mut editor = Editor::new(s, false, false);
+        press(&mut editor, KeyCode::Right);
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Right);
+        press(&mut editor, KeyCode::Char('S'));
+        assert_eq!(press(&mut editor, KeyCode::Enter), Action::Save);
+        assert_eq!(editor.draft.policy.max_active, 3);
+        assert_eq!(editor.draft.policy.fairness, fair);
+    }
+    #[test]
     fn save_validates_shows_confirm_and_enter_returns_to_editing() {
         let mut editor = Editor::new(snapshot(), false, false);
         press(&mut editor, KeyCode::Right);

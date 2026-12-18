@@ -395,6 +395,8 @@ def test_live_apply():
         env = env_for(home)
         with isolated_daemon(home, env):
             assert live_policy(env, home) == (False, 1)
+            cli_ok(env, home, "policy", "set", "--fair", "--max-passes", "1",
+                   "--aging-seconds", "42", "--yes")
             with terminal(home, env, ["top"], width=80, height=24) as app:
                 open_settings(app, extra=("serial",))
                 app.send(b"\x1b[C")
@@ -412,6 +414,9 @@ def test_live_apply():
             assert live_policy(env, home) == (True, 2)
             disk = disk_policy(env, home)
             assert disk["adaptive"] is True and disk["max_active"] == 2, disk
+            assert disk["fairness"] == {"max_passes": 1, "aging_seconds": 42}
+            live = cli_json(env, home, "policy", "show", "--live", "--json")
+            assert live["values"]["policy"]["fairness"] == disk["fairness"]
     print("Live Settings apply, confirm, live policy and terminal restoration: OK")
 
 

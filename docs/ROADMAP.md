@@ -1,6 +1,6 @@
 # Puffkip roadmap
 
-**0.11.0 candidate · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24 adds duplicate advisories. R25–R27 remain proposals in dependency order with no release assignment. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
+**0.11.0 candidate · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24 adds duplicate advisories and R25 adds [opt-in session rotation](OPERATIONS.md#session-fairness). R26–R27 remain proposals in dependency order with no release assignment. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
 
 | Round | Operator question | Intended outcome |
 | --- | --- | --- |
@@ -55,7 +55,7 @@ Request-ID replay protection and verified nested reuse already exist. Compare **
 
 ## R25 · Optional fairness and bounded waiting
 
-Keep FIFO and existing bounded backfill as the default. Evaluate opt-in rotation among attributable sessions, FIFO within each session and a shared fallback for unknown origins. Publish a maximum number of eligible passes and an aging threshold. At either bound, protect the oldest eligible waiter from further overtaking. Explain passes, elapsed wait and current blockers in `why`. A wall-clock start cannot be guaranteed while capacity is unavailable.
+Keep FIFO and existing bounded backfill as the default. Support opt-in rotation among attributable sessions, FIFO within each session and a shared fallback for unknown origins. Publish a maximum number of eligible passes and an aging threshold. At either bound, protect the oldest eligible waiter from further overtaking. Explain passes, elapsed wait and current blockers in `why`. A wall-clock start cannot be guaranteed while capacity is unavailable.
 
 **Acceptance.** Replay continuous arrivals from three sessions with one large waiter and a configured two-pass cap. Require at most two eligible passes, admission at the next safe opportunity once protected, and no bypass of drain, pressure, uncertain work or memory margins. Compare median, P95 and maximum wait per session against FIFO. Verify unchanged default ordering and behavior across restart and cancellation.
 
@@ -285,3 +285,25 @@ One OpenCode worker supplied the private matcher and another supplied the two-cl
 In the eight-pair synthetic trace, the identical pair warned. Changing the project, flags, branch, checkout or workload produced five correct negatives and zero cross-project matches. Against actual input equivalence there was one deliberate false positive after a dirty edit and one miss with missing evidence. These are fixture counts, not measured production rates. The warning explicitly allows for unobserved inputs.
 
 Apple Silicon passed formatting, strict Clippy, 544 unit tests, 49 integration tests and the origin, group and duplicate smoke scripts. The bounded stress case runs separately in the batch gate. With advisories on and off, two independent clients retained FIFO order, independent streams and exit codes. The fixed-sampler test observed 0 and 7. The native fake-tool smoke observed 7 and 9 with no suppressed launches or persisted warning field. Heavy checks used serialized Puffkip reservations.
+
+Independent R24 preliminary QA also exercised two sessions, changed arguments and a second worktree. The four invocations returned 0, 17, 0 and 0 independently.
+
+## R25 evidence · bounded session rotation
+
+One OpenCode worker implemented policy configuration and one implemented the pure selector and replay. The coordinator integrated selection, live and offline policy edits, decision evidence, dashboard and CLI output, restart handling and smoke tests. Rotation defaults to off. The selector prioritizes previously unseen sessions and then the least recently served session, preserving eligible FIFO within each session and one shared fallback lane.
+
+The deterministic replay in `src/rotation.rs` submits a large A ticket at time zero with two seconds of service. It first fits at 3 s. Fourteen smaller tickets arrive one per second starting at zero, cycling B, C, A with one second of service each. The replay compares strict FIFO against rotation with two passes, a 60 s aging threshold and small jobs allowed to backfill. B and C each pass the large ticket once. At 2 s no third ticket can pass. A starts at 3 s. These five waits per session describe this synthetic trace only.
+
+| Session | FIFO median / P95 / max (s) | Rotation median / P95 / max (s) |
+| --- | --- | --- |
+| A | 5 / 5 / 5 | 5 / 5 / 5 |
+| B | 5 / 5 / 5 | 2 / 2 / 2 |
+| C | 5 / 5 / 5 | 2 / 2 / 2 |
+
+Fixed readings covered shared unknown origins, cancellation of an earlier ticket, memory limits, disabled backfill, CPU closure and recovery, pressure, drain and uncertain work. The isolated daemon test changed maximum concurrency with and without a mode flag, returned to serial, restarted with saved rotation, and counted two passes before granting the protected ticket. A second restart cancelled the outstanding queued request and retained the uncertain grant as a blocker. No command was replayed.
+
+The native smoke in `scripts/test_fairness.py` ran five 32 MiB requests per case. Serial FIFO, zero passes and the one-second age barrier produced A1 A2 B1 C1 A3. Two passes with a 60-second threshold produced A1 B1 C1 A2 A3. The coordinator ran formatting, strict Clippy, 557 unit tests, 50 integration tests and a separate 100-client fixture in batches of eight on Apple Silicon. Heavy checks ran serially through Puffkip.
+
+The 80-column live Settings test switched from serial to adaptive and verified that one pass and a 42-second threshold remained in both the running and saved policies. Additional checks passed for legacy policy files, PTY restoration, stale edit rejection, SQLite, origin, grouped MCP queries, integration management, offline installation, release assets, mocked downloads and maintenance rollback. No real service or release was changed.
+
+Both duplicate and rotation smoke scripts passed against the optimized Apple Silicon binary. The Linux x86-64 musl build cross-compiled with bundled SQLite and was checked as a static PIE. Cross-compilation does not exercise the Linux runtime.

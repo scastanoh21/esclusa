@@ -52,7 +52,7 @@ impl Queue {
             self.config.cpu_low,
         );
     }
-    fn raw(&self, bytes: u64, ticket: u64, head: u64, backfill: bool) -> Decision {
+    pub(super) fn raw(&self, bytes: u64, ticket: u64, head: u64, backfill: bool) -> Decision {
         let mut uncertain = false;
         let mut credited = 0u64;
         let active: Vec<_> = self
@@ -175,6 +175,7 @@ impl Queue {
         let Some(job) = self.state.jobs.get(index) else {
             return;
         };
+        self.turns.served(self.session(job.ticket));
         self.overtakes.retain(|t, _| {
             *t > job.ticket
                 || self.state.jobs[..index]
@@ -198,6 +199,30 @@ impl Queue {
             .iter()
             .find(|j| self.eligible(j))
             .map_or(ticket, |j| j.ticket);
+        if let Some(f) = self.config.fairness {
+            let turn = self.turn(f);
+            let selected = turn.map(|(i, _)| self.state.jobs[i].ticket);
+            let mut d = self.raw(bytes, ticket, selected.unwrap_or(head), false);
+            if let Some(e) = &mut d.evidence {
+                e.head = head;
+                e.bypasses = self.overtakes.get(&head).copied().unwrap_or_default();
+                e.backfill = selected == Some(ticket) && turn.is_some_and(|(_, b)| b);
+                if ticket != u64::MAX {
+                    let passes = self.overtakes.get(&ticket).copied().unwrap_or_default();
+                    let wait_ms = self.wait_ms(ticket);
+                    let aging_ms = f.aging_seconds * 1000;
+                    e.fairness = Some(policy::FairEvidence {
+                        passes,
+                        max_passes: f.max_passes,
+                        wait_ms,
+                        aging_ms,
+                        protected: passes >= f.max_passes || wait_ms >= aging_ms,
+                        selected,
+                    });
+                }
+            }
+            return d;
+        }
         let backfill = ticket != head
             && self
                 .backfill((ticket == u64::MAX).then_some(bytes))
@@ -211,6 +236,7 @@ mod tests {
     use super::*;
     fn queue(dir: &Path) -> Queue {
         let mut q = Queue {
+            turns: Default::default(),
             duplicates: Default::default(),
             epoch: String::new(),
             generation: 0,
@@ -271,6 +297,73 @@ mod tests {
         assert_eq!(q.decision(200, 5).outcome, Outcome::Wait);
         q.reading.sample.as_mut().unwrap().available = 800;
         assert_eq!(q.decision(700, 2).outcome, Outcome::Grant);
+    }
+    #[test]
+    fn fair_passes_respect_every_blocker_and_survive_cancellation() {
+        use crate::{
+            integration::{Attribution, Source},
+            origin::{Confidence, Evidence, Field, Origin},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = queue(dir.path());
+        let fair = crate::adaptive::Fairness::default();
+        q.config.fairness = Some(fair);
+        // All unknowns form one FIFO lane, even when small jobs fit.
+        assert_eq!(q.turn(fair), None);
+        for (ticket, id) in [(3, "b"), (4, "c"), (5, "d")] {
+            let session = Field {
+                value: Some(id.repeat(64)),
+                source: Evidence::Declared,
+                confidence: Confidence::Medium,
+            };
+            q.state.attributions.insert(
+                ticket,
+                Attribution {
+                    source: Source::Shell,
+                    terminal: None,
+                    parent: None,
+                    workspace: None,
+                    degraded: false,
+                    origin: Some(Box::new(Origin {
+                        version: 1,
+                        session,
+                        ..Default::default()
+                    })),
+                },
+            );
+        }
+        assert_eq!(q.turn(fair), Some((2, true)));
+        q.config.backfill_mib = 0;
+        assert_eq!(q.turn(fair), None);
+        q.config.backfill_mib = 256;
+        q.state.draining = true;
+        assert_eq!(q.turn(fair), None);
+        q.state.draining = false;
+        q.reading.sample.as_mut().unwrap().pressure_closed = true;
+        assert_eq!(q.turn(fair), None);
+        q.reading.sample.as_mut().unwrap().pressure_closed = false;
+        q.cpu.update(500, Some(8500), 85, 65);
+        assert_eq!(q.turn(fair), None);
+        for ms in (1000..=4000).step_by(500) {
+            q.cpu.update(ms, Some(6500), 85, 65);
+        }
+        for i in [2, 3] {
+            assert_eq!(q.turn(fair), Some((i, true)));
+            q.state.transition(i, Phase::Running).unwrap();
+            q.record_grant(i);
+            q.state.transition(i, Phase::Finished(0)).unwrap();
+        }
+        q.state.transition(0, Phase::Cancelled).unwrap();
+        assert_eq!(q.turn(fair), None);
+        let e = q.decision(700, 2).evidence.unwrap().fairness.unwrap();
+        assert!(e.protected);
+        assert_eq!(e.passes, 2);
+        q.reading.sample.as_mut().unwrap().available = 800;
+        assert_eq!(q.turn(fair), Some((1, false)));
+        q.state.transition(4, Phase::Uncertain).unwrap();
+        q.reading.sample.as_mut().unwrap().available = 2000;
+        assert!(q.decision(700, 2).evidence.unwrap().uncertain);
+        assert_eq!(q.turn(fair), None);
     }
     #[test]
     fn no_shortcut_around_safety_or_serial_mode() {

@@ -18,9 +18,11 @@ use std::{
 };
 
 mod admission;
+mod fair;
 mod settings;
 struct Queue {
     epoch: String,
+    turns: fair::Turns,
     duplicates: crate::duplicates::Index,
     generation: u64,
     protection: crate::prevention::Protection,
@@ -240,6 +242,7 @@ impl Queue {
                     }
                     let i = self.state.enqueue_work(id, bytes,hint.filter(|_|self.book.enabled()))?;
                     let ticket=self.state.jobs[i].ticket;
+                    self.turns.arrived.insert(ticket,self.now());
                     if warn_duplicates {
                         self.duplicates.insert(ticket,self.now(),&self.epoch,key,hint,
                             self.state.attributions.get(&ticket).and_then(|a|a.origin.as_deref()));
@@ -464,6 +467,12 @@ impl Queue {
             self.ignore_before = 0;
             self.overtakes.clear();
         }
+        self.turns.arrived.retain(|t, _| {
+            self.state
+                .jobs
+                .binary_search_by_key(t, |j| j.ticket)
+                .is_ok_and(|i| self.state.jobs[i].phase == Phase::Queued)
+        });
         self.duplicates.prune(self.now(), &self.state.jobs);
         self.keys.retain(|t, _| {
             self.streams
@@ -655,7 +664,11 @@ impl Queue {
         let Some(first) = self.state.jobs.iter().position(|j| self.eligible(j)) else {
             return Ok(());
         };
-        let i = self.backfill(None).unwrap_or(first);
+        let i = if let Some(f) = self.config.fairness {
+            self.turn(f).map_or(first, |(i, _)| i)
+        } else {
+            self.backfill(None).unwrap_or(first)
+        };
         let job = self.state.jobs[i].clone();
         let decision = self.decision(job.bytes, job.ticket);
         if decision.outcome == Outcome::Wait {
@@ -677,7 +690,13 @@ impl Queue {
         if !respond(&mut socket, &self.state.host, Reply::Offer(job.clone()))
             || !matches!(ipc::receive::<Request>(&mut socket),Ok(Request::Confirm{id,ticket}) if id==job.id && ticket==job.ticket)
             || !ipc::connected(&socket).unwrap_or(false)
-            || self.decision(job.bytes, job.ticket).outcome != Outcome::Grant
+            // The synchronous offer fixes ordering. Recheck all resource gates
+            // without cancelling an offered job if an age boundary elapsed.
+            || (if self.config.fairness.is_some() {
+                self.raw(job.bytes,job.ticket,job.ticket,false)
+            } else {
+                self.decision(job.bytes,job.ticket)
+            }).outcome != Outcome::Grant
         {
             self.state.transition(i, Phase::Cancelled)?;
             respond(&mut socket, &self.state.host, self.view(i));
@@ -773,6 +792,7 @@ fn serve_inner(
     }
     let state = State::open(dir)?;
     let mut queue = Queue {
+        turns: Default::default(),
         duplicates: Default::default(),
         epoch: crate::client::random_job_id()?,
         generation: 0,
@@ -865,6 +885,7 @@ mod tests {
         state.transition(index, Phase::Running)?;
         let (server, mut client) = UnixStream::pair()?;
         let mut queue = Queue {
+            turns: Default::default(),
             duplicates: Default::default(),
             epoch: String::new(),
             generation: 0,

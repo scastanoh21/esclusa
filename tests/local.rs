@@ -62,7 +62,7 @@ impl Host {
         self.stop.store(false, Ordering::Release);
         let flag = self.stop.clone();
         self.worker = Some(thread::spawn(move || {
-            daemon::serve(&path, Fixed(false), 2048 << 20, &flag)
+            daemon::serve_options(&path, Fixed(false), 2048 << 20, &flag, Default::default())
         }));
         let start = Instant::now();
         while UnixStream::connect(self.dir.path().join("socket")).is_err() {
@@ -1139,6 +1139,7 @@ fn adaptive_two_children_overlap_and_second_root_reuses_without_a_ticket() {
         cpu_low: 65,
         backfill_mib: 256,
         max_bypasses: 2,
+        fairness: None,
     });
     let home = h.dir.path();
     let launch = |id: &str| {
@@ -1640,4 +1641,106 @@ fn grouped_live_queue_separates_reservation_from_requests_and_reports_drain() {
     }
     drop(waiting);
     finish(&mut active, 1);
+}
+
+#[test]
+fn live_rotation_preserves_policy_and_restart_fences_outstanding_tickets() {
+    use puffkip::{
+        integration::{Attribution, Source},
+        origin::{Confidence, Evidence, Field, Origin},
+    };
+    let mut h = Host::new();
+    for args in [
+        &[
+            "--adaptive",
+            "--fair",
+            "--max-passes",
+            "2",
+            "--aging-seconds",
+            "120",
+        ][..],
+        &["--max-active", "3"],
+        &["--adaptive", "--max-active", "4"],
+        &["--serial"],
+    ] {
+        let out = h.cli(&[&["policy", "set"][..], args, &["--yes"]].concat());
+        assert!(out.status.success(), "{:?}", out);
+        let f = settings_snapshot(&h).values.policy.fairness.unwrap();
+        assert_eq!((f.max_passes, f.aging_seconds), (2, 120));
+    }
+    h.restart();
+    assert_eq!(
+        settings_snapshot(&h)
+            .values
+            .policy
+            .fairness
+            .unwrap()
+            .aging_seconds,
+        120
+    );
+    let submit = |ticket: u64, id: &str| {
+        let session = Field {
+            value: Some(id.repeat(64)),
+            source: Evidence::Declared,
+            confidence: Confidence::Medium,
+        };
+        let mut s = h.send(Request::Submit {
+            warn_duplicates: false,
+            key: None,
+            hint: None,
+            attribution: Some(Attribution {
+                origin: Some(Box::new(Origin {
+                    version: 1,
+                    session,
+                    ..Default::default()
+                })),
+                source: Source::Shell,
+                terminal: None,
+                parent: None,
+                workspace: None,
+                degraded: false,
+            }),
+            id: ticket.to_string(),
+            bytes: 1 << 20,
+        });
+        assert!(matches!(reply(&mut s),Reply::Queued(j) if j.ticket==ticket));
+        s
+    };
+    let mut first = submit(1, "a");
+    grant(&mut first, 1);
+    let mut a = submit(2, "a");
+    let mut b = submit(3, "b");
+    let mut c = submit(4, "c");
+    let _last = submit(5, "a");
+    finish(&mut first, 1);
+    grant(&mut b, 3);
+    finish(&mut b, 3);
+    grant(&mut c, 4);
+    let Reply::Job {
+        decision: Some(d), ..
+    } = h.call(Request::Why { id: "2".into() }).result
+    else {
+        panic!()
+    };
+    let f = d.evidence.unwrap().fairness.unwrap();
+    assert!(f.protected && f.passes == 2 && f.wait_ms > 0);
+    finish(&mut c, 4);
+    grant(&mut a, 2);
+    h.restart();
+    for (id, phase) in [("2", Phase::Uncertain), ("5", Phase::Cancelled)] {
+        assert!(
+            matches!(h.call(Request::Why{id:id.into()}).result,Reply::Job{job,..} if job.phase==phase)
+        );
+    }
+    let _new = h.submit(6);
+    let Reply::Job {
+        decision: Some(d), ..
+    } = h.call(Request::Why { id: "6".into() }).result
+    else {
+        panic!()
+    };
+    assert_eq!(d.outcome, puffkip::policy::Outcome::Wait);
+    let e = d.evidence.unwrap();
+    assert!(e.uncertain);
+    assert_eq!(e.fairness.unwrap().passes, 0);
 }

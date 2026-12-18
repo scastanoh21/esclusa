@@ -1145,6 +1145,18 @@ fn write_decision(out: &mut impl Write, decision: &crate::policy::Decision) -> i
                 e.cooldown_ms.unwrap_or_default()
             )?;
         }
+        if let Some(f) = &e.fairness {
+            writeln!(
+                out,
+                "fairness passes={}/{} wait_ms={} aging_ms={} protected={} selected={}",
+                f.passes,
+                f.max_passes,
+                f.wait_ms,
+                f.aging_ms,
+                f.protected,
+                f.selected.map_or_else(|| "none".into(), |t| t.to_string())
+            )?;
+        }
         if e.adaptive || e.uncertain {
             writeln!(
                 out,

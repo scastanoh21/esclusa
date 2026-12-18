@@ -38,6 +38,7 @@ mod project;
 pub mod protocol;
 mod registry;
 pub mod reports;
+mod rotation;
 pub mod runner;
 pub mod runtime;
 pub mod schedule;

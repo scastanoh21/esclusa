@@ -119,6 +119,9 @@ pub(crate) fn reason(d: &crate::policy::Decision) -> String {
             format!("Waiting for memory · {} MiB after margin", d.budget >> 20)
         }
         Some(Pressure) => "Waiting for pressure recovery".into(),
+        Some(BehindHead) if d.evidence.as_ref().is_some_and(|e| e.fairness.is_some()) => {
+            "Waiting for session turn".into()
+        }
         Some(BehindHead) => "Behind an earlier ticket".into(),
         Some(AtCapacity) => "Concurrency limit reached".into(),
         Some(Impossible) => "Request exceeds capacity".into(),

@@ -88,6 +88,8 @@ Use `puffkip learning show typecheck` to compare observed tree peaks with the au
 
 A new queue runs one heavy job at a time. To try two slots in a foreground daemon on an isolated host, use `puffkip daemon --adaptive --max-active 2`. For a managed service, preview `puffkip policy set --adaptive --dry-run` and review the [limits and live policy controls](docs/OPERATIONS.md#adaptive-admission). Use `puffkip policy show --live` for the running policy and `puffkip policy show` for the saved one.
 
+To [rotate between sessions](docs/OPERATIONS.md#session-fairness) without adding slots, run `puffkip policy set --fair --max-passes 2 --aging-seconds 30 --yes`. Inspect a waiting ticket with `puffkip why ID`. Use `puffkip policy set --no-fair --yes` to restore the previous ordering rules.
+
 Press **s** in `puffkip top` for Settings. Move with ↑/↓, adjust with ←/→ or Enter, then press **S** to review changes and Enter to confirm. Esc backs out. Try it without writes in `puffkip top --demo`. For scripts, `puffkip policy set --adaptive --max-active 2 --yes` and `puffkip policy set --serial --yes` apply live and persist. Running jobs keep their slots.
 
 ## Updates since 0.6.0
