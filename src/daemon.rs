@@ -309,6 +309,7 @@ impl Queue {
                     let usage=self.usage.tree(j.ticket);
                     let decision=(j.phase==Phase::Queued).then(||self.decision(j.bytes,j.ticket));
                     crate::views::Metric{
+                        io:(j.phase==Phase::Running).then(||self.usage.io(j.ticket)),
                         duplicate_of:self.duplicates.earlier(j.ticket,self.now(),jobs),
                         ticket:j.ticket,phase:j.phase.clone(),rss_bytes:usage.and_then(|(_,v)|v),
                         age_ms:usage.map(|(at,_)|at.elapsed().as_millis() as u64),

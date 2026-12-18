@@ -557,7 +557,7 @@ fn group_row_lines(
         "{marker}{}  queued {}  running {}  uncertain {}  reserved {}  tree RSS {}",
         group.label, group.queued, group.running, group.uncertain, reserved, rss
     );
-    if single.chars().count() as u16 <= inner_width {
+    let mut lines = if single.chars().count() as u16 <= inner_width {
         vec![Line::styled(single, style)]
     } else {
         vec![
@@ -570,7 +570,11 @@ fn group_row_lines(
             ),
             Line::styled(format!("  reserved {}  tree RSS {}", reserved, rss), style),
         ]
+    };
+    if let Some(io) = &group.io {
+        lines.push(Line::styled(format!("  {}", io.line()), theme.muted()));
     }
+    lines
 }
 
 fn observed_lines(observed: &Observed, inner_width: u16, theme: Theme) -> Vec<Line<'static>> {
@@ -648,6 +652,9 @@ fn job_detail_lines(item: &Item, theme: Theme) -> Vec<Line<'static>> {
         Line::styled(format!("{current}  Local lookup only"), theme.muted()),
     ];
 
+    if let Some(io) = &item.io {
+        lines.push(Line::styled(io.line(), theme.muted()));
+    }
     let evidence: Vec<&String> = item
         .evidence
         .iter()
@@ -704,6 +711,7 @@ mod tests {
         View {
             groups: vec![
                 Group {
+                    io: Some(crate::usage::Io::demo()),
                     key: "opaque-session-key-a".to_owned(),
                     label: "Session S-7K".to_owned(),
                     queued: 2,
@@ -713,6 +721,7 @@ mod tests {
                     rss_bytes: Some(1536 * MIB),
                 },
                 Group {
+                    io: None,
                     key: "opaque-session-key-b".to_owned(),
                     label: "Session T-2F".to_owned(),
                     queued: 0,
@@ -726,6 +735,7 @@ mod tests {
                 Item {
                     duplicate_of: None,
                     group_key: "opaque-session-key-a".into(),
+                    io: None,
                     ticket: 42,
                     work: "typecheck".to_owned(),
                     phase: "queued".to_owned(),
@@ -750,6 +760,7 @@ mod tests {
                 Item {
                     duplicate_of: None,
                     group_key: "opaque-session-key-a".into(),
+                    io: None,
                     ticket: 43,
                     work: "lint".to_owned(),
                     phase: "running".to_owned(),
@@ -877,6 +888,7 @@ mod tests {
             assert!(text.contains("tree RSS 1.5 GiB"));
             assert!(text.contains("tree RSS unknown"));
             assert!(text.contains("Observed external"));
+            assert!(text.contains("I/O R 8192 W 4096 B / 500 ms · demo · complete"));
             assert!(text.contains("coverage partial"));
             assert!(text.contains("observed tree RSS 768 MiB"));
             assert!(text.contains("sample age 2500 ms"));

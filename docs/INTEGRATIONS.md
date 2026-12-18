@@ -206,3 +206,18 @@ The default submitting client asks for a warning when a recognized local build l
 The daemon keeps at most 160 entries for less than five minutes from enqueue. A fresh private daemon key scopes the digest of the workload, Git project, worktree, branch and command key. The command key covers the working directory, executable spelling, exact arguments and build mode. The comparison works across agent sessions and never reads file contents or runs Git. Changed files, commits on the same branch, environment and tool versions can differ despite a match. Different executable spellings can cause misses. Missing Git evidence, detached HEAD, Docker and unclassified work abstain. Expiry, completion, cancellation, uncertain ownership or restart ends eligibility. The index and warning are absent from stored jobs.
 
 A match never suppresses a launch, merges output, shares a reservation, cancels work or changes order. Existing same-request replay and verified nested reuse remain separate. Use `python3 -B scripts/test_duplicates.py PATH` for an optional native smoke in an isolated home with a fake tool. It requires a safe 32 MiB slot. The Rust integration test uses a fixed synthetic sampler.
+
+## Live session I/O
+
+Run `puffkip status --group-by session --json` or press **g** in `puffkip top` and select sessions. Grouped read-only MCP status carries the same `io` objects. For each active ticket and group, `read_bytes` and `write_bytes` are deltas for one `interval_ms`, measured in bytes. Use `sample` to avoid summing the same interval on repeated polls. It resets on restart. A group can span pages and its total covers every matching live ticket in that group. Never sum repeated page totals.
+
+| Source | What contributes |
+| --- | --- |
+| `proc_logical` on Linux | Logical `rchar` and `wchar` from the process's individual task files. These can include cached reads and pipes. Task files avoid counting reaped children again in a parent. No cgroup counters are added. |
+| `rusage_disk` on macOS | The process disk byte fields of `proc_pid_rusage` V2. Cache hits, buffering and deferred writes may yield zero during a busy interval. |
+
+The two sources have different meanings. Neither measures device saturation. Puffkip makes no I/O admission or throttling decisions. Only managed process trees are sampled. A verified process belongs to its nearest reservation. No per-process counters, paths or filenames are persisted.
+
+Coverage describes visible endpoints. **Complete** requires comparable counters for all observed members, **partial** reports only the measured subset and **unknown** uses null bytes when no trustworthy delta is available. Tickets without an active measurement can have null `io`. No observation can recover a child born and gone between scans, an invisible process or work delegated outside the tree. `members` counts usable processes and `missed_members` counts gaps detected across endpoints. Changed ownership, counter regression, thread churn, permission errors, PID reuse and overflow invalidate affected deltas. Linux limits each member to 256 threads. Different sample windows cannot be summed.
+
+The target sampling period is 500 ms. A gap over two seconds requires a new baseline. Results expire after 1.5 seconds. `scan_us` is elapsed time for the shared native usage scan including CPU and RSS. `missed_intervals` tracks discarded scans and invalid intervals since daemon startup. It does not estimate wholly invisible work. Run `python3 -B scripts/test_io.py PATH_TO_BINARY` from the checkout for a short isolated 48 MiB writer and reader with the native sampler.

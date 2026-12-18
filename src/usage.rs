@@ -11,12 +11,18 @@ pub(crate) struct Usage {
     private: Option<u64>,
 }
 
+mod counters;
+mod interval;
 mod native;
+mod report;
+pub(crate) use report::Io;
+type Scan = std::io::Result<(Vec<Row>, u64)>;
 struct Row {
     id: Identity,
     rss: Option<u64>,
     private: Option<u64>,
     cpu_ns: Option<u64>,
+    io: Option<counters::Reading>,
 }
 type Rows = BTreeMap<u32, Row>;
 #[derive(Default)]
@@ -24,7 +30,12 @@ pub(crate) struct Tracker {
     prev: Rows,
     at: Option<Instant>,
     values: BTreeMap<u64, Usage>,
-    worker: Option<JoinHandle<std::io::Result<Vec<Row>>>>,
+    worker: Option<JoinHandle<Scan>>,
+    prev_roots: Vec<(u64, Identity)>,
+    io: BTreeMap<u64, Io>,
+    scan_us: u64,
+    missed: u64,
+    sample: u64,
     began: Option<Instant>,
 }
 
@@ -56,6 +67,30 @@ impl Tracker {
             .and_then(|at| now.checked_duration_since(at))
             .map(|d| d.as_nanos())
             .filter(|n| *n > 0 && *n <= 2_000_000_000);
+        let interval_ms = delta
+            .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
+            .filter(|n| *n > 0);
+        if self.at.is_some() && interval_ms.is_none() {
+            self.missed = self.missed.saturating_add(1);
+        }
+        self.sample = self.sample.saturating_add(1);
+        let counters = interval::compute(&self.prev, &rows, &self.prev_roots, roots);
+        self.io = roots
+            .iter()
+            .map(|(ticket, _)| {
+                (
+                    *ticket,
+                    Io::from_delta(
+                        counters.get(ticket).unwrap_or(&interval::Delta::default()),
+                        interval_ms,
+                        self.sample,
+                        self.scan_us,
+                        self.missed,
+                    ),
+                )
+            })
+            .collect();
+        self.prev_roots = roots.to_vec();
         self.values.clear();
         for row in rows.values() {
             let Some(ticket) = owner(row, &rows, roots) else {
@@ -99,27 +134,52 @@ impl Tracker {
                 return;
             }
             if let Some(start) = self.began.take()
-                && let Ok(Ok(rows)) = handle.join()
+                && let Ok(Ok((rows, scan_us))) = handle.join()
                 && start.elapsed().as_millis() <= 1100
             {
+                self.scan_us = scan_us;
                 self.ingest(start, roots, rows);
             } else {
-                self.values.clear();
-                self.prev.clear();
+                self.missed = self.missed.saturating_add(1);
+                self.reset();
             }
         }
         if roots.is_empty() {
-            self.prev.clear();
-            self.values.clear();
-            self.at = None;
+            self.reset();
             return;
         }
         self.began = Some(Instant::now());
         let roots = roots.to_vec();
         self.worker = std::thread::Builder::new()
             .name("job-usage".into())
-            .spawn(move || native::scan(&roots))
+            .spawn(move || {
+                let started = Instant::now();
+                let rows = native::scan(&roots)?;
+                Ok((rows, started.elapsed().as_micros() as u64))
+            })
             .ok();
+        if self.worker.is_none() {
+            self.reset();
+            self.missed = self.missed.saturating_add(1);
+        }
+    }
+    fn reset(&mut self) {
+        self.prev.clear();
+        self.values.clear();
+        self.at = None;
+        self.io.clear();
+        self.prev_roots.clear();
+    }
+    pub fn io(&self, ticket: u64) -> Io {
+        if self.at.is_some_and(|at| at.elapsed().as_millis() <= 1500)
+            && let Some(v) = self.io.get(&ticket)
+        {
+            return v.clone();
+        }
+        Io {
+            missed_intervals: self.missed,
+            ..Io::unknown()
+        }
     }
     fn get(&self, ticket: u64) -> Option<&Usage> {
         self.at.filter(|at| at.elapsed().as_millis() <= 1500)?;
@@ -156,9 +216,34 @@ mod tests {
                 boot: "test".into(),
                 started: pid.into(),
             },
+            io: Some(counters::single((ns, ns))),
             cpu_ns: Some(ns),
             rss: Some(1024),
             private: Some(512),
+        }
+    }
+    #[test]
+    fn missed_interval_discards_delta_and_rebaselines() {
+        let start = Instant::now();
+        let mut t = Tracker::default();
+        let roots = [(1, row(5, 1, 0).id)];
+        for ms in [0, 500, 3000, 3500] {
+            t.ingest(
+                start + std::time::Duration::from_millis(ms),
+                &roots,
+                vec![row(5, 1, ms)],
+            );
+            let data = &t.io[&1];
+            assert_eq!(
+                data.interval_ms,
+                if ms == 500 || ms == 3500 {
+                    Some(500)
+                } else {
+                    None
+                }
+            );
+            assert_eq!(data.read_bytes, data.interval_ms);
+            assert_eq!(data.missed_intervals, u64::from(ms >= 3000));
         }
     }
     #[test]

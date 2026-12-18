@@ -28,6 +28,7 @@ pub(super) fn scan(roots: &[(u64, Identity)]) -> io::Result<Vec<Row>> {
                 Row {
                     id,
                     rss: None,
+                    io: None,
                     cpu_ns: None,
                     private: None,
                 },
@@ -45,6 +46,7 @@ pub(super) fn scan(roots: &[(u64, Identity)]) -> io::Result<Vec<Row>> {
         }
         let row = rows.get_mut(&pid).expect("identified member");
         read(row);
+        row.io = super::counters::read(pid);
         if !crate::identity::inspect(pid)?.is_some_and(|id| same_process(&id, &row.id)) {
             return Err(io::Error::other("process changed during scan"));
         }

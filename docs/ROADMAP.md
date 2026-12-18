@@ -1,6 +1,6 @@
 # Puffkip roadmap
 
-**0.11.0 candidate · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24 adds duplicate advisories and R25 adds [opt-in session rotation](OPERATIONS.md#session-fairness). R26–R27 remain proposals in dependency order with no release assignment. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
+**0.11.0 candidate · R22 and R23.** See [grouped queue views](INTEGRATIONS.md#grouped-queue-views) for the implemented interface. R24 adds duplicate advisories and R25 adds [opt-in session rotation](OPERATIONS.md#session-fairness). R26 adds read-only [session I/O](INTEGRATIONS.md#live-session-io). R27 remains a proposal. The [implementation ledger](#implementation-ledger) records what has actually shipped or passed validation. See the [eight-project comparison](COMPARISON.md) for the design choices and [future evaluation](COMPARISON.md#future-evaluation) for the measurement protocol.
 
 | Round | Operator question | Intended outcome |
 | --- | --- | --- |
@@ -65,8 +65,8 @@ Start with read-only accounting. Report interval, unit, source and coverage alon
 
 | Platform | Proposed evidence | Boundary |
 | --- | --- | --- |
-| Linux | Per-process counters or delegated cgroup v2 I/O counters for a verified scope | Select one source per tree. Missing delegation, access denial or a shared scope limits attribution. |
-| macOS | Evaluate native per-process resource counters on Apple Silicon | Publish only validated fields. Mark unsupported metrics unavailable and document differing semantics. |
+| Linux | Per-thread logical bytes in verified process trees | Select one source per tree. Missing delegation, access denial or a shared scope limits attribution. |
+| macOS | Native process disk counters on Apple Silicon | Publish only validated fields. Mark unsupported metrics unavailable and document differing semantics. |
 
 **Acceptance.** Feed deterministic counter traces on both platforms. Cover overlapping trees, short-lived children, PID reuse, resets and permission failures. Require exact sums for complete traces, no negative or duplicate deltas, and explicit partial or unknown coverage for every incomplete trace. Measure sampling cost and missed intervals. Do not infer disk pressure from bytes alone or enable I/O throttling in this round.
 
@@ -307,3 +307,13 @@ The native smoke in `scripts/test_fairness.py` ran five 32 MiB requests per case
 The 80-column live Settings test switched from serial to adaptive and verified that one pass and a 42-second threshold remained in both the running and saved policies. Additional checks passed for legacy policy files, PTY restoration, stale edit rejection, SQLite, origin, grouped MCP queries, integration management, offline installation, release assets, mocked downloads and maintenance rollback. No real service or release was changed.
 
 Both duplicate and rotation smoke scripts passed against the optimized Apple Silicon binary. The Linux x86-64 musl build cross-compiled with bundled SQLite and was checked as a static PIE. Cross-compilation does not exercise the Linux runtime.
+
+Independent QA for R24 and R25 passed 29 checks on each platform, including cancellation-independent launches, interactive settings, restart and two-pass protection in `why`. [The batch workflow](https://github.com/scastanoh21/puffkip/actions/runs/50227783761) passed Ubuntu and macOS at `d8e4b4e`.
+
+## R26 evidence · live session I/O
+
+Two OpenCode workers supplied the native counters and endpoint attribution. Integration added stable Linux thread sets to avoid counting reaped child activity again and passed the full Darwin V2 structure address to the kernel. A tree uses one source. The nearest verified root owns each observed member. Aggregates reject mismatched sample windows.
+
+Synthetic tests exercised exact sums, real zero versus unknown, overlapping and ambiguous roots, PID and thread reuse, new and vanished children, ownership transfer, denial, overflow, resets and stale gaps. The Apple Silicon smoke ran a single 48 MiB reservation with a temporary reader/writer. The first five distinct valid intervals showed 4,605 µs median and 5,277 µs maximum shared scan cost, zero rejected intervals and up to 81,920 attributed write bytes in an interval. This measures the whole usage scan on one fixture. Linux logical bytes and Darwin disk bytes are intentionally incomparable. Invisible short-lived children remain a blind spot.
+
+A repeat after the demo changes measured 7,615 µs median and 11,790 µs maximum across five intervals, again with zero discarded intervals. Strict Clippy, 575 unit tests, 50 integration tests, the grouped PTY and MCP suite and all four fairness orders passed locally. The separately gated stress case runs in the batch suite.

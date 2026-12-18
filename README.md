@@ -22,6 +22,8 @@ For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agen
 
 In the 0.11 candidate, run `puffkip status --mine` or `puffkip history --mine --since 7d` from an identified agent session. With no reliable session both return an empty result and an explanation. Press **g** in `puffkip top` to [group tickets](docs/INTEGRATIONS.md#grouped-queue-views) by session, agent, project or worktree. Press Enter for the ticket details and **r** to reset.
 
+See [live session I/O](docs/INTEGRATIONS.md#live-session-io) in `puffkip status --group-by session` or the **g** panel. Each interval reports its source and coverage. Linux measures logical I/O and macOS reports disk bytes attributed to processes.
+
 If a new recognized command matches an earlier live ticket, Puffkip can print a [possible duplicate warning](docs/INTEGRATIONS.md#duplicate-advisories). Both commands keep their own reservations, output and exit status. Use `PUFFKIP_DUPLICATE_WARNINGS=0` on a submitting client to exclude its tickets.
 
 ## Watch the queue

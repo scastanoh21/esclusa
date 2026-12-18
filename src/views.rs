@@ -44,6 +44,7 @@ pub(crate) struct View {
 }
 #[derive(Default, Clone, Serialize)]
 pub(crate) struct Group {
+    pub io: Option<crate::usage::Io>,
     pub key: String,
     pub label: String,
     pub queued: usize,
@@ -54,6 +55,7 @@ pub(crate) struct Group {
 }
 #[derive(Default, Clone, Serialize)]
 pub(crate) struct Item {
+    pub io: Option<crate::usage::Io>,
     #[serde(skip)]
     pub group_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,6 +88,8 @@ pub(crate) struct Observed {
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Metric {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io: Option<crate::usage::Io>,
     #[serde(default)]
     pub duplicate_of: Option<u64>,
     pub ticket: u64,
@@ -319,6 +323,7 @@ impl Snapshot {
                     }
                     j.duplicate_of = m.duplicate_of;
                     j.reason = m.reason;
+                    j.io = m.io;
                     j.age_ms = m
                         .age_ms
                         .map(|a| a.saturating_add(at.elapsed().as_millis() as u64));
@@ -377,7 +382,11 @@ impl Snapshot {
             let mut j = r.item.clone();
             j.group_key = r.key(by).to_owned();
             if j.age_ms.is_none_or(|age| age > 1500) {
-                j.rss_bytes = None
+                j.rss_bytes = None;
+                j.io = j.io.map(|io| crate::usage::Io {
+                    missed_intervals: io.missed_intervals,
+                    ..crate::usage::Io::unknown()
+                });
             }
             j.agent = if interactive {
                 match o.agent.text() {
@@ -458,6 +467,12 @@ impl Snapshot {
                 g.queued += 1
             }
             if matches!(j.phase.as_str(), "running" | "uncertain") {
+                let io = j.io.get_or_insert_with(crate::usage::Io::unknown);
+                if let Some(total) = &mut g.io {
+                    total.merge(io);
+                } else {
+                    g.io = Some(io.clone());
+                }
                 g.reserved_bytes = g.reserved_bytes.saturating_add(j.bytes);
                 g.rss_bytes = if g.running + g.uncertain == 0 {
                     j.rss_bytes
@@ -565,7 +580,17 @@ pub(crate) fn cli(f: Filters, history: Option<(i64, u32)>, json: bool) -> io::Re
             g["uncertain"],
             g["reserved_bytes"],
             number(&g["rss_bytes"])
-        )
+        );
+        if let Ok(io) = serde_json::from_value::<crate::usage::Io>(g["io"].clone()) {
+            println!(
+                "  {} · members {} missed {} · scan {} µs · missed intervals {}",
+                io.line(),
+                io.members,
+                io.missed_members,
+                io.scan_us,
+                io.missed_intervals
+            );
+        }
     }
     for j in p["jobs"].as_array().unwrap() {
         let text = |k: &str| j[k].as_str().unwrap_or("unknown");
@@ -634,6 +659,8 @@ pub(crate) fn interactive(host: Option<&str>, by: &str, demo: bool) -> View {
                         "Waiting for memory · 3 GiB after margin"
                     }
                     .into(),
+                    age_ms: (i == 1).then_some(500),
+                    io: (i == 1).then(crate::usage::Io::demo),
                     rss_bytes: (i == 1).then_some(1 << 30),
                     ..Default::default()
                 },
