@@ -138,6 +138,22 @@ echo '{"tag_name":"v9.0.0","draft":false,"prerelease":false}'
             assert "0.5.0" in cli("--version") and status() == (host, False)
             print("Stopped JSON rollback restored open admission after disabling timer")
             return
+        # A previous-version fixture must be rejected before drain or stop.
+        previous = original.parent / "previous"
+        old = original.with_name("puffkip-0.10.0-" + original.name.split("-")[-1])
+        shutil.copy2(original, old)
+        previous.symlink_to(old)
+        cli("policy", "set", "--serial", "--fair", "--yes")
+        policy = home / ".puffkip/policy.json"
+        saved = policy.read_bytes()
+        original_pid = pidfile.read_text()
+        assert "--no-fair" in cli("rollback", ok=False)
+        assert trace == ["start"] and status() == (host, False)
+        assert entry.resolve() == original and previous.resolve() == old
+        assert pidfile.read_text() == original_pid and policy.read_bytes() == saved
+        cli("policy", "set", "--no-fair", "--yes")
+        previous.unlink()
+        old.unlink()
         cli("__scheduled", "apply", ok=False)
         cli("updates", "enable", "--mode", "notify", "--dry-run")
         cli("updates", "enable", "--mode", "notify", "--yes")

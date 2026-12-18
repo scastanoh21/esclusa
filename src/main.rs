@@ -17,6 +17,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Preview local installation ownership, migration and next steps.
+    Onboard(puffkip::onboard::Options),
     /// Inspect private origin evidence by ticket or preview the current context.
     Origin { ticket: Option<u64> },
     #[command(flatten)]
@@ -167,6 +169,7 @@ fn run() -> io::Result<i32> {
         puffkip::legacy::check()?;
     }
     match cli.command {
+        Action::Onboard(opts) => puffkip::onboard::execute(opts, cli.json),
         Action::Origin { ticket } => puffkip::origin::execute(ticket, cli.json),
         Action::Agent { argv } => {
             puffkip::herdr::execute(puffkip::herdr::Command::Exec { argv }, cli.json)

@@ -602,8 +602,28 @@ struct Report {
     steps: Vec<String>,
 }
 
+/// Inspect the definition on disk without contacting a user manager.
+pub(crate) fn target_for(binary: PathBuf) -> io::Result<&'static str> {
+    let (home, state_home, uid) = Environment::base()?;
+    let spec = Spec::build(Kind::current()?, home, state_home, binary, uid)?;
+    // No parent creation during onboarding.
+    match spec.definition_path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("absent"),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    Ok(match inspect_definition(&spec)? {
+        DefinitionState::Current => "current",
+        DefinitionState::Missing => "absent",
+        DefinitionState::Outdated => "different",
+    })
+}
+
 /// Execute one user-service action and return the process exit code.
 pub fn execute(action: Action, dry_run: bool, json: bool) -> io::Result<i32> {
+    if matches!(action, Action::Start | Action::Restart) {
+        crate::onboard::require_single()?;
+    }
     let kind = Kind::current()?;
     let environment = Environment::from_process()?;
     let spec = Spec::build(
@@ -1246,7 +1266,7 @@ fn resolve_binary(home: &Path, current_exe: &Path) -> io::Result<PathBuf> {
     {
         return Ok(link);
     }
-    Ok(current_exe.to_path_buf())
+    Ok(crate::onboard::brew_link(current_exe).unwrap_or_else(|| current_exe.to_path_buf()))
 }
 
 fn launchd_definition(binary: &str, state_home: &str) -> io::Result<String> {

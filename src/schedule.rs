@@ -1271,6 +1271,9 @@ pub(crate) fn configured_mode() -> io::Result<&'static str> {
     ))
 }
 pub(crate) fn change_mode(expected: &str, next: &str) -> io::Result<()> {
+    if next != "off" {
+        crate::onboard::require_release()?;
+    }
     let _guard = crate::distribution::schedule_guard()?;
     if configured_mode()? != expected {
         return Err(io::Error::other("Schedule changed. Reopen to review."));
@@ -1299,6 +1302,9 @@ pub(crate) fn change_mode(expected: &str, next: &str) -> io::Result<()> {
 
 /// Execute one schedule action and return the process exit code.
 pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
+    if matches!(cmd, Command::Enable { .. }) {
+        crate::onboard::require_release()?;
+    }
     let kind = Kind::current()?;
     let spec = Spec::from_environment(kind)?;
     let _guard = match &cmd {

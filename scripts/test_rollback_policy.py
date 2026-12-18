@@ -1,0 +1,50 @@
+"""Offline rollback fence. Optional second argument is an actual 0.10 binary."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+from test_origin import CLI, OLD, daemon
+
+
+def test(home):
+    env = dict(PATH="/usr/bin:/bin", HOME=str(home), PUFFKIP_NO_PROCESS_SCAN="1")
+    entry = home / ".local/bin/puffkip"
+    entry.parent.mkdir(parents=True)
+    root = home / ".local/opt/puffkip"
+    root.mkdir(parents=True)
+    previous = root / "previous"
+    for src, version, link in [(CLI, "0.11.0", entry), (OLD, "0.10.0", previous)]:
+        digest = hashlib.sha256(src.read_bytes()).hexdigest()
+        target = root / f"puffkip-{version}-{digest}"
+        shutil.copy2(src, target)
+        link.symlink_to(target)
+
+    def cli(*args):
+        return sp.check_output([entry, *args], env=env, cwd=home, timeout=30, text=True)
+
+    cli("policy", "set", "--adaptive", "--max-active", "3", "--cpu-high", "88",
+        "--backfill-mib", "33", "--fair", "--yes")
+    policy = home / ".puffkip/policy.json"
+    before = (entry.readlink(), previous.readlink(), policy.read_bytes())
+    result = sp.run([entry, "rollback"], env=env, cwd=home, capture_output=True, timeout=30)
+    assert result.returncode and b"--no-fair" in result.stderr, result
+    assert (entry.readlink(), previous.readlink(), policy.read_bytes()) == before
+    cli("policy", "set", "--no-fair", "--yes")
+    expected = json.loads(before[2])
+    del expected["fairness"]
+    assert json.loads(policy.read_bytes()) == expected
+    cli("rollback")
+    assert (entry.readlink(), previous.readlink()) == (before[1], before[0])
+    if CLI != OLD:
+        assert "0.10.0" in cli("--version")
+    with daemon(entry, env, home):
+        assert json.loads(cli("policy", "show", "--live", "--json"))["values"]["policy"] == expected
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        test(Path(tmp).resolve())
+    print("Offline rollback fence, explicit removal and startup OK. Real 0.10 =", CLI != OLD)

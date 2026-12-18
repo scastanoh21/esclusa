@@ -261,7 +261,7 @@ impl Plan {
         let exe = if link.canonicalize().ok() == Some(current.canonicalize()?) {
             link
         } else {
-            current
+            crate::onboard::brew_link(&current).unwrap_or(current)
         };
         if exe.to_str().is_none() {
             return Err(io::Error::other("expected UTF-8 executable path"));
@@ -784,6 +784,9 @@ pub fn execute(cmd: Command, json: bool) -> io::Result<i32> {
         } => (selection, true, adopt, host),
         Command::Disable(s) => (s, false, false, None),
     };
+    if enable {
+        crate::onboard::require_single()?;
+    }
     let mut plan = Plan::open()?;
     if selection.client == Client::Agy && selection.instructions {
         return Err(io::Error::other(
@@ -820,6 +823,9 @@ pub fn shim_command(cmd: ShimCommand, json: bool) -> io::Result<i32> {
         } => (Some(profile), shell, confirm),
         ShimCommand::Disable(c) => (None, None, c),
     };
+    if profile.is_some() {
+        crate::onboard::require_single()?;
+    }
     let mut plan = Plan::open()?;
     plan.shim_plan(profile, shell.as_deref())?;
     plan.finish(confirm.yes, json)
@@ -835,6 +841,7 @@ fn ask(question: &str) -> io::Result<bool> {
     ))
 }
 pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
+    crate::onboard::require_single()?;
     let interactive = !json
         && !options.non_interactive
         && !options.yes
@@ -952,6 +959,9 @@ pub fn wizard(options: setup::Options, json: bool) -> io::Result<i32> {
     plan.finish(apply && !options.dry_run, json)
 }
 pub fn repair(apply: bool, json: bool) -> io::Result<i32> {
+    if apply {
+        crate::onboard::require_single()?;
+    }
     let mut plan = Plan::open()?;
     for key in plan.manifest.entries.keys().cloned().collect::<Vec<_>>() {
         plan.change(&key, true, false, None)?;

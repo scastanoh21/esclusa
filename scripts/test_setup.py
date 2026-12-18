@@ -1,5 +1,7 @@
 """Exercise first-run setup on a PTY with fake managers and a private daemon."""
 import fcntl
+import hashlib
+import shutil
 import json
 import os
 from pathlib import Path
@@ -19,7 +21,11 @@ def exercise(home):
     tools.mkdir()
     entry = home / ".local/bin/puffkip"
     entry.parent.mkdir(parents=True)
-    entry.symlink_to(BINARY)
+    # Use the verified managed layout, not a foreign executable at the stable path.
+    target = home / ".local/opt/puffkip" / ("puffkip-0.11.0-" + hashlib.sha256(BINARY.read_bytes()).hexdigest())
+    target.parent.mkdir(parents=True)
+    shutil.copy2(BINARY, target)
+    entry.symlink_to(target)
     env = dict(HOME=str(home), TERM="xterm-256color", PATH=str(tools), SHELL="/bin/bash",
                PUFFKIP_NO_PROCESS_SCAN="1", PUFFKIP_ADAPTER_MIB="32", NO_COLOR="1")
     for tool, body in {

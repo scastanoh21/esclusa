@@ -38,7 +38,7 @@ def snapshot(path):
         elif item.is_dir():
             entries.append((rel, "dir", mode))
         else:
-            entries.append((rel, "file", mode, item.read_bytes()))
+            entries.append((rel, "file", mode, hashlib.sha256(item.read_bytes()).digest()))
     return entries
 
 
@@ -215,7 +215,7 @@ class Fixture:
         root = local / "opt" / "puffkip"
         for path in (local, local / "bin", local / "opt", root):
             path.mkdir(mode=0o700)
-        data = b"fixture-previous-binary\n"
+        data = BINARY.read_bytes()
         binary = root / f"puffkip-{CURRENT}-{hashlib.sha256(data).hexdigest()}"
         binary.write_bytes(data)
         binary.chmod(0o700)
@@ -249,7 +249,7 @@ class Fixture:
         if self.activity.exists():
             self.activity.unlink()
         result = subprocess.run(
-            [str(BINARY), *args], cwd=self.home, env=self.env,
+            [str(self.home / ".local/bin/puffkip" if (self.home / ".local/bin/puffkip").is_symlink() else BINARY), *args], cwd=self.home, env=self.env,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25,
         )
         output = result.stdout + result.stderr

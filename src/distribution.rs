@@ -46,7 +46,7 @@ pub fn home() -> io::Result<PathBuf> {
     Ok(home)
 }
 
-fn stopped() -> io::Result<Option<File>> {
+pub(crate) fn stopped() -> io::Result<Option<File>> {
     let dir = match runtime::existing_directory() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
@@ -217,6 +217,7 @@ pub fn install(archive_hash: &str) -> io::Result<i32> {
     if archive_hash.len() != 64 || !archive_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid("expected SHA-256"));
     }
+    crate::onboard::before_install()?;
     let _state = stopped()?;
     let install = Install::open(true)?;
     let _ = install.target(&install.link)?;
@@ -224,7 +225,7 @@ pub fn install(archive_hash: &str) -> io::Result<i32> {
     let dest = stage(&install, &env::current_exe()?, VERSION)?;
     install.activate(&dest)?;
     println!(
-        "Installed {SLUG} {VERSION} at {}\nArchive SHA-256 {archive_hash}\nRun {SLUG} init to preview integrations.",
+        "Installed {SLUG} {VERSION} at {}\nArchive SHA-256 {archive_hash}\nRun {SLUG} onboard for next steps. Agent setup is optional.",
         install.link.display()
     );
     Ok(0)
@@ -254,6 +255,7 @@ fn stage(install: &Install, binary: &Path, version: &str) -> io::Result<PathBuf>
 }
 
 pub fn rollback(wait: u64) -> io::Result<i32> {
+    crate::onboard::require_release()?;
     let install = Install::open(false)?;
     let next = install
         .target(&install.previous)?
@@ -282,6 +284,7 @@ pub fn rollback(wait: u64) -> io::Result<i32> {
 }
 
 pub fn uninstall(apply: bool) -> io::Result<i32> {
+    crate::onboard::require_release()?;
     let install = Install::open(false)?;
     if crate::schedule::installed()? {
         return Err(invalid(
@@ -387,6 +390,7 @@ printf '%s' "$selected" > "$stage/version"
 }
 
 pub fn update(mut opts: Update, json: bool, automatic: bool) -> io::Result<i32> {
+    crate::onboard::before_update()?;
     if !automatic && opts.repo.is_none() && opts.from.is_none() {
         opts.repo = env::var("PUFFKIP_REPO").ok().filter(|s| !s.is_empty());
     }
@@ -430,6 +434,7 @@ pub fn update(mut opts: Update, json: bool, automatic: bool) -> io::Result<i32> 
     if crate::latest::compare(&selected, VERSION)?.is_lt() {
         return Err(invalid("refusing a downgrade, use rollback"));
     }
+    crate::onboard::require_release()?;
     let install = Install::open(false)?;
     if automatic && !crate::schedule::matches_mode("apply")? {
         return Err(invalid("automatic updates disabled during download"));

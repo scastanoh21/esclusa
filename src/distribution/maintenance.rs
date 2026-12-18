@@ -232,6 +232,41 @@ fn recover(
     restart(original, old)
 }
 
+// Older daemons deserialize policy.json with deny_unknown_fields.
+// Inspect the saved policy even if a live override currently masks it.
+fn compatible_policy(next: &Path) -> io::Result<()> {
+    let version = next
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("puffkip-"))
+        .and_then(|n| n.split_once('-'))
+        .map(|(v, _)| v)
+        .ok_or_else(|| invalid("invalid release target"))?;
+    if !crate::latest::compare(version, "0.11.0")?.is_lt() {
+        return Ok(());
+    }
+    let dir = match runtime::existing_directory() {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match crate::changes::read(&dir.join("policy.json"))? {
+        crate::changes::Node::Missing => Ok(()),
+        crate::changes::Node::File(bytes) => {
+            let saved: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if saved.get("fairness").is_some() {
+                return Err(invalid(
+                    "Rollback blocked. Versions before 0.11 cannot read saved fairness. Review puffkip policy show, then run puffkip policy set --no-fair --yes and retry rollback.",
+                ));
+            }
+            serde_json::from_slice::<crate::adaptive::Config>(&bytes)?.validate()
+        }
+        crate::changes::Node::Link(_) => {
+            Err(invalid("cannot verify linked policy before rollback"))
+        }
+    }
+}
+
 pub(super) fn replace(
     install: &Install,
     next: &Path,
@@ -252,6 +287,7 @@ pub(super) fn replace(
         ));
     }
     install.verify(next)?;
+    compatible_policy(next)?;
     let Some(mut original) = snapshot()? else {
         if service::managed_pid()?.is_some() {
             return Err(invalid(
@@ -259,6 +295,7 @@ pub(super) fn replace(
             ));
         }
         let _lock = stopped()?;
+        compatible_policy(next)?;
         install.activate(next)?;
         return Ok(true);
     };
@@ -285,6 +322,8 @@ pub(super) fn replace(
         .try_lock()
         .map_err(|_| invalid("another admission change is active"))?;
     original.managed(&old)?;
+    // The admission lock excludes live policy edits during this handoff.
+    compatible_policy(next)?;
     original.set(true, false)?;
     let operation = (|| {
         let drained = online()?;

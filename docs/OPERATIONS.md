@@ -13,9 +13,35 @@ Do this once on each execution host. Keep a backup of stopped state outside both
 
 Daemon startup requires an absolute HOME even with a custom runtime. Preflight checks the old environment variable, default runtime path, launchd plist, systemd user unit and default target link. Even empty directories and broken links require attention. These checks cannot find arbitrary unadvertised custom state paths, other home directories or old binaries started later. Keep the same HOME and runtime settings for every client and daemon. No state is moved automatically.
 
+## Installation ownership and handoff
+
+In the 0.11 candidate, start with a read-only inventory. Run it in the shell that will launch Puffkip. Output includes local paths, so keep it private.
+
+```sh
+puffkip onboard
+puffkip onboard --to homebrew --dry-run
+puffkip onboard --to release --dry-run --json
+```
+
+The report identifies the running CLI, other executable entries on PATH, the user release link, shims, configured updater and expected service target. It checks an absolute `HOMEBREW_PREFIX` when supplied. Links to the same executable count once. A release entry must point to a matching digest-named binary under the user install root. A Homebrew layout needs a Cellar executable and receipt, plus a working stable `opt/puffkip/bin/puffkip` link for setup. Other binaries are standalone. These checks identify local layouts and cannot authenticate the publisher or discover hidden installations. Service status here compares definitions on disk. Check the actual process separately with `puffkip service status`.
+
+A conflict returns exit code 2. Inspect competing paths, stale links and service definitions. Use each owner's removal procedure, preserve foreign files and repeat the preview. Neither `--to` choice invokes a package manager. Use `puffkip update` for a release copy and the owning manager's `brew upgrade puffkip` for an existing Homebrew installation. Keep the release updater disabled for Homebrew.
+
+1. Pause submitters, save the host ID and drain state, drain the queue and resolve outstanding work. Keep a verified archive of the original version. Disable a configured release schedule with `puffkip updates disable --yes`. Remove the verified managed service with `puffkip service remove` or stop a foreground daemon. Back up the entire stopped state directory.
+2. **Release to local Homebrew evaluation.** Review `puffkip uninstall`, then use `puffkip uninstall --yes`. Evaluate the local formula only in an isolated prefix. Keep one executable on PATH and check the stable opt link before setup.
+3. **Homebrew to release.** Review `puffkip onboard --detach` before `puffkip onboard --detach --yes`. Confirmed detach requires a stopped daemon and absent service and updater definitions. It removes unchanged managed integrations and keeps the executable and state. Review edits separately. Use the owning manager's `brew uninstall puffkip` for that installation. Install the verified release with `sh install.sh --from ARCHIVE` and put `$HOME/.local/bin` first on PATH.
+4. Open a fresh shell. Check `puffkip onboard` and `puffkip doctor` using the same HOME and PUFFKIP_HOME. Start only one daemon. Verify host identity, history and drain before resuming. Preview optional agent setup with `puffkip init --auto --dry-run`. If handoff fails, stop and retire the new owner before restoring the original installation. Follow the [rollback compatibility checks](#upgrade-and-rollback) before starting older code.
+
+For a local formula review, keep the platform archive beside its matching `.sha256` file. Choose an unused output path. The generator validates the digest and archive layout and writes a formula with a local file URL. Keep the formula private. The test uses synthetic packages and a Ruby stub when available. It never invokes Homebrew.
+
+```sh
+python3 -B scripts/test_formula.py
+python3 -B scripts/formula.py "$ARCHIVE" "$OUTPUT_DIR/puffkip.rb"
+```
+
 ## Public GitHub Releases
 
-The public installer tracks published GitHub Releases. This checkout targets 0.8.0 in development. Examples using that version require a corresponding release or a local archive. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
+The public installer tracks published GitHub Releases. This checkout targets 0.11.0 in development. Use the archive and checksum corresponding to the version you select. Each release contains `install.sh`, `install.sh.sha256`, one archive for each supported platform and each archive checksum. Install with the public installer script.
 
 ```sh
 curl -fsSL https://github.com/scastanoh21/puffkip/releases/latest/download/install.sh | sh
@@ -287,6 +313,8 @@ Queued jobs do not survive a daemon restart. On open, queued jobs become `cancel
 Never resubmit work under a fresh ID to bypass a queue or an uncertain reservation. A lost client connection leaves the outcome unknown. Preserve the original ID with the host ID until the job reaches a terminal phase.
 
 ## Upgrade and rollback
+
+**Before returning to a version earlier than 0.11**, inspect `puffkip policy show`. Older daemons reject a saved `fairness` field. The 0.11 rollback command checks the saved policy even with the daemon stopped and refuses to switch links or stop a managed service when this field is present. If you choose to remove session rotation, run `puffkip policy set --no-fair --yes`, verify the remaining settings and retry `puffkip rollback`. This preserves concurrency, CPU and backfill settings. Keep the same runtime directory throughout. Installing an older archive directly bypasses the newer CLI's guard.
 
 ### Moving from 0.5.0
 

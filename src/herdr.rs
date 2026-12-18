@@ -132,7 +132,7 @@ fn preferred_puffkip(home: Option<&Path>, current: &Path) -> PathBuf {
             return stable;
         }
     }
-    current.to_path_buf()
+    crate::onboard::brew_link(current).unwrap_or_else(|| current.to_path_buf())
 }
 
 fn hc_argv(

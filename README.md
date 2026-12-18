@@ -50,6 +50,8 @@ puffkip top --demo
 puffkip init --auto --dry-run
 ```
 
+With the 0.11 candidate, run `puffkip onboard` before changing installers. It previews the active binary, competing copies, shims, service target and updater. See [installation ownership and handoff](docs/OPERATIONS.md#installation-ownership-and-handoff) for local Homebrew evaluation and migration in either direction.
+
 Run `puffkip init` for the interactive checklist. Start the user service with a separate confirmation, connect local clients and choose optional build shims. Agent instructions start unchecked and stay off in automatic setup. See [client setup and removal](docs/INTEGRATIONS.md#optional-installation). Press `i` in `puffkip top` for coverage.
 
 The downloaded script installs the version embedded in that release. Pass `--version X.Y.Z` to choose another release version. Use `--from` for an offline verified archive. See [downloads and setup](docs/OPERATIONS.md) for pinned checksums, `gh` downloads with `--repo`, `--run` or `PUFFKIP_REPO`, [manual Puffkip packages artifacts](https://github.com/scastanoh21/puffkip/actions/workflows/packages.yml), opt-in user services, MCP, updates and rollback.

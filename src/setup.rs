@@ -71,6 +71,7 @@ pub struct Options {
 
 /// Run setup interactively on a TTY or noninteractively with explicit flags.
 pub fn execute(options: Options, json: bool) -> io::Result<i32> {
+    crate::onboard::require_single()?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other("missing HOME"))?;
