@@ -5,6 +5,8 @@ are needed. No user service, network access, agent process scan or existing
 host state is used.
 """
 from contextlib import contextmanager
+import codecs
+import unicodedata
 import fcntl
 import json
 import os
@@ -150,12 +152,85 @@ def isolated_daemon(home, env, binary=BINARY):
         stop_process(proc, grace=4)
 
 
+class Screen:
+    """Reconstruct the fixed grid written by Ratatui, including split CSI/UTF-8."""
+    def __init__(self, width, height):
+        self.width, self.height = width, height
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.pending = ""
+        self.x = self.y = 0
+        self.clear()
+
+    def clear(self):
+        self.rows = [[" "] * self.width for _ in range(self.height)]
+
+    def text(self):
+        return "\n".join("".join(row) for row in self.rows)
+
+    def feed(self, raw):
+        text = self.pending + self.decoder.decode(raw)
+        self.pending = ""
+        i = 0
+        while i < len(text):
+            c = text[i]
+            if c == "\x1b":
+                m = CSI.match(text, i)
+                if not m:
+                    if text[i:] == c or text.startswith("\x1b[", i):
+                        self.pending = text[i:]
+                        break
+                    i += 2
+                    continue
+                i = m.end()
+                command, params = m[0][-1], m[0][2:-1]
+                if command in "Hf":
+                    y, x, *_ = (params + ";").split(";")
+                    self.y, self.x = int(y or 1)-1, int(x or 1)-1
+                elif command == "J" and params == "2":
+                    self.clear()
+                elif command in "ABCD":
+                    n = int(params or 1)
+                    self.x += n * ((command == "C") - (command == "D"))
+                    self.y += n * ((command == "B") - (command == "A"))
+                elif command == "G":
+                    self.x = int(params or 1)-1
+                elif command == "K" and 0 <= self.y < self.height:
+                    for col in range(max(self.x, 0), self.width):
+                        self.rows[self.y][col] = " "
+                continue
+            i += 1
+            if c == "\r":
+                self.x = 0
+            elif c == "\n":
+                self.y += 1
+            elif c >= " " and not unicodedata.combining(c):
+                width = 2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
+                if 0 <= self.y < self.height and 0 <= self.x < self.width:
+                    row = self.rows[self.y]
+                    row[self.x] = c
+                    if width == 2 and self.x+1 < self.width:
+                        row[self.x+1] = ""
+                self.x += width
+
+
+def test_repaint():
+    screen = Screen(80, 24)
+    screen.feed(b"\x1b[2;4H.....i..\x1b[2;")
+    screen.feed(b"4HAdapt\x1b[2;10Hve")
+    # Keep the existing i between the two cursor-addressed writes.
+    assert "Adaptive" in screen.text() and ".....i.." not in screen.text()
+    screen.feed(b"\x1b[2J")
+    assert "Adaptive" not in screen.text()
+
+
 class PtyApp:
     def __init__(self, proc, master, slave, initial):
         self.proc = proc
         self.master = master
         self.slave = slave
         self.initial = initial
+        height, width, _, _ = struct.unpack("HHHH", fcntl.ioctl(slave, termios.TIOCGWINSZ, bytes(8)))
+        self.screen = Screen(width, height)
 
     def send(self, data):
         if self.proc.poll() is not None:
@@ -170,13 +245,14 @@ class PtyApp:
                 return bytes(data)
             remaining = end - time.monotonic()
             if remaining <= 0:
-                raise AssertionError(f"timed out waiting for {label!r}; tail={plain(bytes(data))[-500:]!r}")
+                raise AssertionError(f"timed out waiting for {label!r}; screen={self.screen.text()!r}")
             if select.select([self.master], [], [], min(0.1, remaining))[0]:
                 try:
                     chunk = os.read(self.master, 65536)
                 except OSError:
                     chunk = b""
                 if chunk:
+                    self.screen.feed(chunk)
                     data.extend(chunk)
                     continue
                 if self.proc.poll() is not None:
@@ -188,10 +264,16 @@ class PtyApp:
         return self.until(lambda data: marker in data, repr(marker), timeout=timeout)
 
     def until_text(self, marker, timeout=8):
-        needle = marker.casefold()
-        return self.until(
-            lambda data: needle in plain(data).casefold(), marker, timeout=timeout
-        )
+        return self.until_screen(lambda text: marker.casefold() in text.casefold(), marker, timeout)
+
+    def until_screen(self, predicate, label, timeout=8):
+        self.until(lambda data: bool(data) and predicate(self.screen.text()), label, timeout)
+        return self.screen.text().encode()
+
+    def adaptive(self):
+        self.until_screen(lambda text: "Unsaved changes" in text and any(
+            re.search(r"\bMode\b[^:]*\bAdaptive\b", line) for line in text.splitlines()
+        ), "Mode row set to Adaptive with unsaved edits")
 
     def read_for(self, seconds):
         data = bytearray()
@@ -207,6 +289,7 @@ class PtyApp:
                     break
                 if not chunk:
                     break
+                self.screen.feed(chunk)
                 data.extend(chunk)
             elif self.proc.poll() is not None:
                 break
@@ -246,8 +329,8 @@ def open_settings(app, extra=()):
     app.until_text("quit")
     app.send(b"s")
     needles = ("settings", "mode", *extra)
-    return app.until(
-        lambda data: all(needle.casefold() in plain(data).casefold() for needle in needles),
+    return app.until_screen(
+        lambda text: all(needle.casefold() in text.casefold() for needle in needles),
         "Settings panel",
     )
 
@@ -271,10 +354,10 @@ def test_demo():
             app.send(b"\x1b[C")
             app.read_for(0.3)
             app.send(b"S")
-            response = app.read_for(0.6)
-            if "confirm" in plain(response).casefold():
+            app.read_for(0.6)
+            if "confirm simulated save" in app.screen.text().casefold():
                 app.send(b"\r")
-                response += app.read_for(0.6)
+                app.read_for(0.6)
             assert not (home / ".puffkip" / "policy.json").exists()
             assert not list(home.iterdir()), list(home.iterdir())
             app.send(b"\x1b")
@@ -303,9 +386,9 @@ def test_live_apply():
             with terminal(home, env, ["top"], width=80, height=24) as app:
                 open_settings(app, extra=("serial",))
                 app.send(b"\x1b[C")
-                app.until_text("adaptive")
+                app.adaptive()
                 app.send(b"S")
-                app.until_text("confirm")
+                app.until_text("Confirm save")
                 app.send(b"\r")
                 output = wait_live_policy(env, home, True, 2, app=app)
                 assert b"\x1b[?1049l" not in output
@@ -329,7 +412,7 @@ def test_esc_discards():
             with terminal(home, env, ["top"], width=80, height=24) as app:
                 open_settings(app, extra=("serial",))
                 app.send(b"\x1b[C")
-                app.until_text("adaptive")
+                app.adaptive()
                 close_to_dashboard(app)
                 app.send(b"q")
                 app.finish()
@@ -349,15 +432,15 @@ def test_stale_save():
             with terminal(home, env, ["top"], width=80, height=24) as app:
                 open_settings(app, extra=("serial",))
                 app.send(b"\x1b[C")
-                app.until_text("adaptive")
+                app.adaptive()
                 # Another writer changes the saved policy while the editor is dirty.
                 cli_ok(env, home, "policy", "set", "--adaptive", "--max-active", "3", "--yes")
                 disk = disk_policy(env, home)
                 assert disk["adaptive"] is True and disk["max_active"] == 3, disk
                 app.send(b"S")
-                app.until_text("confirm")
+                app.until_text("Confirm save")
                 app.send(b"\r")
-                response = app.until_text("changed")
+                response = app.until_text("Settings changed")
                 disk = disk_policy(env, home)
                 assert disk["adaptive"] is True and disk["max_active"] == 3, (
                     "stale Save overrode the concurrent policy",
@@ -366,7 +449,7 @@ def test_stale_save():
                 )
                 assert "changed" in plain(response).casefold(), plain(response)[-500:]
                 app.send(b"r")
-                app.until_text("reloaded")
+                app.until_text("Reloaded current settings")
                 close_to_dashboard(app)
                 app.send(b"q")
                 app.finish()
@@ -388,14 +471,7 @@ def test_operations_preview():
             app.send(b"\x1b")
             app.until_text("Review")
             app.send(b"\x1b[B\r")
-            # The panel diff can reuse cells from the old host/revision text.
-            # Force a full repaint of this same panel before checking its mode.
-            app.until_text("choose")
-            fcntl.ioctl(app.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 81, 0, 0))
-            app.send(b" ")  # inert key also wakes PTYs without a foreground group
-            app.until(lambda data: "configuredoff" in plain(data).lower().replace(" ", ""),
-                      "current update mode off")
-            fcntl.ioctl(app.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            app.until_text("configured off")
             app.send(b"\x1b[CS")
             app.until_text("Confirm")
             app.send(b"\x1b")
@@ -434,9 +510,15 @@ def test_legacy(binary):
 
 
 if __name__ == "__main__":
-    import sys
-    if len(sys.argv) > 1:
-        test_legacy(Path(sys.argv[1]).resolve())
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("legacy", type=Path, nargs="?")
+    args = parser.parse_args()
+    BINARY = args.binary.resolve()
+    if args.legacy:
+        test_legacy(args.legacy.resolve())
+    test_repaint()
     test_operations_preview()
     test_demo()
     test_live_apply()

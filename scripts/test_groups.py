@@ -77,10 +77,9 @@ def exercise(home):
                     app.send(b"g")
                     frame = app.until_text("Observed external")
                     app.send(b"\r")
-                    frame += app.until_text("enqueue")
-                    frame += app.read_for(.25)
+                    frame += app.until_screen(lambda text: "Branch at enqueue B-" in text and
+                                              "Current branch B-" in text, "both branch labels")
                     assert CANARY.encode() not in frame
-                    assert "Currentbranch" in term.plain(frame).replace(" ", ""), term.plain(frame)[-800:]
                     app.send(b"r")
                     app.until_text("Observed external")
                     term.close_to_dashboard(app)
