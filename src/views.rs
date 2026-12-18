@@ -389,14 +389,7 @@ impl Snapshot {
                 });
             }
             j.agent = if interactive {
-                match o.agent.text() {
-                    "claude" => "Claude Code",
-                    "codex" => "Codex",
-                    "opencode" => "OpenCode",
-                    "agy" => "Antigravity",
-                    "pi" => "Pi",
-                    v => v,
-                }
+                origin::agent_name(o.agent.text())
             } else {
                 o.agent.text()
             }

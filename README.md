@@ -18,7 +18,9 @@ For [Antigravity CLI](docs/INTEGRATIONS.md#antigravity-cli), start `puffkip agen
 
 ## Identify a submission
 
-`puffkip origin` previews this shell's evidence. `puffkip origin 42 --json` reads ticket 42 as submitted, even after a branch change. The agent, launcher, session, terminal and Git checkout have separate evidence. See [private origin labels](docs/INTEGRATIONS.md#submission-origin).
+`puffkip top` shows the submitting agent, launcher and worktree in the queue. Select a ticket for branch, project and session details. Press **g** to browse groups.
+
+`puffkip origin` previews this shell's evidence. `puffkip origin 42 --json` reads ticket 42 as submitted, even after a branch change. Use `puffkip alias 42 worktree checkout-ui` to preview a private name, then repeat with `--yes` to save it on this host. See [private origin labels](docs/INTEGRATIONS.md#submission-origin).
 
 In the 0.11 candidate, run `puffkip status --mine` or `puffkip history --mine --since 7d` from an identified agent session. With no reliable session both return an empty result and an explanation. Press **g** in `puffkip top` to [group tickets](docs/INTEGRATIONS.md#grouped-queue-views) by session, agent, project or worktree. Press Enter for the ticket details and **r** to reset.
 

@@ -165,6 +165,38 @@ The pinned read-only MCP `status` result includes `coverage.external_builds`, `c
 
 ## Submission origin
 
+The main `puffkip top` list shows **agent → launcher · worktree** when
+available. Wider rows can include the work class or request ID. Select a
+row to see project, branch, session and the full request ID. Compact rows
+prioritize the agent and checkout. A question mark means missing evidence.
+If there is no checkout, the summary can show a project or session instead.
+Jobs without a submission record retain their request ID. Press **g** for
+the evidence and confidence behind these labels.
+
+### Local names
+
+Choose a retained ticket on the machine that ran it. Preview the change
+before saving. One name covers every ticket with the same typed identifier,
+including future submissions. Removing the name restores the short code.
+
+```sh
+puffkip origin 42
+puffkip alias 42 worktree checkout-ui
+puffkip alias 42 worktree checkout-ui --yes
+puffkip alias 42 worktree --remove --yes
+```
+
+Supported fields are `worktree`, `branch`, `project`, `session` and
+`terminal`. The latter appears in `origin` and grouped details. Use 1–16
+terminal cells without paths or control characters. Keep sensitive data
+out of command arguments and shell history. Unknown or conflicting fields
+cannot be named. Agent and launcher reflect the original evidence.
+
+Names reload on the next dashboard refresh. They never enter scheduler
+decisions, the database, JSON output or MCP. Identical names do not merge
+groups. For a stable reference use the full identifier from
+`puffkip origin 42 --json`.
+
 In 0.11 the submitting client captures an optional versioned record before sending a reservation. The daemon stores it with the original ticket. Repeating the request cannot replace its evidence. Use `puffkip origin` for a local preview after the first daemon startup and `puffkip origin 42` for a retained ticket. Append `--json` for each field's value, source and confidence. Unknown or conflicting evidence never grants permission. Legacy clients have no new record.
 
 * Launching through `puffkip agent` or `herdr exec` passes an agent label to children. A shell may declare `PUFFKIP_AGENT` as `claude`, `codex`, `opencode`, `pi` or `agy` and `PUFFKIP_SESSION` as a stable session token. Scope declarations to one agent session. Do not set a shared session in a shell profile.

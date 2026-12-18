@@ -98,6 +98,16 @@ pub struct Origin {
     pub worktree: Field,
     pub branch: Field,
 }
+pub(crate) fn agent_name(agent: &str) -> &str {
+    match agent {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "agy" => "Antigravity",
+        "pi" => "Pi",
+        v => v,
+    }
+}
 const AGENTS: [&str; 5] = ["claude", "codex", "opencode", "pi", "agy"];
 impl Origin {
     pub fn valid(&self) -> bool {
@@ -340,6 +350,91 @@ pub(crate) fn retained(
     Ok(out)
 }
 
+#[derive(clap::Args)]
+pub struct Alias {
+    /// A retained local ticket with submission evidence.
+    ticket: u64,
+    #[arg(value_parser = ["session","terminal","project","worktree","branch"])]
+    field: String,
+    /// Private name of up to 16 terminal cells.
+    #[arg(required_unless_present = "remove", conflicts_with = "remove")]
+    label: Option<String>,
+    /// Forget the local name and show the opaque identifier again.
+    #[arg(long)]
+    remove: bool,
+    /// Save this change in the local queue directory.
+    #[arg(long)]
+    yes: bool,
+}
+
+impl Alias {
+    pub fn execute(self, json: bool) -> io::Result<i32> {
+        let dir = crate::runtime::existing_directory()?;
+        let c = db::open(&dir, false)?;
+        let a = submitted(&c, self.ticket)?;
+        let o = a
+            .and_then(|a| a.origin)
+            .ok_or_else(|| io::Error::other("no submission evidence for this ticket"))?;
+        let (kind, field) = match self.field.as_str() {
+            "session" => ('S', o.session),
+            "terminal" => ('T', o.terminal),
+            "worktree" => ('W', o.worktree),
+            "project" => ('P', o.project),
+            "branch" => ('B', o.branch),
+            _ => return Err(io::Error::other("unknown field")),
+        };
+        let id = field.text();
+        if !valid_id(id) {
+            return Err(io::Error::other("no reliable identifier for this field"));
+        }
+        let changed = crate::aliases::edit(&dir, kind, id, self.label.as_deref(), self.yes)?;
+        let action = if self.remove { "remove" } else { "set" };
+        let status = if !changed {
+            "unchanged"
+        } else if self.yes {
+            "saved"
+        } else {
+            "preview"
+        };
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"ticket":self.ticket,"field":self.field,"action":action,"status":status})
+            );
+        } else {
+            println!(
+                "{status} · {action} local {} name for ticket #{} and all matching tickets{}",
+                self.field,
+                self.ticket,
+                self.label
+                    .as_ref()
+                    .map(|name| format!(" → {name}"))
+                    .unwrap_or_default()
+            );
+            if changed && !self.yes {
+                println!("Repeat with --yes to apply.");
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn submitted(c: &rusqlite::Connection, t: u64) -> io::Result<Option<Attribution>> {
+    let raw: Option<String> = c
+        .query_row("SELECT attribution FROM jobs WHERE ticket=?", [t], |r| {
+            r.get(0)
+        })
+        .map_err(|_| io::Error::other("ticket unavailable"))?;
+    let a = raw
+        .map(|s| serde_json::from_str::<Attribution>(&s))
+        .transpose()
+        .map_err(|_| io::Error::other("invalid stored evidence"))?;
+    if a.as_ref().is_some_and(|v| !v.valid()) {
+        return Err(io::Error::other("invalid origin"));
+    }
+    Ok(a)
+}
+
 pub fn execute(ticket: Option<u64>, json: bool) -> io::Result<i32> {
     let dir = crate::runtime::existing_directory()?;
     let c = db::reader()?;
@@ -347,13 +442,7 @@ pub fn execute(ticket: Option<u64>, json: bool) -> io::Result<i32> {
         .query_row("SELECT value FROM meta WHERE key='host'", [], |r| r.get(0))
         .map_err(db::err)?;
     let a = if let Some(t) = ticket {
-        let raw: Option<String> = c
-            .query_row("SELECT attribution FROM jobs WHERE ticket=?", [t], |r| {
-                r.get(0)
-            })
-            .map_err(|_| io::Error::other("ticket unavailable"))?;
-        raw.map(|s| serde_json::from_str::<Attribution>(&s))
-            .transpose()?
+        submitted(&c, t)?
     } else {
         Some(capture())
     };

@@ -21,6 +21,8 @@ enum Action {
     Onboard(puffkip::onboard::Options),
     /// Inspect private origin evidence by ticket or preview the current context.
     Origin { ticket: Option<u64> },
+    /// Name an identifier locally for all matching jobs. Preview unless --yes.
+    Alias(puffkip::origin::Alias),
     #[command(flatten)]
     Reports(puffkip::reports::Command),
     #[command(subcommand)]
@@ -171,6 +173,7 @@ fn run() -> io::Result<i32> {
     match cli.command {
         Action::Onboard(opts) => puffkip::onboard::execute(opts, cli.json),
         Action::Origin { ticket } => puffkip::origin::execute(ticket, cli.json),
+        Action::Alias(args) => args.execute(cli.json),
         Action::Agent { argv } => {
             puffkip::herdr::execute(puffkip::herdr::Command::Exec { argv }, cli.json)
         }

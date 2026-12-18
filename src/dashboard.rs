@@ -1,4 +1,5 @@
 //! Terminal dashboard for one pinned Puffkip host.
+mod labels;
 
 use std::{
     collections::VecDeque,
@@ -184,7 +185,11 @@ impl<F: FnMut(Request) -> io::Result<Response>> Source for QuerySource<'_, F> {
         crate::settings::Snapshot::decode((self.query)(Request::Settings(cmd))?, Some(host))
     }
     fn refresh(&mut self, app: &mut App) -> io::Result<()> {
-        refresh(app, &mut *self.query)
+        refresh(app, &mut *self.query)?;
+        if let (Some(host), Some(status)) = (&app.pinned_host, &app.status) {
+            app.labels.refresh(host, &status.jobs);
+        }
+        Ok(())
     }
 
     fn refresh_why(&mut self, app: &mut App) -> io::Result<()> {
@@ -686,6 +691,7 @@ struct WhyView {
 }
 
 struct App {
+    labels: labels::Labels,
     tick: u64,
     theme: Theme,
     demo: bool,
@@ -724,6 +730,7 @@ struct App {
 impl App {
     fn new(theme: Theme) -> Self {
         Self {
+            labels: labels::Labels::default(),
             theme,
             tick: 0,
             demo: false,
@@ -1580,7 +1587,8 @@ fn render_body(frame: &mut ratatui::Frame<'_>, app: &mut App, body_area: Rect) {
         return;
     }
     if body_area.width >= 76 && body_area.height >= 8 {
-        let left_w = ((u32::from(body_area.width) * 42) / 100) as u16;
+        let fraction = if app.labels.visible() { 54 } else { 42 };
+        let left_w = ((u32::from(body_area.width) * fraction) / 100) as u16;
         let left_w = left_w.clamp(40, body_area.width.saturating_sub(36));
         let gap = 1u16;
         let jobs_area = Rect::new(body_area.x, body_area.y, left_w, body_area.height);
@@ -2582,6 +2590,7 @@ impl CardAccent {
 }
 
 struct JobCardSpec<'a> {
+    labels: &'a labels::Labels,
     title: &'static str,
     accent: CardAccent,
     indices: &'a [usize],
@@ -2674,6 +2683,7 @@ fn render_job_cards(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             CardAccent::Recent => &mut app.history_scroll,
         };
         let spec = JobCardSpec {
+            labels: &app.labels,
             title,
             accent,
             indices: &indices,
@@ -2792,7 +2802,7 @@ fn render_job_card(
     let name_width = job_name_width(inner.width);
     let mut lines = Vec::new();
     if show_header {
-        lines.push(job_header_line(theme, name_width));
+        lines.push(job_header_line(theme, name_width, spec.labels.visible()));
     }
     if start < end {
         for &job_index in &spec.indices[start..end] {
@@ -2800,7 +2810,14 @@ fn render_job_card(
                 continue;
             };
             let selected = spec.selected == Some(job_index);
-            lines.push(job_row_line(theme, job, selected, name_width, inner.width));
+            lines.push(job_row_line(
+                theme,
+                job,
+                selected,
+                name_width,
+                inner.width,
+                spec.labels,
+            ));
         }
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -2859,7 +2876,7 @@ fn adjust_list_window(
 const STATUS_WIDTH: usize = 11;
 const MEMORY_WIDTH: usize = 5;
 const TICKET_WIDTH: usize = 3;
-const JOB_FIXED_WIDTH: usize = 22;
+const JOB_FIXED_WIDTH: usize = TICKET_WIDTH + MEMORY_WIDTH + STATUS_WIDTH + 3;
 
 fn job_name_width(inner_width: u16) -> usize {
     usize::from(inner_width)
@@ -2881,11 +2898,17 @@ fn fit_chars(text: &str, width: usize) -> String {
     out
 }
 
-fn job_header_line(theme: Theme, name_width: usize) -> Line<'static> {
+fn job_header_line(theme: Theme, name_width: usize, labeled: bool) -> Line<'static> {
     let text = format!(
         " {:<ticket$} {:<name$} {:>memory$} {:<status$}",
         "#",
-        "Job",
+        if labeled && name_width >= 27 {
+            "Agent → Launcher · Worktree"
+        } else if labeled && name_width >= 10 {
+            "Origin/Job"
+        } else {
+            "Job"
+        },
         "MiB",
         "Status",
         ticket = TICKET_WIDTH,
@@ -2902,18 +2925,15 @@ fn job_row_line(
     selected: bool,
     name_width: usize,
     inner_width: u16,
+    labels: &labels::Labels,
 ) -> Line<'static> {
-    let ticket = format!(
-        "{:<width$}",
-        fit_chars(&format!("#{}", job.ticket), TICKET_WIDTH),
-        width = TICKET_WIDTH
-    );
-    let id = format!(
-        "{:<width$}",
-        fit_chars(&job.id, name_width),
-        width = name_width
-    );
+    let ticket = format!("#{:<width$}", job.ticket, width = TICKET_WIDTH - 1);
     let mib = format!("{:>width$}", format_mib(job.bytes), width = MEMORY_WIDTH);
+    let name_width =
+        name_width.saturating_sub(ticket.len() - TICKET_WIDTH + mib.len() - MEMORY_WIDTH);
+    let row = labels.get(job.ticket);
+    let text = row.map(|r| r.summary(name_width, &job.id));
+    let id = labels::column(text.as_deref().unwrap_or(&job.id), name_width);
     let status = format!(
         "{:<width$}",
         fit_chars(&phase_display(&job.phase), STATUS_WIDTH),
@@ -2930,7 +2950,14 @@ fn job_row_line(
     }
     Line::from(vec![
         Span::styled(format!(" {ticket} "), theme.muted()),
-        Span::styled(id, theme.text()),
+        Span::styled(
+            id,
+            if row.is_some() {
+                theme.cyan()
+            } else {
+                theme.text()
+            },
+        ),
         Span::raw(" "),
         Span::styled(mib, theme.text()),
         Span::raw(" "),
@@ -3041,7 +3068,14 @@ fn render_jobs_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         let selected = app.selected.unwrap_or(0).min(jobs.len() - 1);
         app.list_scroll = selected;
         let name_width = job_name_width(inner.width);
-        let line = job_row_line(theme, &jobs[selected], true, name_width, inner.width);
+        let line = job_row_line(
+            theme,
+            &jobs[selected],
+            true,
+            name_width,
+            inner.width,
+            &app.labels,
+        );
         frame.render_widget(Paragraph::new(line), inner);
         return;
     }
@@ -3105,7 +3139,7 @@ fn render_jobs_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     if show_header {
         let header_area = Rect::new(inner.x, inner.y, inner.width, 1);
         frame.render_widget(
-            Paragraph::new(job_header_line(theme, name_width)),
+            Paragraph::new(job_header_line(theme, name_width, app.labels.visible())),
             header_area,
         );
     }
@@ -3132,7 +3166,14 @@ fn render_jobs_list(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
                 RowItem::Job(index) => {
                     if let Some(job) = jobs.get(*index) {
                         let selected = app.selected == Some(*index);
-                        lines.push(job_row_line(theme, job, selected, name_width, inner.width));
+                        lines.push(job_row_line(
+                            theme,
+                            job,
+                            selected,
+                            name_width,
+                            inner.width,
+                            &app.labels,
+                        ));
                     }
                 }
             }
@@ -3281,6 +3322,15 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
 
     render_selected_lines(app, &mut lines);
     append_active_usage(app, &mut lines);
+    if let Some(job) = app.selected.and_then(|i| app.status.as_ref()?.jobs.get(i))
+        && let Some(row) = app.labels.get(job.ticket)
+        && !matches!(row.worktree.as_str(), "unknown" | "conflict")
+    {
+        lines.push(Line::styled(
+            format!("Local name · puffkip alias {} worktree NAME", job.ticket),
+            theme.cyan(),
+        ));
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "e agents · d diagnostics · ? help".to_owned(),
@@ -3382,6 +3432,23 @@ fn render_selected_lines(app: &App, lines: &mut Vec<Line<'static>>) {
         lines.push(Line::from("Selected job is no longer listed."));
         return;
     };
+    if let Some(row) = app.labels.get(listed.ticket) {
+        lines.push(Line::styled(row.source.clone(), theme.cyan_bold()));
+        lines.push(Line::from(format!(
+            "Worktree {}  ·  Branch {}",
+            row.worktree, row.branch
+        )));
+        lines.push(Line::from(format!(
+            "Project {}  ·  Session {}",
+            row.project, row.session
+        )));
+        if !row.work.is_empty() {
+            lines.push(Line::styled(
+                format!("Work  {}", row.work),
+                theme.mint_bold(),
+            ));
+        }
+    }
     if let Some(why) = &app.why
         && why.id == listed.id
     {

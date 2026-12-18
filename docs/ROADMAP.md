@@ -11,6 +11,7 @@
 | [R26](#r26--attribute-io-by-session) | Which session is generating I/O? | Read and write deltas with explicit coverage |
 | [R27](#r27--homebrew-and-onboarding) | How do I install and upgrade once? | One installation owner and a guided Homebrew path |
 | [R28](#r28--detached-build-reservations) | Can a detached build wait on its own parent? | Reuse a verified grant or explain why the child cannot run |
+| [R29](#r29--local-job-labels) | Who started each job? | Visible origins and optional private names |
 
 ## R22 · Capture provenance at enqueue
 
@@ -86,6 +87,12 @@ when the web server starts in a new session. Check live ancestry before
 queueing, persist verified extra groups before reuse and reject oversized
 children with both sizes. Keep independent submissions eligible for normal
 scheduling. An uncertain group blocks release and recovery.
+
+## R29 · Local job labels
+
+Show submission evidence on the main dashboard. Support preview, naming
+and removal by ticket with [local names](INTEGRATIONS.md#local-names).
+Keep names out of machine output and admission logic.
 
 # Implementation ledger
 
@@ -358,3 +365,16 @@ at processes older than the leader. The duplicate scenario and complete
 Rust suite then passed on macOS (591 unit and 52 integration tests), including
 a simulated restart with a live detached group. Clippy passed with warnings
 denied. No installed policy or binary was changed.
+
+## R29 evidence · dashboard labels
+
+Both macOS arm64 and Linux x86_64 passed the isolated dashboard checks
+at 80×24 and 140×40, including preview, apply, removal during refresh,
+unchanged origin JSON, grouped MCP privacy and rejection of missing tickets.
+A compact snapshot initially clipped an existing job name. The revised
+row reserves extra cells only for long tickets or memory values. A launcher
+lookup sometimes returned declared rather than verified Orca evidence.
+The test checks the corresponding confidence and unchanged submission record.
+The grouped PTY suite and detached server regression also passed on both hosts.
+Local Rust checks passed 597 unit and 52 integration tests, formatting and
+Clippy with warnings denied. Tests used synthetic origins and temporary homes.

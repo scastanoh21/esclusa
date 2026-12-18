@@ -3,11 +3,13 @@
 //! Aliases are derived from full 64-character lowercase hexadecimal digests.
 //! They are display helpers only and never identity keys. Nicknames are read
 //! from the optional private `aliases.json` file inside a local state
-//! directory using [`crate::changes::read`]; this module never writes files and
-//! fails closed when the file is missing, malformed or unsafe.
+//! directory using [`crate::changes::read`]; edits commit only through
+//! [`crate::changes::commit`], and previews never write. Reads fail closed when
+//! the file is missing, malformed or unsafe.
 
 use std::collections::HashSet;
 use std::fmt;
+use std::io;
 use std::path::Path;
 
 use ratatui::text::Span;
@@ -28,11 +30,8 @@ fn valid_id(value: &str) -> bool {
 }
 
 fn normalized_kind(kind: char) -> Option<char> {
-    if kind.is_ascii_alphabetic() {
-        Some(kind.to_ascii_uppercase())
-    } else {
-        None
-    }
+    let upper = kind.to_ascii_uppercase();
+    matches!(upper, 'S' | 'T' | 'W' | 'P' | 'B').then_some(upper)
 }
 
 fn unavailable(kind: char) -> String {
@@ -73,7 +72,7 @@ pub(crate) fn short(kind: char, id: &str, peers: &[&str]) -> String {
 fn valid_alias_key(key: &str) -> bool {
     let bytes = key.as_bytes();
     bytes.len() == ID_LEN + 2
-        && bytes[0].is_ascii_uppercase()
+        && matches!(bytes[0], b'S' | b'T' | b'W' | b'P' | b'B')
         && bytes[1] == b'-'
         && bytes[2..]
             .iter()
@@ -108,20 +107,22 @@ fn is_format_char(ch: char) -> bool {
     )
 }
 
-fn sanitized_label(raw: &str) -> Option<String> {
+fn label_shape_is_safe(raw: &str) -> bool {
     if raw.is_empty() || raw.starts_with(' ') || raw.ends_with(' ') {
-        return None;
+        return false;
     }
     if raw.contains('/') || raw.contains('\\') || raw.starts_with('~') {
-        return None;
+        return false;
     }
     if matches!(raw, "." | "..") {
-        return None;
+        return false;
     }
-    if raw
-        .chars()
+    !raw.chars()
         .any(|ch| ch.is_control() || is_format_char(ch) || (ch.is_whitespace() && ch != ' '))
-    {
+}
+
+fn sanitized_label(raw: &str) -> Option<String> {
+    if !label_shape_is_safe(raw) {
         return None;
     }
 
@@ -137,6 +138,12 @@ fn sanitized_label(raw: &str) -> Option<String> {
         }
     }
     (!label.is_empty()).then_some(label)
+}
+
+fn valid_label(raw: &str) -> bool {
+    raw.chars().count() <= MAX_LABEL_CHARS
+        && label_shape_is_safe(raw)
+        && (1..=MAX_LABEL_CELLS).contains(&Span::raw(raw).width())
 }
 
 struct AliasEntries(Vec<(String, String)>);
@@ -174,6 +181,99 @@ impl<'de> Deserialize<'de> for AliasEntries {
 
         deserializer.deserialize_map(EntriesVisitor)
     }
+}
+
+/// Preview or apply one local nickname change in `<dir>/aliases.json`.
+///
+/// `kind` must be one of `S`, `T`, `W`, `P` or `B`, and `id` must be a full
+/// 64-character lowercase hexadecimal digest. `Some(label)` assigns or replaces
+/// the nickname; `None` removes it. Labels are validated without truncation and
+/// must fit in 16 terminal cells. The existing file is read through
+/// [`crate::changes::read`] and any write commits its exact preimage through
+/// [`crate::changes::commit`]. Returns `true` exactly when a change is needed,
+/// including read-only previews with `apply` false. Malformed files, duplicate
+/// or invalid keys, unsafe labels, symlinks and unsafe permissions fail closed.
+pub(crate) fn edit(
+    dir: &Path,
+    kind: char,
+    id: &str,
+    label: Option<&str>,
+    apply: bool,
+) -> io::Result<bool> {
+    use crate::changes::{self, Change, Node};
+    use std::{collections::BTreeMap, io::ErrorKind, os::unix::fs::MetadataExt};
+    let key = format!("{kind}-{id}");
+    if !valid_alias_key(&key) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid alias reference",
+        ));
+    }
+    if label.is_some_and(|s| !valid_label(s)) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "use a local nickname of 1–16 cells without paths or control characters",
+        ));
+    }
+
+    // Lock the directory rather than the file we atomically replace.
+    let lock = std::fs::File::open(dir)
+        .map_err(|e| io::Error::new(e.kind(), "cannot open alias directory"))?;
+    if apply {
+        lock.try_lock().map_err(io::Error::from)?;
+    }
+    let path = dir.join("aliases.json");
+    let before = changes::read(&path)
+        .map_err(|e| io::Error::new(e.kind(), "cannot read private aliases file"))?;
+    let malformed = || io::Error::new(ErrorKind::InvalidData, "invalid private aliases file");
+    let private = || {
+        io::Error::new(
+            ErrorKind::PermissionDenied,
+            "aliases file must be a regular private file",
+        )
+    };
+    let mut entries = BTreeMap::new();
+    match &before {
+        Node::Missing => (),
+        Node::Link(_) => return Err(private()),
+        Node::File(bytes) => {
+            let metadata = std::fs::symlink_metadata(&path).map_err(|_| private())?;
+            if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
+                return Err(private());
+            }
+            if bytes.len() > MAX_ALIASES_BYTES {
+                return Err(malformed());
+            }
+            let AliasEntries(parsed) = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+            for (k, v) in parsed {
+                if !valid_alias_key(&k) || !valid_label(&v) {
+                    return Err(malformed());
+                }
+                entries.insert(k, v);
+            }
+        }
+    }
+    if entries.get(&key).map(String::as_str) == label {
+        return Ok(false);
+    }
+    if let Some(value) = label {
+        entries.insert(key, value.to_owned());
+    } else {
+        entries.remove(&key);
+    }
+    let encoded = serde_json::to_vec(&entries).map_err(|_| malformed())?;
+    if encoded.len() > MAX_ALIASES_BYTES {
+        return Err(malformed());
+    }
+    if apply {
+        changes::commit(&[Change {
+            path,
+            before,
+            after: Node::File(encoded),
+        }])
+        .map_err(|e| io::Error::new(e.kind(), "cannot update private aliases file"))?;
+    }
+    Ok(true)
 }
 
 /// Look up an optional local nickname for a typed digest.
@@ -472,5 +572,304 @@ mod tests {
         assert_eq!(nickname(dir.path(), 'S', &id), Some("stable".to_string()));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    }
+
+    fn write_private_bytes(dir: &Path, bytes: &[u8], mode: u32) {
+        let path = dir.join("aliases.json");
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn write_private_map(dir: &Path, entries: &[(&str, &str)]) {
+        let mut map = serde_json::Map::new();
+        for (key, value) in entries {
+            map.insert(
+                key.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
+        }
+        write_private_bytes(dir, &serde_json::to_vec(&map).unwrap(), 0o600);
+    }
+
+    fn assert_error_hides(error: &io::Error, canaries: &[&str]) {
+        let text = error.to_string();
+        for canary in canaries {
+            if canary.is_empty() {
+                continue;
+            }
+            assert!(!text.contains(canary), "error leaked {canary:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn edits_cannot_replace_a_concurrent_writers_snapshot() {
+        let dir = tempdir().unwrap();
+        let lock = fs::File::open(dir.path()).unwrap();
+        lock.try_lock().unwrap();
+        let id = make_id("", 'a');
+        assert!(edit(dir.path(), 'W', &id, Some("One"), true).is_err());
+        assert!(!dir.path().join("aliases.json").exists());
+        drop(lock);
+        assert!(edit(dir.path(), 'W', &id, Some("Two"), true).unwrap());
+    }
+
+    #[test]
+    fn edit_validates_strict_references_and_labels_without_truncating() {
+        let dir = tempdir().unwrap();
+        let id = make_id("", 'a');
+        let canary_dir = tempdir().unwrap();
+        let dir_name = canary_dir.path().to_string_lossy().to_string();
+
+        for kind in ['S', 'T', 'W', 'P', 'B'] {
+            assert!(edit(dir.path(), kind, &id, Some("MintCanary"), false).unwrap());
+            assert!(!dir.path().join("aliases.json").exists());
+        }
+        for kind in ['s', 'X', '?', '\u{1b}'] {
+            let error = edit(dir.path(), kind, &id, Some("MintCanary"), false).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_error_hides(&error, &[&id, "MintCanary", &dir_name]);
+        }
+
+        let invalid_ids = [
+            String::new(),
+            "short".to_string(),
+            "a".repeat(ID_LEN - 1),
+            "a".repeat(ID_LEN + 1),
+            "A".repeat(ID_LEN),
+            "g".repeat(ID_LEN),
+            format!("{}/../{}", "a".repeat(60), "b".repeat(10)),
+        ];
+        for invalid in &invalid_ids {
+            let error = edit(dir.path(), 'S', invalid, Some("MintCanary"), false).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_error_hides(&error, &[invalid, "MintCanary", &dir_name]);
+        }
+
+        let oversized = [
+            "a".repeat(MAX_LABEL_CELLS + 1),
+            "東京".repeat(9),
+            "😀".repeat(9),
+            "\u{0301}".repeat(MAX_LABEL_CHARS + 1),
+        ];
+        let mut bad_labels: Vec<String> = vec![
+            String::new(),
+            " leading".to_string(),
+            "trailing ".to_string(),
+            "line\nbreak".to_string(),
+            "tab\tlabel".to_string(),
+            "\u{1b}[31mred".to_string(),
+            "right\u{202e}left".to_string(),
+            "zero\u{200d}join".to_string(),
+            "bom\u{feff}mark".to_string(),
+            "line\u{2028}sep".to_string(),
+            "a/b".to_string(),
+            "a\\b".to_string(),
+            "..".to_string(),
+            ".".to_string(),
+            "~".to_string(),
+            "~/secret".to_string(),
+        ];
+        bad_labels.extend(oversized);
+        for invalid in &bad_labels {
+            let error = edit(dir.path(), 'S', &id, Some(invalid), false).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_error_hides(&error, &[&id, invalid, &dir_name]);
+        }
+        assert!(!dir.path().join("aliases.json").exists());
+
+        // Exactly 16 cells is accepted without alteration.
+        assert!(edit(dir.path(), 'S', &id, Some("東京東京東京東京"), false).unwrap());
+        assert!(!dir.path().join("aliases.json").exists());
+    }
+
+    #[test]
+    fn edit_previews_applies_updates_removes_and_preserves_other_entries() {
+        let dir = tempdir().unwrap();
+        let first = make_id("", '1');
+        let second = make_id("", '2');
+        let path = dir.path().join("aliases.json");
+
+        assert!(!edit(dir.path(), 'S', &first, None, false).unwrap());
+        assert!(!edit(dir.path(), 'S', &first, None, true).unwrap());
+        assert!(!path.exists());
+
+        assert!(edit(dir.path(), 'S', &first, Some("Alpha"), false).unwrap());
+        assert!(!path.exists());
+        assert!(edit(dir.path(), 'S', &first, Some("Alpha"), true).unwrap());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(nickname(dir.path(), 'S', &first), Some("Alpha".to_string()));
+
+        let before = fs::read(&path).unwrap();
+        assert!(!edit(dir.path(), 'S', &first, Some("Alpha"), true).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        assert!(edit(dir.path(), 'T', &second, Some("Beta"), true).unwrap());
+        assert!(edit(dir.path(), 'S', &first, Some("Alpha 2"), true).unwrap());
+        assert_eq!(
+            nickname(dir.path(), 'S', &first),
+            Some("Alpha 2".to_string())
+        );
+        assert_eq!(nickname(dir.path(), 'T', &second), Some("Beta".to_string()));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let before = fs::read(&path).unwrap();
+        assert!(edit(dir.path(), 'S', &first, None, false).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(edit(dir.path(), 'S', &first, None, true).unwrap());
+        assert_eq!(nickname(dir.path(), 'S', &first), None);
+        assert_eq!(nickname(dir.path(), 'T', &second), Some("Beta".to_string()));
+
+        assert!(edit(dir.path(), 'T', &second, None, true).unwrap());
+        assert_eq!(nickname(dir.path(), 'T', &second), None);
+        let empty: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(empty, serde_json::json!({}));
+        assert!(!edit(dir.path(), 'T', &second, None, true).unwrap());
+    }
+
+    #[test]
+    fn edit_rejects_malformed_duplicate_and_invalid_existing_files() {
+        let dir = tempdir().unwrap();
+        let id = make_id("", 'a');
+        let other = make_id("", 'b');
+        let key = format!("S-{id}");
+        let other_key = format!("T-{other}");
+        let canary = "private-canary";
+        let cases = [
+            format!("{{\"{key}\":\"{canary}\""),
+            format!("[\"{canary}\"]"),
+            format!("{{\"{key}\":42}}"),
+            format!("{{\"{key}\":\"one\",\"{key}\":\"two\"}}"),
+            format!("{{\"s-{id}\":\"{canary}\"}}"),
+            format!("{{\"X-{id}\":\"{canary}\"}}"),
+            format!("{{\"S-short\":\"{canary}\"}}"),
+            format!("{{\"S-{}\":\"{canary}\"}}", id.to_uppercase()),
+            format!("{{\"{other_key}\":\"bad/label\"}}"),
+            format!(
+                "{{\"{other_key}\":\"{}\"}}",
+                "a".repeat(MAX_LABEL_CELLS + 1)
+            ),
+        ];
+        for contents in &cases {
+            write_private_bytes(dir.path(), contents.as_bytes(), 0o600);
+            let before = fs::read_to_string(dir.path().join("aliases.json")).unwrap();
+            let error = edit(dir.path(), 'S', &id, Some("Fresh"), true).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_error_hides(
+                &error,
+                &[
+                    canary,
+                    &id,
+                    &other,
+                    &key,
+                    &dir.path().to_string_lossy(),
+                    "Fresh",
+                ],
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("aliases.json")).unwrap(),
+                before
+            );
+        }
+        assert!(edit(dir.path(), 'S', &id, Some("Fresh"), false).is_err());
+
+        // A valid duplicate-free file with distinct entries is accepted.
+        write_private_map(
+            dir.path(),
+            &[(key.as_str(), "Alpha"), (other_key.as_str(), "Beta")],
+        );
+        assert!(edit(dir.path(), 'S', &id, Some("Updated"), true).unwrap());
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("aliases.json")).unwrap()).unwrap();
+        assert_eq!(stored[&key], "Updated");
+        assert_eq!(stored[&other_key], "Beta");
+    }
+
+    #[test]
+    fn edit_rejects_symlinks_unsafe_permissions_and_keeps_private_mode() {
+        let id = make_id("", 'a');
+        let key = format!("S-{id}");
+        let outside = tempdir().unwrap();
+        write_private_map(outside.path(), &[(key.as_str(), "Outside")]);
+        let outside_path = outside.path().join("aliases.json");
+        let outside_before = fs::read(&outside_path).unwrap();
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("aliases.json");
+
+        // Group- or world-readable files are refused without modification.
+        write_private_bytes(
+            dir.path(),
+            format!("{{\"{key}\":\"Old\"}}").as_bytes(),
+            0o640,
+        );
+        let before = fs::read(&path).unwrap();
+        let error = edit(dir.path(), 'S', &id, Some("New"), true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_error_hides(&error, &[&id, "Old", "New", &dir.path().to_string_lossy()]);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // Owner-only modes remain private and are preserved by the transaction.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(edit(dir.path(), 'S', &id, Some("New"), true).unwrap());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(nickname(dir.path(), 'S', &id), Some("New".to_string()));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        symlink(&outside_path, &path).unwrap();
+        let error = edit(dir.path(), 'S', &id, Some("Link"), true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_error_hides(&error, &[&id, "Link", &outside_path.to_string_lossy()]);
+        assert_eq!(fs::read(&outside_path).unwrap(), outside_before);
+        fs::remove_file(&path).unwrap();
+
+        symlink("missing-target", &path).unwrap();
+        assert!(edit(dir.path(), 'S', &id, Some("Broken"), true).is_err());
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_file(&path).unwrap();
+
+        let link_parent = tempdir().unwrap();
+        symlink(outside.path(), link_parent.path().join("profile")).unwrap();
+        assert!(
+            edit(
+                &link_parent.path().join("profile"),
+                'S',
+                &id,
+                Some("Linked"),
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&outside_path).unwrap(), outside_before);
+
+        write_private_bytes(
+            dir.path(),
+            format!("{{\"{key}\":\"Old\"}}").as_bytes(),
+            0o600,
+        );
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        let error = edit(dir.path(), 'S', &id, Some("Writable"), true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_error_hides(&error, &[&id, "Writable", &dir.path().to_string_lossy()]);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(nickname(dir.path(), 'S', &id), Some("Old".to_string()));
     }
 }
